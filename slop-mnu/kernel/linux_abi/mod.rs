@@ -577,9 +577,13 @@ fn copy_obj<T>(dst:u64,obj:&T)->i64{let bytes=unsafe{core::slice::from_raw_parts
 
 fn result(r:Result<usize,i64>)->i64{match r{Ok(v)=>v as i64,Err(e)=>errno::neg(e)}}
 fn unit(r:Result<(),i64>)->i64{match r{Ok(())=>0,Err(e)=>errno::neg(e)}}
-const EXEC_MAX_VEC:usize=32;const EXEC_MAX_STR:usize=512;
+/* Linux allows ~128 KB of argv+envp per exec. The staging buffer lives
+   on the heap (alloc_contiguous), not the kernel stack: the copies never
+   hold it past the load, so it is released afterwards. */
+const EXEC_MAX_VEC:usize=64;const EXEC_MAX_STR:usize=2048;
+const EXEC_STAGING:usize=EXEC_MAX_VEC*EXEC_MAX_STR; /* argv block; envp block follows */
 fn user_u64(ptr:u64)->Result<u64,i64>{let mut b=[0u8;8];crate::usercopy::copy_from_user(&mut b,ptr as usize)?;Ok(u64::from_ne_bytes(b))}
-fn copy_exec_vec(base:u64,buf:&mut[[u8;EXEC_MAX_STR];EXEC_MAX_VEC],lens:&mut[usize;EXEC_MAX_VEC])->Result<usize,i64>{if base==0{return Ok(0)}for i in 0..EXEC_MAX_VEC{let p=user_u64(base.checked_add((i*8)as u64).ok_or(errno::EFAULT)?)?;if p==0{return Ok(i)}let mut ended=false;for j in 0..EXEC_MAX_STR{crate::usercopy::copy_from_user(&mut buf[i][j..j+1],p as usize+j)?;if buf[i][j]==0{lens[i]=j;ended=true;break}}if !ended{return Err(errno::E2BIG)}}Err(errno::E2BIG)}
+fn copy_exec_vec(base:u64,buf:&mut[u8],lens:&mut[usize;EXEC_MAX_VEC])->Result<usize,i64>{if base==0{return Ok(0)}for i in 0..EXEC_MAX_VEC{let p=user_u64(base.checked_add((i*8)as u64).ok_or(errno::EFAULT)?)?;if p==0{return Ok(i)}let slot=&mut buf[i*EXEC_MAX_STR..(i+1)*EXEC_MAX_STR];let mut ended=false;for j in 0..EXEC_MAX_STR{crate::usercopy::copy_from_user(&mut slot[j..j+1],p as usize+j)?;if slot[j]==0{lens[i]=j;ended=true;break}}if !ended{return Err(errno::E2BIG)}}Err(errno::E2BIG)}
 fn sys_execve(path_ptr:u64,argv_ptr:u64,envp_ptr:u64)->i64{ let (out,nr)=match resolve_path_ptr(path_ptr){Ok(v)=>v,Err(e)=>return e};
  let mut path_buf=[0u8;EXEC_MAX_STR];let pn=core::cmp::min(nr,path_buf.len()-1);path_buf[..pn].copy_from_slice(&out[..pn]);path_buf[pn]=0;
  let path=match core::str::from_utf8(&path_buf[..pn]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
@@ -588,20 +592,28 @@ fn sys_execve(path_ptr:u64,argv_ptr:u64,envp_ptr:u64)->i64{ let (out,nr)=match r
 fn sys_execve_resolved(path:&str,argv_ptr:u64,envp_ptr:u64)->i64{
 
  let node=match crate::vfs::lookup(path){Ok(n)=>n,Err(e)=>return errno::neg(e)};
- let mut ab=[[0u8;EXEC_MAX_STR];EXEC_MAX_VEC];let mut al=[0usize;EXEC_MAX_VEC];let ac=match copy_exec_vec(argv_ptr,&mut ab,&mut al){Ok(v)=>v,Err(e)=>return errno::neg(e)};
- let mut eb=[[0u8;EXEC_MAX_STR];EXEC_MAX_VEC];let mut el=[0usize;EXEC_MAX_VEC];let ec=match copy_exec_vec(envp_ptr,&mut eb,&mut el){Ok(v)=>v,Err(e)=>return errno::neg(e)};
- let mut av=["";EXEC_MAX_VEC];for i in 0..ac{av[i]=match core::str::from_utf8(&ab[i][..al[i]]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)}}
- let mut ev=["";EXEC_MAX_VEC];for i in 0..ec{ev[i]=match core::str::from_utf8(&eb[i][..el[i]]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)}}
+ /* Staging: one heap run holds argv and envp blocks (2 x 128 KiB). */
+ let pages=(2*EXEC_STAGING+4095)/4096;
+ let staging_pa=match crate::memory::alloc_contiguous(pages){Some(v)=>v,None=>return errno::neg(errno::ENOMEM)};
+ macro_rules! free_staging {()=>{for i in 0..pages{let _=crate::memory::release_frame(staging_pa+(i as u64)*4096);}}}
+ let mut staging_bytes=unsafe{core::slice::from_raw_parts_mut(crate::arch::x86_64::phys::phys_to_virt(staging_pa) as *mut u8,pages*4096)};
+ let (ab,eb)=staging_bytes.split_at_mut(EXEC_STAGING);
+ let mut al=[0usize;EXEC_MAX_VEC];let ac=match copy_exec_vec(argv_ptr,ab,&mut al){Ok(v)=>v,Err(e)=>{free_staging!();return errno::neg(e)}};
+ let mut el=[0usize;EXEC_MAX_VEC];let ec=match copy_exec_vec(envp_ptr,eb,&mut el){Ok(v)=>v,Err(e)=>{free_staging!();return errno::neg(e)}};
+ let mut av=["";EXEC_MAX_VEC];for i in 0..ac{av[i]=match core::str::from_utf8(&ab[i*EXEC_MAX_STR..i*EXEC_MAX_STR+al[i]]){Ok(v)=>v,Err(_)=>{free_staging!();return errno::neg(errno::EINVAL)}}}
+ let mut ev=["";EXEC_MAX_VEC];for i in 0..ec{ev[i]=match core::str::from_utf8(&eb[i*EXEC_MAX_STR..i*EXEC_MAX_STR+el[i]]){Ok(v)=>v,Err(_)=>{free_staging!();return errno::neg(errno::EINVAL)}}}
  let fallback=[path];let argv=if ac==0{&fallback[..]}else{&av[..ac]};
  let bootstrap=match crate::task::with_current_process(|p|p.bootstrap_cr3){Some(v)=>v,None=>return errno::neg(errno::ENOEXEC)};
  /* Resident images (initramfs) load straight from memory; files whose
     inodes carry no data pointer (ext2/ext4) stream through read_off. */
- let loaded=if node.data.is_null(){
-  match unsafe{crate::exec_runtime::load_static_file(&node,argv,&ev[..ec],path,bootstrap)}{Ok(v)=>v,Err(e)=>{crate::println!("execve: load failed path={} err={}",path,e);return errno::neg(errno::ENOEXEC)}}
+ let loaded_result=if node.data.is_null(){
+  unsafe{crate::exec_runtime::load_static_file(&node,argv,&ev[..ec],path,bootstrap)}
  }else{
   let image=unsafe{core::slice::from_raw_parts(node.data as *const u8,node.size as usize)};
-  match unsafe{crate::exec_runtime::load_static_args(image,argv,&ev[..ec],path,bootstrap)}{Ok(v)=>v,Err(e)=>{crate::println!("execve: load failed path={} err={}",path,e);return errno::neg(errno::ENOEXEC)}}
+  unsafe{crate::exec_runtime::load_static_args(image,argv,&ev[..ec],path,bootstrap)}
  };
+ free_staging!();
+ let loaded=match loaded_result{Ok(v)=>v,Err(e)=>{crate::println!("execve: load failed path={} err={}",path,e);return errno::neg(errno::ENOEXEC)}};
  match crate::task::with_current_process(|p|p.replace_image(loaded.cr3,loaded.image_slot,loaded.stack_slot,loaded.interp_slot)){Some(Ok(()))=>{},Some(Err(e))=>return errno::neg(e),None=>return errno::neg(errno::ENOEXEC)}
  let _=crate::task::with_current_process(|p|{p.set_exe_path(path);p.reset_exec_state();p.set_exec_meta(&loaded);p.fds.close_on_exec();
  /* Register the stack VMA so stacks deeper than the pre-committed top

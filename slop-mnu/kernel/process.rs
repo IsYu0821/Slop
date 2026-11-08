@@ -249,7 +249,24 @@ impl Process{
     let mut buf=[0u8;4096];
     if let Some(inode)=crate::vfs::inode_by_ino(ino){let _=crate::vfs::read_off(inode,file_off,&mut buf);}
     unsafe{core::slice::from_raw_parts_mut(crate::arch::x86_64::phys::phys_to_virt(frame)as *mut u8,4096).copy_from_slice(&buf);}
-    root.map_page(&phys,page as u64,frame,pf).map_err(|_|())?
+    root.map_page(&phys,page as u64,frame,pf).map_err(|_|())?;
+    /* Readahead: populate the following pages of the same file mapping in
+       this fault. libc and the CPython executable are read almost entirely
+       linearly, so this removes most of the per-page request cost. */
+    let ra_end=core::cmp::min(vma.end as u64, page as u64 + 8*4096);
+    let mut ra=page as u64 + 4096;
+    while ra < ra_end {
+     let present=root.query(&phys,ra).map(|(_,f)|f&crate::arch::x86_64::paging::PRESENT!=0).unwrap_or(false);
+     if present { ra += 4096; continue; }
+     let f_off=offset + (ra - vma.start as u64);
+     let frame2=match crate::memory::alloc_frame(){Some(f)=>f,None=>break};
+     unsafe{phys.table(frame2).fill(0);}
+     let mut buf2=[0u8;4096];
+     if let Some(inode)=crate::vfs::inode_by_ino(ino){let _=crate::vfs::read_off(inode,f_off,&mut buf2);}
+     unsafe{core::slice::from_raw_parts_mut(crate::arch::x86_64::phys::phys_to_virt(frame2)as *mut u8,4096).copy_from_slice(&buf2);}
+     if root.map_page(&phys,ra,frame2,pf).is_err(){let _=crate::memory::free_frame(frame2);break}
+     ra += 4096;
+    }
    }
    _=>{
     let frame=crate::memory::alloc_frame().ok_or(())?;
