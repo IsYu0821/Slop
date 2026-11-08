@@ -27,8 +27,13 @@ static mut RING:Rings=Rings([0;RING_BYTES]);
 static mut REQ:ReqBuf=ReqBuf([0;16]);
 #[repr(align(512))]struct StatusBuf([u8;1]);
 static mut BLK_STATUS:StatusBuf=StatusBuf([0;1]);
-#[repr(align(512))]struct DataBuf([u8;512]);
-static mut DATA:DataBuf=DataBuf([0;512]);
+/* The staging buffer for one request. 64 KiB so a full 128-sector block
+   read/write costs one doorbell + one completion poll instead of 128
+   round trips; the caller copies to/from its buffer afterwards. */
+const DATA_MAX:usize=128*512;
+#[repr(align(512))]struct DataBuf([u8;DATA_MAX]);
+static mut DATA:DataBuf=DataBuf([0;DATA_MAX]);
+static REQ_LOCK:IrqSpinLock<()>=IrqSpinLock::new(());
 
 fn ring()->*mut u8{unsafe{core::ptr::addr_of_mut!(RING.0)as*mut u8}}
 /* The split virtqueue layout inside the ring buffer: the descriptor table
@@ -61,14 +66,11 @@ fn setup_queue(t:&Transport,size:usize)->Result<(),&'static str>{
  Ok(())
 }
 
-fn do_request(typ:u32,sector:u64)->Result<(),i64>{
- do_request_data(typ, sector, true)
-}
 /* Flush uses a 2-descriptor chain (header + status, no data) per spec. */
 fn do_flush()->Result<(),i64>{
- do_request_data(VIRTIO_BLK_T_FLUSH, 0, false)
+ do_request_data(VIRTIO_BLK_T_FLUSH, 0, false, 0)
 }
-fn do_request_data(typ:u32,sector:u64,has_data:bool)->Result<(),i64>{
+fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i64>{
  let (t,size)={
   let blk=BLK.lock();
   if !blk.ready{return Err(crate::errno::ENODEV)}
@@ -85,7 +87,7 @@ fn do_request_data(typ:u32,sector:u64,has_data:bool)->Result<(),i64>{
   // The descriptor chain: header, [data,] status. Flush omits data.
   desc_set(r,size,0,virt_to_phys(core::ptr::addr_of!(REQ.0)as u64),16,1,1);
   if has_data {
-   desc_set(r,size,1,virt_to_phys(core::ptr::addr_of!(DATA.0)as u64),512,if typ==VIRTIO_BLK_T_IN{3}else{1},2);
+   desc_set(r,size,1,virt_to_phys(core::ptr::addr_of!(DATA.0)as u64),data_len as u32,if typ==VIRTIO_BLK_T_IN{3}else{1},2);
    desc_set(r,size,2,virt_to_phys(core::ptr::addr_of!(BLK_STATUS.0)as u64),1,2,0);
   } else {
    desc_set(r,size,1,virt_to_phys(core::ptr::addr_of!(BLK_STATUS.0)as u64),1,2,0);
@@ -166,16 +168,36 @@ pub fn init()->Result<u64,&'static str>{
 }
 pub fn ready()->bool{BLK.lock().ready}
 pub fn capacity()->u64{BLK.lock().capacity}
-pub fn read_sector(sector:u64,dst:&mut [u8])->Result<(),i64>{
- if dst.len()<512{return Err(crate::errno::EINVAL)}
- do_request(VIRTIO_BLK_T_IN,sector)?;
- unsafe{dst[..512].copy_from_slice(&DATA.0[..512]);}
+/* One request for `buf.len()` bytes starting at `sector`. `buf` must be a
+   multiple of 512 bytes and at most DATA_MAX. Serialized end to end so
+   the shared staging buffer cannot be torn by a peer CPU. */
+fn io(typ:u32,sector:u64,buf:&mut [u8])->Result<(),i64>{
+ if buf.is_empty()||buf.len()%512!=0||buf.len()>DATA_MAX{return Err(crate::errno::EINVAL)}
+ let _guard=REQ_LOCK.lock();
+ do_request_data(typ, sector, true, buf.len())?;
+ unsafe{let d=core::ptr::addr_of!(DATA.0); buf.copy_from_slice(core::slice::from_raw_parts(d.cast::<u8>(),buf.len()));}
  Ok(())
 }
+fn io_out(typ:u32,sector:u64,src:&[u8])->Result<(),i64>{
+ if src.is_empty()||src.len()%512!=0||src.len()>DATA_MAX{return Err(crate::errno::EINVAL)}
+ let _guard=REQ_LOCK.lock();
+ unsafe{let d=core::ptr::addr_of_mut!(DATA.0); core::slice::from_raw_parts_mut(d.cast::<u8>(),src.len()).copy_from_slice(src);}
+ do_request_data(typ, sector, true, src.len())
+}
+pub fn read_sector(sector:u64,dst:&mut [u8])->Result<(),i64>{
+ if dst.len()!=512{return Err(crate::errno::EINVAL)}
+ io(VIRTIO_BLK_T_IN,sector,dst)
+}
 pub fn write_sector(sector:u64,src:&[u8])->Result<(),i64>{
- if src.len()<512{return Err(crate::errno::EINVAL)}
- unsafe{DATA.0[..512].copy_from_slice(&src[..512]);}
- match do_request(VIRTIO_BLK_T_OUT,sector){Ok(())=>Ok(()),Err(e)=>Err(e)}
+ if src.len()!=512{return Err(crate::errno::EINVAL)}
+ io_out(VIRTIO_BLK_T_OUT,sector,src)
+}
+/* Bulk read/write (used by ext2/ext4 for multi-sector blocks). */
+pub fn read_sectors(sector:u64,dst:&mut [u8])->Result<(),i64>{
+ io(VIRTIO_BLK_T_IN,sector,dst)
+}
+pub fn write_sectors(sector:u64,src:&[u8])->Result<(),i64>{
+ io_out(VIRTIO_BLK_T_OUT,sector,src)
 }
 pub fn flush()->Result<(),i64>{
  do_flush()

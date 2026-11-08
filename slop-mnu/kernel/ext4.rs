@@ -32,11 +32,24 @@ fn read_bytes(off: u64, dst: &mut [u8]) -> Result<(), i64> {
     }
     let mut done = 0usize;
     while done < dst.len() {
-        let sec = (off as usize + done) / 512;
-        let soff = (off as usize + done) % 512;
+        let cur = off + done as u64;
+        let sec = (cur / 512) as u64;
+        let soff = (cur % 512) as usize;
+        /* Aligned runs go through the bulk path: one doorbell + one
+           completion poll per up-to-64 KiB, not per sector. */
+        if soff == 0 {
+            let nsec = core::cmp::min((dst.len() - done) / 512, 128);
+            if nsec > 0 {
+                if crate::driver::blk::read_sectors(sec, &mut dst[done..done + nsec * 512]).is_err() {
+                    return Err(errno::EIO);
+                }
+                done += nsec * 512;
+                continue;
+            }
+        }
         let n = core::cmp::min(dst.len() - done, 512 - soff);
         let mut frame = [0u8; 512];
-        if crate::driver::blk::read_sector(sec as u64, &mut frame).is_err() {
+        if crate::driver::blk::read_sector(sec, &mut frame).is_err() {
             return Err(errno::EIO);
         }
         dst[done..done + n].copy_from_slice(&frame[soff..soff + n]);
@@ -542,17 +555,28 @@ fn write_bytes_at(off: u64, src: &[u8]) -> Result<(), i64> {
     }
     let mut done = 0usize;
     while done < src.len() {
-        let sec = (off as usize + done) / 512;
-        let soff = (off as usize + done) % 512;
+        let cur = off + done as u64;
+        let sec = (cur / 512) as u64;
+        let soff = (cur % 512) as usize;
+        if soff == 0 {
+            let nsec = core::cmp::min((src.len() - done) / 512, 128);
+            if nsec > 0 {
+                if crate::driver::blk::write_sectors(sec, &src[done..done + nsec * 512]).is_err() {
+                    return Err(crate::errno::EIO);
+                }
+                done += nsec * 512;
+                continue;
+            }
+        }
         let n = core::cmp::min(src.len() - done, 512 - soff);
         let mut frame = [0u8; 512];
         if soff != 0 || n < 512 {
-            if crate::driver::blk::read_sector(sec as u64, &mut frame).is_err() {
+            if crate::driver::blk::read_sector(sec, &mut frame).is_err() {
                 return Err(crate::errno::EIO);
             }
         }
         frame[soff..soff + n].copy_from_slice(&src[done..done + n]);
-        if crate::driver::blk::write_sector(sec as u64, &frame).is_err() {
+        if crate::driver::blk::write_sector(sec, &frame).is_err() {
             return Err(crate::errno::EIO);
         }
         done += n;

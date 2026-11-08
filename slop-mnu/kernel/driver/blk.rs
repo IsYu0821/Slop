@@ -44,6 +44,31 @@ pub fn write_sector(sector: u64, src: &[u8]) -> Result<(), i64> {
     }
     Err(errno::ENODEV)
 }
+
+/* Bulk multi-sector I/O. virtio-blk serves these with one request; the
+   NVMe/AHCI backends fall back to per-sector requests. */
+pub fn read_sectors(sector: u64, dst: &mut [u8]) -> Result<(), i64> {
+    if crate::driver::virtio_blk::ready() {
+        return crate::driver::virtio_blk::read_sectors(sector, dst);
+    }
+    let mut done = 0usize;
+    while done < dst.len() {
+        read_sector(sector + (done / 512) as u64, &mut dst[done..done + 512])?;
+        done += 512;
+    }
+    Ok(())
+}
+pub fn write_sectors(sector: u64, src: &[u8]) -> Result<(), i64> {
+    if crate::driver::virtio_blk::ready() {
+        return crate::driver::virtio_blk::write_sectors(sector, src);
+    }
+    let mut done = 0usize;
+    while done < src.len() {
+        write_sector(sector + (done / 512) as u64, &src[done..done + 512])?;
+        done += 512;
+    }
+    Ok(())
+}
 /* Volatile-cache flush for durability (fsync path). All writes in this
    kernel are synchronous through to the device; flush pushes device caches
    to stable storage. Returns EIO if the active backend reports failure. */
