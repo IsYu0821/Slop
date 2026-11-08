@@ -329,6 +329,13 @@ pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
   OpenKind::TimerFd(_,_)=>Err(errno::EBADF),
   OpenKind::Inode(n)=>{
    let start=if flags&O_APPEND!=0{crate::vfs::inode_size(n.ino).unwrap_or(n.size)}else{offset};
+   /* RLIMIT_FSIZE: refuse to write past the process's file-size limit. */
+   let limit=crate::task::with_current_process(|p|p.rlimit[1]).unwrap_or(crate::process::RLIM_INFINITY);
+   if limit!=crate::process::RLIM_INFINITY && (start as u64)>=limit { return Err(errno::EFBIG) }
+   let src=if limit!=crate::process::RLIM_INFINITY {
+    let allowed=(limit-start as u64) as usize;
+    if allowed<src.len(){&src[..allowed]}else{src}
+   } else { src };
    let got=vfs::write(n,start,src)?;
    if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset=start+got as u64}
    Ok(got)

@@ -572,7 +572,11 @@ fn sys_newfstatat(dirfd:i64,path:u64,ptr:u64,flags:u64)->i64{
 fn field(s:&str)->[u8;65]{let mut x=[0;65];let b=s.as_bytes();let n=core::cmp::min(64,b.len());x[..n].copy_from_slice(&b[..n]);x}
 fn sys_uname(ptr:u64)->i64{let ns=crate::task::with_current_process(|p|p.ns_uts).unwrap_or(1);let hn=crate::task::uts_hostname(ns);let nodename=core::str::from_utf8(&hn).unwrap_or("slop").trim_end_matches('\0');let u=UtsName{sysname:field("Linux"),nodename:field(nodename),release:field("6.6.0-mnu"),version:field("Slop/MNU 0.51.0"),machine:field("x86_64"),domainname:field("localdomain")};copy_obj(ptr,&u)}
 fn sys_arch_prctl(code:u64,addr:u64)->i64 {const SET_FS:u64=0x1002;const GET_FS:u64=0x1003;match code{SET_FS=>if crate::process::set_fs_base(addr){0}else{errno::neg(errno::EPERM)},GET_FS=>copy_obj(addr,&crate::task::fs_base()),_=>errno::neg(errno::EINVAL)}}
-fn sys_prlimit(a:[u64;6])->i64{if a[0]!=0&&a[0]!=crate::task::current_pid() as u64{return errno::neg(errno::ESRCH)} if a[2]!=0{return errno::neg(errno::EPERM)} if a[3]!=0{copy_obj(a[3],&Rlimit{cur:u64::MAX,max:u64::MAX})}else{0}}
+fn sys_prlimit(a:[u64;6])->i64{if a[0]!=0&&a[0]!=crate::task::current_pid() as u64{return errno::neg(errno::ESRCH)} let idx=a[1] as usize; if idx>=crate::task::with_current_process(|p|p.rlimit.len()).unwrap_or(0) {return errno::neg(errno::EINVAL)}
+ let old_lim=crate::task::with_current_process(|p|p.rlimit[idx]).unwrap_or(crate::process::RLIM_INFINITY);
+ if a[2]!=0{let mut b=[0u8;16];if crate::usercopy::copy_from_user(&mut b,a[2] as usize).is_err(){return errno::neg(errno::EFAULT)} let cur=u64::from_ne_bytes(b[0..8].try_into().unwrap());let max=u64::from_ne_bytes(b[8..16].try_into().unwrap());if cur>max||max>crate::process::RLIM_INFINITY{return errno::neg(errno::EINVAL)} crate::task::with_current_process(|p|p.rlimit[idx]=cur);}
+ if a[3]!=0{copy_obj(a[3],&Rlimit{cur:old_lim,max:crate::process::RLIM_INFINITY})} else {0}
+}
 fn copy_obj<T>(dst:u64,obj:&T)->i64{let bytes=unsafe{core::slice::from_raw_parts((obj as *const T).cast::<u8>(),size_of::<T>())};match crate::usercopy::copy_to_user(dst as usize,bytes){Ok(())=>0,Err(e)=>errno::neg(e)}}
 
 fn result(r:Result<usize,i64>)->i64{match r{Ok(v)=>v as i64,Err(e)=>errno::neg(e)}}
@@ -1613,10 +1617,11 @@ fn sys_gettimeofday(tv:u64,tz:u64)->i64{
 }
 fn sys_getrlimit(resource:u64,rlim:u64)->i64{
  if rlim==0{return errno::neg(errno::EFAULT)}
- let _=resource;
- copy_obj(rlim,&Rlimit{cur:u64::MAX/4,max:u64::MAX/4})
+ let idx=resource as usize; if idx>=16{return errno::neg(errno::EINVAL)}
+ let cur=crate::task::with_current_process(|p|p.rlimit[idx]).unwrap_or(crate::process::RLIM_INFINITY);
+ copy_obj(rlim,&Rlimit{cur,max:crate::process::RLIM_INFINITY})
 }
-fn sys_setrlimit(resource:u64,rlim:u64)->i64{let _=(resource,rlim);0}
+fn sys_setrlimit(resource:u64,rlim:u64)->i64{let idx=resource as usize; if idx>=16{return errno::neg(errno::EINVAL)} let mut b=[0u8;16]; if crate::usercopy::copy_from_user(&mut b,rlim as usize).is_err(){return errno::neg(errno::EFAULT)} let cur=u64::from_ne_bytes(b[0..8].try_into().unwrap()); let max=u64::from_ne_bytes(b[8..16].try_into().unwrap()); if cur>max||max>crate::process::RLIM_INFINITY{return errno::neg(errno::EINVAL)} crate::task::with_current_process(|p|p.rlimit[idx]=cur); 0}
 fn put_u64(b:&mut[u8;144],off:usize,v:u64){b[off..off+8].copy_from_slice(&v.to_le_bytes());}
 fn rusage_buf(utime_ns:u64,stime_ns:u64,maxrss_kb:u64)->[u8;144]{
  let mut b=[0u8;144];
@@ -1631,10 +1636,11 @@ fn rusage_buf(utime_ns:u64,stime_ns:u64,maxrss_kb:u64)->[u8;144]{
 }
 fn sys_getrusage(who:u64,ru:u64)->i64{
  if ru==0{return errno::neg(errno::EFAULT)}
- let buf=if who==u64::MAX{
+ let who_i=who as i32;
+ let buf=if who_i==-1{
   let (ut,st)=crate::task::with_current_process(|p|(p.cutime_ns,p.cstime_ns)).unwrap_or((0,0));
   rusage_buf(ut,st,0)
- }else if who==0||who==1{
+ }else if who_i==0||who_i==1{
   match crate::task::with_current_vm(|p|(p.utime_ns,p.stime_ns,p.resident_pages()*4)){
    Some((ut,st,rss))=>rusage_buf(ut,st,rss),
    None=>return errno::neg(errno::ESRCH),

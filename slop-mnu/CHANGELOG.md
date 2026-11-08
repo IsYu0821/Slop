@@ -1,3 +1,9 @@
+## 0.94.0 - 2026-11-08
+- `RLIMIT`s are now real, per-process values (MS100, `docs/milestone100.md`): tracked in the process struct, inherited across fork, reported by `getrlimit`/`setrlimit`/`prlimit64` with Linux semantics (`prlimit` returns the OLD limit), validated on set (`cur<=max<=RLIM_INFINITY`), with `RLIMIT_FSIZE` enforced at write time (`EFBIG` past the limit). Defaults follow Linux (8 MiB `RLIMIT_STACK`, 4096 `RLIMIT_NOFILE`/`RLIMIT_NPROC`, unlimited elsewhere).
+- `RLIM_INFINITY` is now the Linux value (`ULONG_MAX`, printed as `-1`), matching what CPython's `resource.RLIM_INFINITY` reports.
+- `getrusage(who)` now interprets `who` as a 32-bit int (glibc zero-extends the syscall register), fixing `resource.getrusage(RUSAGE_CHILDREN)` which previously returned `EINVAL` because the kernel compared against `u64::MAX` instead of truncating.
+- Verified: acceptance PASS, differential PASS (e2fsck clean), busybox 115/115, official `test_resource` PASS (11/11), `test_int` unchanged.
+
 ## 0.93.0 - 2026-11-08
 - VMA ledger (process.rs/vm.rs): the brk path created one new ledger area per `brk(2)` growth step instead of extending the existing heap area, so a Python interpreter startup exhausted the fixed 128-entry ledger and the kernel panicked (`index out of bounds` in `vm.rs`) during directory-heavy workloads. Adjacent areas with identical kind/flags/cow now merge on insert, and the ledger limit is raised to 256. (MS99, `docs/milestone99.md`.)
 - Verified: acceptance PASS, differential PASS, fileexec PASS (ext2+ext4), busybox 115/115 (at TIMEOUT=300; at the 90s default the guest battery is load-dependent and ran out of time on a busy host twice in a row — passes consistently at 300s).
