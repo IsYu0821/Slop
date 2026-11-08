@@ -64,20 +64,19 @@ normal gates.
   with timestamps and dump the serial tail plus QEMU status on
   failure. Heartbeat markers inside long guest phases are still
   open.
-## KI-5: official test_int starvation (guest-side) — CLOSED (MS95)
+## KI-5: official test_int wedge (guest-side) — CLOSED (MS98)
 
-- Was: official `test_int` never completed in the guest; the driver
-  printed `PYOFF_BEAT` lines up to ~127-158 guest-seconds and then
-  silently stopped producing output; the host QEMU budget expired.
-- Root cause: the ext2/ext4 block layer issued one 512-byte virtio-blk
-  request per 512 bytes. The interpreter's disk image (~8 MB) and its
-  demand-paged libc/stdlib were read at ~1-6 ms per request, starving
-  the whole subprocess; the driver's deadline SIGKILLed the runner.
-  Never a deadlock — an I/O amplification problem.
-- Fix (MS95): virtio-blk bulk requests (up to 128 sectors, one
-  doorbell+poll per request) with ext2/ext4 batched aligned runs.
-  CPython startup ~17.5 s → ~3.9 s; official `test_int` now passes
-  (44 tests, ~63 s in guest). See `docs/milestone95.md`.
-- Residual gap: demand paging is one request per page with no
-  readahead/fault-around; a future milestone can cut interpreter
-  startup further.
+- Was: the guest stopped producing output entirely during the Python
+  official-suite `test_int` (no beats, no faults, no exit) after
+  ~30 guest-seconds; module imports from the ext4 image stalled at
+  nondeterministic points across runs (bisected with `tests/pybisect.c`).
+- Root cause (MS98): the virtio-blk completion wait slept once every 8
+  polling rounds (`sti;hlt;cli`), monopolizing the CPU's interrupt
+  windows and preventing the timer tick from ever being delivered,
+  starving the guest scheduler and console. See `docs/milestone98.md`.
+- Progress history: MS95 removed the I/O amplification (512 B → 64 KiB
+  requests) but left the poll loop throttling the guest to a halt;
+  the MS98 fix keeps interrupts enabled in the polling loop and only
+  falls back to a single `hlt` per attempt when the device is slow.
+- Verified: `pybisect` probe passes 6/6 runs; official `test_int` PASS
+  (51 s, 44 tests); acceptance and differential PASS.

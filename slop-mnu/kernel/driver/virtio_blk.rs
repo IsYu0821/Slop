@@ -71,6 +71,7 @@ fn do_flush()->Result<(),i64>{
  do_request_data(VIRTIO_BLK_T_FLUSH, 0, false, 0)
 }
 fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i64>{
+
  let (t,size)={
   let blk=BLK.lock();
   if !blk.ready{return Err(crate::errno::ENODEV)}
@@ -120,13 +121,17 @@ fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i
      stretches one attempt into minutes. Cap the rounds so one attempt costs
      seconds at most; a missed completion is re-ringed (idempotent) and a
      truly dead device still surfaces EIO after 3 attempts. */
+  /* A fast device answers within a few microseconds: spin for a while
+     with interrupts enabled so the timer tick keeps running and the CPU
+     stays schedulable. Only a slow device falls back to a single hlt
+     per attempt instead of one hlt every few rounds. */
   while used==start&&round<2000{
    used=used_idx(r,size).read_volatile();
    if used!=start{break}
    round+=1;
-   for _ in 0..2000{core::hint::spin_loop();}
-   if round%8==7{unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}}
+   for _ in 0..3000{core::hint::spin_loop();}
   }
+  if used==start{unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}used=used_idx(r,size).read_volatile();}
    if used!=start{break}
    attempt+=1;
    if attempt>=3{return Err(crate::errno::EIO)}

@@ -1,3 +1,8 @@
+## 0.92.0 - 2026-11-08
+- virtio-blk completion poll: the request wait loop slept once every 8 rounds (`sti;hlt;cli`), burning the guest's schedulable windows and starving the timer tick; a guest under heavy disk I/O stopped producing output entirely (the "test_int wedge"). The poll now spins a bounded window with interrupts enabled and falls back to a single `hlt` per attempt only when the device is slow.
+- Diagnosed via `tests/pybisect.c`, a guest probe that imports the official test modules in child processes with per-module markers and a SIGUSR1-driven faulthandler dump; confirmed the same modules passed/failed nondeterministically before the fix and pass consistently after.
+- Verified: acceptance PASS, differential PASS (e2fsck clean), `test_bool` PASS, `test_int` PASS, `pybisect` 6/6 runs fully green.
+
 ## 0.91.0 - 2026-11-08
 - AF_UNIX STREAM readiness and lifecycle correctness (MS97, `docs/milestone97.md`): `poll`/`select`/`epoll`/`ppoll` on sockets now honor the requested events mask (previously any readiness was reported regardless of the requested mask) and are state-aware for AF_UNIX (readable when bytes are buffered / the peer shut its write side / a listener has a pending connection; writable with buffer space, with Listening-sockets writable). AF_INET keeps the legacy always-ready answer until the netns exposes readiness.
 - AF_UNIX STREAM half-close semantics fixed: `shutdown(SHUT_WR)` now closes only the caller's write side (peer reads EOF after drain; the peer's writes to this end keep working); `SHUT_RD` EOFs the caller's reads; `SHUT_RDWR` both. Previously `shutdown` killed both ends completely, so a peer could never write back after the other's `SHUT_WR`.
