@@ -166,6 +166,7 @@ static int fail(const char *what) {
     return 1;
 }
 
+static pid_t real_pid;
 int main(int argc, char **argv) {
     static char g_bindir[128];
     {
@@ -238,8 +239,10 @@ int main(int argc, char **argv) {
     if (getcwd(cwd, sizeof(cwd)) == NULL) return fail("getcwd");
     if (chdir("/") != 0) return fail("chdir");
 
-    /* Process and identity APIs. */
-    if (getpid() <= 0) return fail("getpid");
+    /* Process and identity APIs. Capture the real pid before the seccomp
+       battery installs its getpid()-blockading filter. */
+    real_pid = getpid();
+    if (real_pid <= 0) return fail("getpid");
     if (getppid() < 0) return fail("getppid");
     if (getuid() != geteuid() || getgid() != getegid()) return fail("uid");
     if (gettid() <= 0) return fail("gettid");
@@ -1891,6 +1894,95 @@ int main(int argc, char **argv) {
         (void)unlink(pa); (void)unlink(pb);
         printf("DIFF_UNIXDG_OK\n");
     }
+
+    /* AF_UNIX STREAM: socketpair, bind/listen/connect/accept, partial I/O,
+       poll readability, half-close with EOF, SO_PEERCRED. */
+    {
+        char lp[108];
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return fail("unixstr pair");
+        {   /* partial write then partial read, byte for byte */
+            char msg[5] = "abcde";
+            if (write(sv[0], msg, 5) != 5) return fail("unixstr pair write");
+            char r3[3] = {0};
+            if (read(sv[1], r3, 3) != 3) return fail("unixstr pair partial read");
+            if (memcmp(r3, "abc", 3) != 0) return fail("unixstr pair partial content");
+            char r2[2] = {0};
+            if (read(sv[1], r2, 2) != 2) return fail("unixstr pair remain read");
+            if (memcmp(r2, "de", 2) != 0) return fail("unixstr pair remain content");
+        }
+        /* poll: readable exactly when data arrives */
+        {
+            struct pollfd pfd = { sv[1], POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 0) return fail("unixstr poll ready before send");
+        }
+        if (write(sv[0], "q", 1) != 1) return fail("unixstr pair write2");
+        {
+            struct pollfd pfd = { sv[1], POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 1) return fail("unixstr poll ready after send");
+            if (!(pfd.revents & POLLIN)) return fail("unixstr poll revents");
+            char r1[1];
+            if (read(sv[1], r1, 1) != 1) return fail("unixstr pair drain");
+        }
+        /* half-close: after SHUT_WR the peer reads EOF but may still write */
+        if (shutdown(sv[0], SHUT_WR) != 0) return fail("unixstr shutdown");
+        {
+            struct pollfd pfd = { sv[1], POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 1) return fail("unixstr poll EOF readable");
+            char eof[1];
+            if (read(sv[1], eof, 1) != 0) return fail("unixstr EOF read");
+        }
+        if (write(sv[1], "z", 1) != 1) return fail("unixstr back-write after shutdown");
+        {
+            struct pollfd pfd = { sv[0], POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 1) return fail("unixstr back-readable");
+            char z[1];
+            if (read(sv[0], z, 1) != 1) return fail("unixstr back read");
+        }
+        {   /* SO_PEERCRED reports the creator's pid/uid/gid */
+            struct ucred cred; socklen_t clen = sizeof cred;
+            memset(&cred, 0, sizeof cred);
+            if (getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) return fail("unixstr getsockopt peercred");
+            if (cred.pid != real_pid) return fail("unixstr peercred pid");
+            if (cred.uid != getuid()) return fail("unixstr peercred uid");
+            if (cred.gid != getgid()) return fail("unixstr peercred gid");
+        }
+        close(sv[0]); close(sv[1]);
+        /* bind/listen/connect/accept with poll readiness */
+        snprintf(lp, sizeof lp, "/tmp/slop-ls-%d", (int)getpid());
+        unlink(lp);
+        int lst = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (lst < 0) return fail("unixstr listen sock");
+        struct sockaddr_un la;
+        memset(&la, 0, sizeof la);
+        la.sun_family = AF_UNIX;
+        snprintf(la.sun_path, sizeof la.sun_path, "%s", lp);
+        if (bind(lst, (struct sockaddr *)&la, sizeof la) != 0) return fail("unixstr bind");
+        if (listen(lst, 2) != 0) return fail("unixstr listen");
+        {
+            struct pollfd pfd = { lst, POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 0) return fail("unixstr listen poll before connect");
+        }
+        int cli = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (cli < 0) return fail("unixstr cli sock");
+        if (connect(cli, (struct sockaddr *)&la, sizeof la) != 0) return fail("unixstr connect");
+        {
+            struct pollfd pfd = { lst, POLLIN, 0 };
+            if (poll(&pfd, 1, 0) != 1) return fail("unixstr listen poll after connect");
+        }
+        int acc = accept(lst, NULL, NULL);
+        if (acc < 0) return fail("unixstr accept");
+        if (write(cli, "mn", 2) != 2) return fail("unixstr cli write");
+        {
+            char abuf[2] = {0};
+            if (read(acc, abuf, 2) != 2) return fail("unixstr acc read");
+            if (memcmp(abuf, "mn", 2) != 0) return fail("unixstr acc content");
+        }
+        close(acc); close(cli); close(lst);
+        unlink(lp);
+        printf("DIFF_UNIXSTR_OK\n");
+    }
+
 
     /* dirfd-relative *at: openat/mkdirat/unlinkat/newfstatat/statx/
        faccessat/fchmodat/fchownat/utimensat/execveat and, where the

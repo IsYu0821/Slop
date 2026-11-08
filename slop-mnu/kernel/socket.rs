@@ -32,10 +32,15 @@ impl AncItem{const fn empty()->Self{Self{pos:0,data:AncData::empty()}}}
 impl DgramMsg{const fn empty()->Self{Self{len:0,src_len:0,src:[0;PATH_MAX],data:[0;DGRAM_DATA_MAX],nfds:0,fds:[0;ANC_FDS_MAX],cred:false,cred_pid:0,cred_uid:0,cred_gid:0}}}
 struct Socket{
  used:bool,kind:SockKind,state:SockState,
+ /* Creator's credentials, captured at socket() time; what SO_PEERCRED reports. */
+ cred_pid:u32,cred_uid:u32,cred_gid:u32,
  path:[u8;PATH_MAX],path_len:usize,
  peer:Option<u8>,
  buf:[u8;CAPACITY],head:usize,len:usize,
- peer_closed:bool,
+ /* peer_closed: the PEER closed its write side (my reads see EOF after
+    draining). gone: the peer destroyed the socket. write_closed: I closed
+    my own write side. */
+ peer_closed:bool,write_closed:bool,gone:bool,
  dgram_peer:[u8;PATH_MAX],dgram_peer_len:usize,has_dgram_peer:bool,
  dgram_q:[DgramMsg;DGRAM_QUEUE],dgram_head:usize,dgram_len:usize,
  readq:WaitQueue,writeq:WaitQueue,
@@ -49,7 +54,7 @@ struct Socket{
  passcred:bool,
 }
 impl Socket{
- const fn new()->Self{Self{used:false,kind:SockKind::Stream,state:SockState::Unbound,path:[0;PATH_MAX],path_len:0,peer:None,buf:[0;CAPACITY],head:0,len:0,peer_closed:false,dgram_peer:[0;PATH_MAX],dgram_peer_len:0,has_dgram_peer:false,dgram_q:[DgramMsg::empty();DGRAM_QUEUE],dgram_head:0,dgram_len:0,readq:WaitQueue::new(),writeq:WaitQueue::new(),acceptq:WaitQueue::new(),write_total:0,read_total:0,anc_q:[AncItem::empty();ANC_QUEUE],anc_head:0,anc_len:0,passcred:false}}
+ const fn new()->Self{Self{used:false,kind:SockKind::Stream,state:SockState::Unbound,cred_pid:0,cred_uid:0,cred_gid:0,path:[0;PATH_MAX],path_len:0,peer:None,buf:[0;CAPACITY],head:0,len:0,peer_closed:false,write_closed:false,gone:false,dgram_peer:[0;PATH_MAX],dgram_peer_len:0,has_dgram_peer:false,dgram_q:[DgramMsg::empty();DGRAM_QUEUE],dgram_head:0,dgram_len:0,readq:WaitQueue::new(),writeq:WaitQueue::new(),acceptq:WaitQueue::new(),write_total:0,read_total:0,anc_q:[AncItem::empty();ANC_QUEUE],anc_head:0,anc_len:0,passcred:false}}
  fn path_bytes(&self)->&[u8]{&self.path[..self.path_len]}
  fn free(&mut self){
   /* Release any in-flight passed fds so they do not leak when the socket
@@ -91,7 +96,7 @@ pub fn socket(kind:u32)->Result<u8,i64>{
   /* Fully reset: a reused slot must not inherit peer_closed, buffers or
      waiters from its previous incarnation (stale peer_closed caused
      EPIPE on fresh socketpairs). */
-  if !s.used{*s=Socket::new();s.used=true;s.kind=sk;s.state=SockState::Unbound;*PENDING[i as usize].lock()=[(None,None);16];return Ok(i as u8)}
+  if !s.used{let (pid,uid,gid)=crate::task::with_current_process(|p|(crate::task::current_pid(),p.euid,p.egid)).unwrap_or((0,0,0));*s=Socket::new();s.used=true;s.kind=sk;s.state=SockState::Unbound;s.cred_pid=pid;s.cred_uid=uid;s.cred_gid=gid;*PENDING[i as usize].lock()=[(None,None);16];return Ok(i as u8)}
  }
  Err(errno::EMFILE)
 }
@@ -386,7 +391,7 @@ pub fn send_anc(id:u8,data:&[u8],nonblock:bool,mut anc:AncData)->Result<usize,i6
  loop{
   let slot_ok={
    let p=SOCKS[peer as usize].lock();
-   if p.peer_closed{return Err(errno::EPIPE)}
+   if p.gone{return Err(errno::EPIPE)}
    p.anc_len<ANC_QUEUE
   };
   if slot_ok{break}
@@ -527,11 +532,12 @@ pub fn send(id:u8,data:&[u8],nonblock:bool)->Result<usize,i64>{
   return Err(errno::ENOTCONN);
  }
  let peer=match SOCKS[id as usize].lock().peer{Some(p)=>p,None=>return Err(errno::ENOTCONN)};
+  if SOCKS[id as usize].lock().write_closed{return Err(errno::EPIPE)}
   let mut done=0usize;
  while done<data.len(){
   let registered={
    let mut p=SOCKS[peer as usize].lock();
-   if p.peer_closed{return if done>0{Ok(done)}else{Err(errno::EPIPE)}}
+   if p.gone{return if done>0{Ok(done)}else{Err(errno::EPIPE)}}
    if p.len<CAPACITY{
     let n=core::cmp::min(CAPACITY-p.len,data.len()-done);
     let base=p.head+p.len;
@@ -572,19 +578,62 @@ pub fn recv(id:u8,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
    crate::task::block_current();
   }
  }
- /* Half-closes: the peer observes EOF while this end may still read. */
-pub fn shutdown(id:u8)->Result<(),i64>{
+ /* poll/select/epoll readiness: readable when data is buffered, the peer
+   closed (EOF), or a listening socket has a pending connection; writable
+   when there is buffer space. AF_INET ids keep the legacy answer. */
+pub fn poll_readable(id:u8)->bool{
+ if inet_kind(id).is_some(){return true}
+ if !valid(id){return false}
+ let s=SOCKS[id as usize].lock();
+ if !s.used{return false}
+ match s.kind{
+  SockKind::Stream=>{
+   if s.state==SockState::Listening{
+    return PENDING[id as usize].lock().iter().any(|e|e.0.is_some());
+   }
+   s.len>0||s.peer_closed
+  }
+  SockKind::Dgram=>s.dgram_len>0,
+ }
+}
+pub fn poll_writable(id:u8)->bool{
+ if inet_kind(id).is_some(){return true}
+ if !valid(id){return false}
+ let s=SOCKS[id as usize].lock();
+ if !s.used{return false}
+ match s.kind{
+  SockKind::Stream=>s.state==SockState::Listening||(!s.write_closed&&s.len<CAPACITY),
+  SockKind::Dgram=>s.dgram_len<DGRAM_QUEUE,
+ }
+}
+/* SO_PEERCRED source: the creator's credentials recorded at socket(). */
+pub fn creds_of(id:u8)->Option<(u32,u32,u32)>{
+ if !valid(id){return None}
+ let s=SOCKS[id as usize].lock();
+ if !s.used{return None}
+ Some((s.cred_pid,s.cred_uid,s.cred_gid))
+}
+
+/* Half-closes. SHUT_WR (1) kills only my write side: the peer reads EOF
+   after draining, and may still write to me. SHUT_RD (0) makes my reads
+   return EOF immediately. SHUT_RDWR (2) does both. */
+pub fn shutdown(id:u8,how:i32)->Result<(),i64>{
  if let Some(tcp)=inet_kind(id){
-  return if tcp{crate::net::tcp_shutdown(id-INET_TCP_BASE,1)}else{Ok(())};
+  return if tcp{crate::net::tcp_shutdown(id-INET_TCP_BASE,how)}else{Ok(())};
  }
  if !valid(id){return Err(errno::EBADF)}
  if matches!(kind_of(id),Some(SockKind::Dgram)){return Ok(());}
- let peer=SOCKS[id as usize].lock().peer;
- SOCKS[id as usize].lock().peer_closed=true;
- if let Some(p)=peer{
-  let mut ps=SOCKS[p as usize].lock();
-  ps.peer_closed=true;
-  ps.readq.wake_all();
+ if how==0||how==2{
+  SOCKS[id as usize].lock().peer_closed=true;
+ }
+ if how==1||how==2{
+  let peer=SOCKS[id as usize].lock().peer;
+  SOCKS[id as usize].lock().write_closed=true;
+  if let Some(p)=peer{
+   let mut ps=SOCKS[p as usize].lock();
+   ps.peer_closed=true;
+   ps.readq.wake_all();
+  }
  }
  Ok(())
 }
@@ -602,6 +651,7 @@ pub fn close(id:u8){
  if let Some(p)=peer{
   let mut ps=SOCKS[p as usize].lock();
   ps.peer_closed=true;
+  ps.gone=true;
   ps.readq.wake_all();
  }
 }

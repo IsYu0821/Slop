@@ -956,6 +956,8 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
    if let Err(e)=crate::usercopy::copy_from_user(&mut b,(fds as usize)+(i as usize*8)){return errno::neg(e)}
    let fd=i32::from_ne_bytes(b[0..4].try_into().unwrap());
    if fd<0{continue}
+   /* Linux poll reports only the requested events. */
+   let want=u16::from_ne_bytes([b[4],b[5]]);
    match fd_id(fd as u64){
     Some(id)=>{
      /* A descriptor is readable when it has data or is at EOF. */
@@ -963,7 +965,7 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::Console)=>true,
        Some(crate::fd::OpenKind::PipeRead(_))=>true,
        Some(crate::fd::OpenKind::Inode(_))=>true,
-       Some(crate::fd::OpenKind::Socket(_))=>true,
+       Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),
        Some(crate::fd::OpenKind::EventFd(c,_))=>c!=0,
        Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),
        Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),
@@ -971,14 +973,15 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
       };
      let writable=match crate::fd::kind(id){
       Some(crate::fd::OpenKind::Console)|Some(crate::fd::OpenKind::PipeWrite(_))=>true,
-      Some(crate::fd::OpenKind::Socket(_))=>true,
+      Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),
       Some(crate::fd::OpenKind::EventFd(_, _))=>true,
       _=>false,
      };
-     if readable||writable{
-      let mut rev=0u16;
-      if readable{rev|=0x1}
-      if writable{rev|=0x4}
+     /* Honor the requested mask: only report events the caller asked for. */
+     let mut rev=0u16;
+     if want&0x1!=0 && readable{rev|=0x1}
+     if want&0x4!=0 && writable{rev|=0x4}
+     if rev!=0{
       let addr=(fds as usize)+(i as usize*8)+6;
       if let Err(e)=crate::usercopy::copy_to_user(addr,&rev.to_ne_bytes()){return errno::neg(e)}
       ready+=1;
@@ -1344,7 +1347,7 @@ fn sys_shutdown(fd:usize,how:i32)->i64{
   if tcp{return match crate::net::tcp_shutdown(sock-crate::socket::INET_TCP_BASE,how){Ok(())=>0,Err(e)=>errno::neg(e)}}
   return 0;
  }
- match crate::socket::shutdown(sock){Ok(())=>0,Err(e)=>errno::neg(e)}
+ match crate::socket::shutdown(sock,how){Ok(())=>0,Err(e)=>errno::neg(e)}
 }
 fn sys_getpeername(fd:usize,addr:u64,addrlen:u64)->i64{
  if netlink_fd(fd){return errno::neg(errno::ENOTCONN);}
@@ -1692,8 +1695,8 @@ fn select_impl(nfds:i32,rfds:u64,wfds:u64,efds:u64,mut to_ns:u64,has_timeout:boo
    if !want_r&&!want_w{continue;}
    match fd_id(fd as u64){
     Some(id)=>{
-     let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(_))=>true,Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(_))=>true,Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),_=>false};
-     let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)|Some(crate::fd::OpenKind::PipeWrite(_))|Some(crate::fd::OpenKind::Socket(_))=>true,_=>false};
+     let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(_))=>true,Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),_=>false};
+     let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)|Some(crate::fd::OpenKind::PipeWrite(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),_=>false};
      if want_r&&readable{bit_set(&mut r_out,fd);ready+=1;}
      if want_w&&writable{bit_set(&mut w_out,fd);ready+=1;}
     }
@@ -2541,7 +2544,7 @@ fn epoll_ready(epfd:usize,events:u32,fd:usize)->bool{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeRead(p)=>crate::pipe::has_data(p),
   crate::fd::OpenKind::Inode(_)=>true,
-  crate::fd::OpenKind::Socket(_)=>true,
+  crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_readable(sid),
   crate::fd::OpenKind::CharDevice(_)=>true,
   crate::fd::OpenKind::EventFd(c,_)=>c!=0,
   crate::fd::OpenKind::SignalFd(mask)=>crate::fd::signalfd_readable(mask),
@@ -2551,7 +2554,7 @@ fn epoll_ready(epfd:usize,events:u32,fd:usize)->bool{
  let writable=match id{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::has_space(p),
-  crate::fd::OpenKind::Socket(_)=>true,
+  crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_writable(sid),
   crate::fd::OpenKind::CharDevice(_)=>true,
   crate::fd::OpenKind::EventFd(_,_)=>true,
   _=>false,
@@ -3047,6 +3050,20 @@ fn sys_getsockopt(fd:usize,_level:i32,_optname:i32,optval:u64,optlen:u64)->i64{
    let v=match crate::socket::get_passcred(sock){Ok(on)=>if on{1i32}else{0i32},Err(_)=>0i32};
    let _=crate::usercopy::copy_to_user(optval as usize,&v.to_ne_bytes());
    let _=crate::usercopy::copy_to_user(optlen as usize,&4u32.to_ne_bytes());
+  }
+  return 0
+ }
+ /* SO_PEERCRED (level SOL_SOCKET=1, optname 17): struct ucred{pid,uid,gid}
+    of the process that created the peer, captured at socket creation. */
+ if _level==1&&_optname==17&&crate::socket::inet_kind(sock).is_none(){
+  if optval!=0 {
+   let (pid,uid,gid)=match crate::socket::creds_of(sock){Some(v)=>v,None=>return errno::neg(errno::ENOTSOCK)};
+   let mut buf=[0u8;12];
+   buf[0..4].copy_from_slice(&(pid as i32).to_ne_bytes());
+   buf[4..8].copy_from_slice(&uid.to_ne_bytes());
+   buf[8..12].copy_from_slice(&gid.to_ne_bytes());
+   if crate::usercopy::copy_to_user(optval as usize,&buf).is_err(){return errno::neg(errno::EFAULT)}
+   if optlen!=0{let l=12u32;let _=crate::usercopy::copy_to_user(optlen as usize,&l.to_ne_bytes());}
   }
   return 0
  }
