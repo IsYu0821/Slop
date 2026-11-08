@@ -1,5 +1,5 @@
 //! Architecture-neutral virtual-memory area ledger. Hardware PTE work stays in arch.
-pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=128;
+pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=256;
 // Anonymous mappings live in PML4 slot 130. The region is alone in its
 // page table slot: two regions that share a slot also share the lower
 // level indices, so a mapping in one of them would overwrite the page
@@ -20,6 +20,28 @@ impl Map{
   pub fn insert(&mut self,start:usize,len:usize,flags:VmFlags,kind:VmKind,cow:bool)->Result<(),i64>{
   if start%PAGE_SIZE!=0||len==0{return Err(crate::errno::EINVAL)} let end=start.checked_add(align_up(len)?).ok_or(crate::errno::ENOMEM)?;
   if start<crate::usercopy::USER_MIN||end>crate::usercopy::USER_MAX{return Err(crate::errno::ENOMEM)}
+  /* Merge with a contiguous neighbor of the same kind/flags/cow instead
+     of burning a slot per growth step (the brk path inserts one piece per
+     call, which otherwise exhausts the ledger). */
+  for i in 0..self.len{
+   let a=&self.areas[i];
+   let merge_prev=a.end==start&&a.kind==kind&&a.flags==flags&&a.cow==cow;
+   let merge_next=a.start==end&&a.kind==kind&&a.flags==flags&&a.cow==cow;
+   if merge_prev{self.areas[i].end=end;
+    /* Absorb a following contiguous area when it matches. */
+    if i+1<self.len&&self.areas[i+1].start==end&&self.areas[i+1].kind==kind&&self.areas[i+1].flags==flags&&self.areas[i+1].cow==cow{
+     self.areas[i].end=self.areas[i+1].end;
+     for j in i+1..self.len-1{self.areas[j]=self.areas[j+1];}
+     self.len-=1;}
+    return Ok(())}
+   if merge_next{self.areas[i].start=start;
+    /* Absorb a preceding contiguous area when it matches. */
+    if i>0&&self.areas[i-1].end==start&&self.areas[i-1].kind==kind&&self.areas[i-1].flags==flags&&self.areas[i-1].cow==cow{
+     self.areas[i-1].end=self.areas[i].end;
+     for j in i..self.len-1{self.areas[j]=self.areas[j+1];}
+     self.len-=1;}
+    return Ok(())}
+  }
   if self.len==MAX_AREAS{return Err(crate::errno::ENOMEM)}
   if self.areas[..self.len].iter().any(|a|start<a.end&&a.start<end){return Err(crate::errno::EEXIST)}
   let mut at=self.len;for i in 0..self.len{if start<self.areas[i].start{at=i;break}}
@@ -34,7 +56,7 @@ impl Map{
   let mut out=[Area::default();MAX_AREAS];let mut n=0usize;
   for i in 0..self.len{
    let a=self.areas[i];
-   if a.end<=start||a.start>=end{out[n]=a;n+=1;continue}
+   if a.end<=start||a.start>=end{if n==MAX_AREAS{return Err(crate::errno::ENOMEM)}out[n]=a;n+=1;continue}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
    if a.end>end{out[n]=Area{start:end,..a};n+=1}
   }
@@ -48,7 +70,7 @@ impl Map{
   let mut n=0usize;
   for i in 0..self.len{
    let a=self.areas[i];
-   if a.end<=start||a.start>=end{out[n]=a;n+=1;continue}
+   if a.end<=start||a.start>=end{if n==MAX_AREAS{return Err(crate::errno::ENOMEM)}out[n]=a;n+=1;continue}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
    if a.end>end{out[n]=Area{start:end,..a};n+=1}
   }
@@ -69,7 +91,7 @@ impl Map{
   let mut n=0usize;
   for i in 0..self.len{
    let a=self.areas[i];
-   if a.end<=start||a.start>=end{out[n]=a;n+=1;continue}
+   if a.end<=start||a.start>=end{if n==MAX_AREAS{return Err(crate::errno::ENOMEM)}out[n]=a;n+=1;continue}
    if n+3>MAX_AREAS{return Err(crate::errno::ENOMEM)}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
    out[n]=Area{start:core::cmp::max(a.start,start),end:core::cmp::min(a.end,end),flags,..a};n+=1;

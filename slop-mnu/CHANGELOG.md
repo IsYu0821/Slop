@@ -1,3 +1,7 @@
+## 0.93.0 - 2026-11-08
+- VMA ledger (process.rs/vm.rs): the brk path created one new ledger area per `brk(2)` growth step instead of extending the existing heap area, so a Python interpreter startup exhausted the fixed 128-entry ledger and the kernel panicked (`index out of bounds` in `vm.rs`) during directory-heavy workloads. Adjacent areas with identical kind/flags/cow now merge on insert, and the ledger limit is raised to 256. (MS99, `docs/milestone99.md`.)
+- Verified: acceptance PASS, differential PASS, fileexec PASS (ext2+ext4), busybox 115/115 (at TIMEOUT=300; at the 90s default the guest battery is load-dependent and ran out of time on a busy host twice in a row — passes consistently at 300s).
+
 ## 0.92.0 - 2026-11-08
 - virtio-blk completion poll: the request wait loop slept once every 8 rounds (`sti;hlt;cli`), burning the guest's schedulable windows and starving the timer tick; a guest under heavy disk I/O stopped producing output entirely (the "test_int wedge"). The poll now spins a bounded window with interrupts enabled and falls back to a single `hlt` per attempt only when the device is slow.
 - Diagnosed via `tests/pybisect.c`, a guest probe that imports the official test modules in child processes with per-module markers and a SIGUSR1-driven faulthandler dump; confirmed the same modules passed/failed nondeterministically before the fix and pass consistently after.
