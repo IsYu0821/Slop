@@ -288,6 +288,12 @@ pub fn with_current_vm<R>(f:impl FnOnce(&mut Process)->R)->Option<R>{
  procs[use_slot].as_mut().map(f)
 }
 pub fn has_current_process()->bool{let m=SCHED.lock().cpu_current[cpu()];if m==IDLE_USIZE{return false}PROCS.lock()[m].is_some()}
+/* Sums the accounted CPU ticks of a process and all its live threads. */
+pub fn process_cpu_ns_sum(tgid:u32)->u64{
+ let slots:[u32;MAX_TASKS]={let s=SCHED.lock();let mut v=[0;MAX_TASKS];let mut n=0;for i in 0..MAX_TASKS{let t=&s.tasks[i];if t.state==State::Unused{continue}if t.tgid==tgid{v[n]=i as u32;n+=1}}(v)};
+ let mut procs=PROCS.lock();let mut total=0u64;for i in 0..MAX_TASKS{let s=slots[i];if s==0&&i>0{break}if let Some(p)=procs[s as usize].as_ref(){total=total.saturating_add(p.utime_ns).saturating_add(p.stime_ns)}}total
+}
+
 /* Immutable view of another live process, for /proc/<pid> introspection. */
 pub fn with_process_pid<R>(pid:u32,f:impl FnOnce(&Process)->R)->Option<R>{let slot={let s=SCHED.lock();(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state!=State::Unused)?};let procs=PROCS.lock();procs[slot].as_ref().map(f)}
 pub fn live_pids(mut cb:impl FnMut(u32)){let s=SCHED.lock();let mut seen=[0u32;MAX_TASKS];let mut n=0usize;for t in &s.tasks{if t.state==State::Unused||t.is_thread||seen[..n].contains(&t.pid){continue}seen[n]=t.pid;n+=1;cb(t.pid);}}

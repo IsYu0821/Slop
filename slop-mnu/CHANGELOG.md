@@ -1,3 +1,9 @@
+## 0.95.0 - 2026-11-08
+- POSIX CPU clocks for real threads (MS101, `docs/milestone101.md`): `clock_gettime`/`clock_getres` on `CLOCK_PROCESS_CPUTIME_ID` now sum the accounted ticks of the leader and every live thread (previously only the calling process's own ticks, and per-thread times vanished from the process clock); `CLOCK_THREAD_CPUTIME_ID` returns the calling thread's own ticks.
+- glibc-encoded CPU clocks: `pthread_getcpuclockid`/`clock_getcpuclockid` IDs now decode and resolve to the right task (previously `EINVAL`); the glibc encoding lives in the low 32 bits with the sign in bit 31, so the ID is truncated to 32 bits before decoding (the top half of the syscall register is zero for negative IDs). Dead threads report `EINVAL` (Linux reports `ESRCH` — matching exactly is future work).
+- New guest smoke: `tests/glibc-clock.c` + `tools/glibc-clock-test.sh`, unmodified host-glibc dynamic binary exercising `pthread_getcpuclockid`/`clock_gettime`/`clock_getres`.
+- Verified: official `test_time` PASS (59/59, 3 skip), acceptance PASS, differential PASS (e2fsck clean, exact free counts).
+
 ## 0.94.0 - 2026-11-08
 - `RLIMIT`s are now real, per-process values (MS100, `docs/milestone100.md`): tracked in the process struct, inherited across fork, reported by `getrlimit`/`setrlimit`/`prlimit64` with Linux semantics (`prlimit` returns the OLD limit), validated on set (`cur<=max<=RLIM_INFINITY`), with `RLIMIT_FSIZE` enforced at write time (`EFBIG` past the limit). Defaults follow Linux (8 MiB `RLIMIT_STACK`, 4096 `RLIMIT_NOFILE`/`RLIMIT_NPROC`, unlimited elsewhere).
 - `RLIM_INFINITY` is now the Linux value (`ULONG_MAX`, printed as `-1`), matching what CPython's `resource.RLIM_INFINITY` reports.

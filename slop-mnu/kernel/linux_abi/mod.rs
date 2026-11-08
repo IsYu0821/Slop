@@ -629,14 +629,40 @@ fn sys_execve_resolved(path:&str,argv_ptr:u64,envp_ptr:u64)->i64{
  crate::println!("execve: committed {} rip={:#x} rsp={:#x}",path,loaded.entry,loaded.rsp);0
 }
 
+/* Decodes the glibc-encoded CPU clock IDs: a negative ID carries the
+   tid/pid in the high bits and the kind in the low three bits. */
+fn decode_encoded_cpu_clock(clock:u64)->Option<(bool,u64)>{
+ /* glibc encodes CPU clocks in the low 32 bits with the sign in bit 31;
+    the top half of the syscall register is zero, so truncate first. */
+ let c=clock as u32 as i32;
+ if c>=0{return None}
+ let ac=-(c as i64) as u64;
+ let tag=ac&7;
+ let id=(ac-tag)/8;
+ match tag{
+  2=>Some((true,id)),   /* thread clock: -(tid<<3|2) */
+  6=>Some((false,id)),  /* process clock: -(pid<<3|6); pid==0 means caller */
+  _=>None,
+ }
+}
 fn clock_ns(clock:u64)->Option<u64>{
  match clock{
   0|5|8|11=>Some(crate::time::realtime_ns()),
   1|4|6|7|9|10=>Some(crate::time::monotonic_ns()),
   /* Clone tasks are separate processes in this kernel, so the process and
      thread CPU clocks coincide with the caller's own accounted ticks. */
-  2|3=>Some(crate::task::with_current_process(|p|p.utime_ns.saturating_add(p.stime_ns)).unwrap_or(0)),
-  _=>None
+  2=>Some(crate::task::process_cpu_ns_sum(crate::task::current_tgid())),
+  3=>Some(crate::task::with_current_process(|p|p.utime_ns.saturating_add(p.stime_ns)).unwrap_or(0)),
+  _=>{
+   if let Some((thread,id))=decode_encoded_cpu_clock(clock){
+    if thread{
+     crate::task::with_process_pid(id as u32,|p|p.utime_ns.saturating_add(p.stime_ns))
+    }else{
+     let tgid=if id==0{crate::task::current_tgid()}else{id as u32};
+     Some(crate::task::process_cpu_ns_sum(tgid))
+    }
+   }else{None}
+  }
  }
 }
 fn sys_clock_gettime(clock:u64,ptr:u64)->i64{
