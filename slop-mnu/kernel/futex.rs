@@ -5,6 +5,7 @@
 //! Linux wake/wait semantics for those ops are preserved, including the
 //! EAGAIN value race check.
 use crate::{errno,sync::SpinLock,task};
+use core::sync::atomic::{AtomicU64,Ordering};
 pub const FUTEX_WAIT:u32=0;pub const FUTEX_WAKE:u32=1;
 pub const FUTEX_WAIT_BITSET:u32=9;pub const FUTEX_WAKE_BITSET:u32=10;
 pub const FUTEX_PRIVATE_FLAG:u32=0x80;pub const FUTEX_CLOCK_REALTIME:u32=0x100;
@@ -13,6 +14,10 @@ const MAX_WAITERS:usize=64;
 struct Waiter{used:bool,uaddr:u64,pid:u32,bitset:u32}
 const EMPTY:Waiter=Waiter{used:false,uaddr:0,pid:0,bitset:0};
 static WAITERS:SpinLock<[Waiter;MAX_WAITERS]>=SpinLock::new([EMPTY;MAX_WAITERS]);
+static WAKE_MISSES:AtomicU64=AtomicU64::new(0);
+pub fn wake_misses()->u64{WAKE_MISSES.load(Ordering::Relaxed)}
+pub fn waiter_count()->u64{WAITERS.lock().iter().filter(|e|e.used).count()as u64}
+pub fn process_exit(pid:u32){let mut w=WAITERS.lock();for e in w.iter_mut(){if e.used&&e.pid==pid{*e=EMPTY;}}}
 /* Reads the u32 the kernel compares against the caller-supplied value. */
 fn peek(addr:u64)->Result<u32,i64>{
  let mut b=[0u8;4];
@@ -104,9 +109,9 @@ pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
   }
   (t,n)
  };
- for &pid in targets.0.iter().take(targets.1){
-  task::wake_pid(pid);
-  woken+=1;
+  for &pid in targets.0.iter().take(targets.1){
+   if !task::wake_pid(pid){WAKE_MISSES.fetch_add(1,Ordering::Relaxed);}
+   woken+=1;
  }
  Ok(woken)
 }

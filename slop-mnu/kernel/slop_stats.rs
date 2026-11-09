@@ -169,6 +169,8 @@ pub fn snapshot() -> Scalar {
     put(b"brk_calls", BRK_CALLS.load(Ordering::Relaxed));
     put(b"futex_wait", FUTEX_WAIT.load(Ordering::Relaxed));
     put(b"futex_wake", FUTEX_WAKE.load(Ordering::Relaxed));
+    put(b"futex_wake_miss",crate::futex::wake_misses());
+    put(b"futex_waiters",crate::futex::waiter_count());
     put(b"blk_read_req", BLK_READ_REQ.load(Ordering::Relaxed));
     put(b"blk_write_req", BLK_WRITE_REQ.load(Ordering::Relaxed));
     put(b"blk_flush_req", BLK_FLUSH_REQ.load(Ordering::Relaxed));

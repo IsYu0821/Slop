@@ -178,7 +178,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::IO_URING_REGISTER=>sys_io_uring_register(a[0] as usize,a[1] as u32,a[2],a[3] as u32),
     nr::PIDFD_OPEN=>sys_pidfd_open(a[0] as u32,a[1]), nr::PIDFD_SEND_SIGNAL=>sys_pidfd_send_signal(a[0] as usize,a[1] as i32,a[2],a[3]),
     nr::PIDFD_GETFD=>errno::neg(errno::ENOSYS),
-    nr::EXIT|nr::EXIT_GROUP=>crate::task::exit(a[0] as i32), _=>errno::neg(errno::ENOSYS),
+    nr::EXIT=>crate::task::exit(a[0] as i32), nr::EXIT_GROUP=>crate::task::exit_group(a[0] as i32), _=>errno::neg(errno::ENOSYS),
 }}
 fn fd_id(fd:u64)->Option<u32>{let r=crate::task::with_current_process(|p|p.fds.get(fd as usize)).flatten();r}
 fn fd_nlink(ino:u64,rdev:u64)->u32{

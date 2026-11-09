@@ -30,8 +30,9 @@ pub unsafe fn init(kernel_stack_top:u64){
 }
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn syscall_dispatch_raw(nr:u64,a1:u64,a2:u64,a3:u64,a4:u64,a5:u64,a6:u64)->i64{
-  if nr>=200||nr==41||nr==42||nr==43||nr==49||nr==50||nr==57{}
+ if nr>=200||nr==41||nr==42||nr==43||nr==49||nr==50||nr==57{}
  crate::task::stack_guard();
+ crate::task::exit_group_pending();
   let sample=crate::task::note_syscall(nr);
   let t0=if sample{crate::arch::x86_64::tsc::rdtsc()}else{0};
  /* A SIGSTOP requested while running user code takes effect before the next
@@ -39,6 +40,7 @@ pub extern "sysv64" fn syscall_dispatch_raw(nr:u64,a1:u64,a2:u64,a3:u64,a4:u64,a
     its return path. stop_current parks; on SIGCONT the syscall runs. */
  if let Some(sig)=crate::task::stop_requested(){crate::task::stop_current(sig);}
   let r=linux_abi::dispatch(nr,[a1,a2,a3,a4,a5,a6]);
+  crate::task::exit_group_pending();
  /* Yield point for explicit reschedule requests (reschedule IPIs and
     lifecycle kicks): hand over when asked. Broadcast preemption on every
     syscall is deliberately avoided; the 1ms timer trap bounds the

@@ -5,7 +5,7 @@
 //! under the scheduler lock, so the same task can never run on two CPUs at
 //! once. A CPU with no runnable task parks in its per-CPU idle loop (sti/hlt)
 //! and is woken by the timer tick or by a reschedule IPI from a waker.
-use core::sync::atomic::{AtomicBool,AtomicU32,AtomicU64,Ordering};
+use core::sync::atomic::{AtomicBool,AtomicI32,AtomicU32,AtomicU64,Ordering};
 use crate::process::Process;
 use crate::sync::IrqSpinLock;
 const MAX_TASKS:usize=32;
@@ -77,6 +77,9 @@ static CPU_TSTAGE:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static RUNQ_CANDIDATE_PID:AtomicU32=AtomicU32::new(0);
 static RUNQ_YIELD_CURRENT_PID:AtomicU32=AtomicU32::new(0);
 static DEFER_SYSCALL_YIELD:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
+static GROUP_EXIT_PENDING:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
+static GROUP_EXIT_CODE:[AtomicI32;MAX_TASKS]=[const{AtomicI32::new(0)};MAX_TASKS];
+static GROUP_EXIT_ACTIVE:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 pub fn note_timer_tick(){let c=cpu();if c<NCPU{CPU_TICKS[c].fetch_add(1,Ordering::Relaxed);}}
 pub fn note_timer_stage(s:u64){let c=cpu();if c<NCPU{CPU_TSTAGE[c].store((CPU_TICKS[c].load(Ordering::Relaxed)<<8)|s,Ordering::Relaxed);}}
 unsafe extern "sysv64"{fn switch_context(old:*mut u64,new:u64,old_fpu:u64,new_fpu:u64);fn switch_context_nosave(new:u64,old_fpu:u64,new_fpu:u64);}
@@ -304,7 +307,7 @@ pub fn process_cpu_ns_sum(tgid:u32)->u64{
 /* Immutable view of another live process, for /proc/<pid> introspection. */
 pub fn with_process_pid<R>(pid:u32,f:impl FnOnce(&Process)->R)->Option<R>{let slot={let s=SCHED.lock();(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state!=State::Unused)?};let procs=PROCS.lock();procs[slot].as_ref().map(f)}
 pub fn live_pids(mut cb:impl FnMut(u32)){let s=SCHED.lock();let mut seen=[0u32;MAX_TASKS];let mut n=0usize;for t in &s.tasks{if t.state==State::Unused||t.is_thread||seen[..n].contains(&t.pid){continue}seen[n]=t.pid;n+=1;cb(t.pid);}}
-pub fn thread_count(pid:u32)->usize{let s=SCHED.lock();s.tasks.iter().filter(|t|t.pid==pid&&t.state!=State::Unused).count().max(1)}
+pub fn thread_count(tgid:u32)->usize{let s=SCHED.lock();s.tasks.iter().filter(|t|t.tgid==tgid&&t.state!=State::Unused&&t.state!=State::Zombie).count().max(1)}
 pub fn ppid_of(pid:u32)->u32{let s=SCHED.lock();s.tasks.iter().find(|t|t.pid==pid&&t.state!=State::Unused).map(|t|t.ppid).unwrap_or(0)}
 pub fn last_pid()->u32{let s=SCHED.lock();s.next_pid.saturating_sub(1).max(1)}
 /* Lock order: the scheduler lock is a leaf and is never held across any
@@ -370,6 +373,9 @@ fn reap_thread_slot(c:usize)->Result<usize,i64>{
 fn publish_spawn(slot:usize,task:Task){
  TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);
  DEFER_SYSCALL_YIELD[slot].store(false,Ordering::Relaxed);
+ GROUP_EXIT_PENDING[slot].store(false,Ordering::Relaxed);
+ GROUP_EXIT_CODE[slot].store(0,Ordering::Relaxed);
+ GROUP_EXIT_ACTIVE[slot].store(false,Ordering::Relaxed);
  let mut s=SCHED.lock();
  debug_assert!(s.tasks[slot].state==State::Sleeping&&s.tasks[slot].pid==0);
  s.tasks[slot]=task;
@@ -539,20 +545,21 @@ fn cpu_syscall_count(c:usize)->u64{if c>=NCPU{return 0}let mut total=0u64;for n 
 pub fn syscall_snapshot(out:&mut[u64;SYSCALL_NR_COUNT])->(u64,u64){out.fill(0);let mut total=0u64;let mut overflow=0u64;for c in 0..NCPU{for n in 0..SYSCALL_NR_COUNT{let v=CPU_SYSCALL_NR[c][n].load(Ordering::Relaxed);out[n]=out[n].wrapping_add(v);total=total.wrapping_add(v);}overflow=overflow.wrapping_add(CPU_SYSCALL_OVERFLOW[c].load(Ordering::Relaxed));} (total.wrapping_add(overflow),overflow)}
 /* A wake that lands before the target blocks is latched in wake_pending, so a
    register-then-block waiter can never lose it. */
-pub fn sleep_until(tick:u64){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return}s.tasks[current].wake_tick=tick;s.tasks[current].state=State::Sleeping;drop(s);schedule(true)}
+pub fn sleep_until(tick:u64){exit_group_pending();let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;drop(s);exit_group_pending();return}s.tasks[current].wake_tick=tick;s.tasks[current].state=State::Sleeping;drop(s);schedule(true);exit_group_pending()}
 fn wake_sleepers(now:u64){
  let c=cpu();
  let woke={let mut s=SCHED.lock();let mut w=false;for t in &mut s.tasks{if t.state==State::Sleeping&&t.wake_pending{t.wake_pending=false;t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);w=true}else if t.state==State::Sleeping&&t.wake_tick<=now{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);w=true}}w};
   if woke{poke_idle(c)}
 }
-pub fn block_current(){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return}s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true);}
+pub fn block_current(){exit_group_pending();let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;drop(s);exit_group_pending();return}s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true);exit_group_pending()}
 /* Sleep until a signal is deliverable. Returns true when a signal is
    pending after the sleep, false when the task woke for another reason. */
 pub fn block_current_until_signal()->bool{
+ exit_group_pending();
  let mut s=SCHED.lock();let current=s.cpu_current[cpu()];
  if current==IDLE_USIZE{return crate::signal::pending().is_some()}
  if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return crate::signal::pending().is_some()}
- s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true);
+ s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true);exit_group_pending();
  crate::signal::pending().is_some()
 }
 pub fn current_fpu_area()->u64{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return 0}s.tasks[m].fpu}
@@ -931,8 +938,47 @@ pub fn timer_signal(pid:u32,sig:i32,value:u64,overrun:u32)->bool{
  if queued{wake_pid(pid);}
  queued
 }
+fn wake_group_exit_leader(tgid:u32){
+ let c=cpu();
+ let woke={let mut s=SCHED.lock();if let Some(slot)=s.tasks.iter().position(|t|t.pid==tgid&&!t.is_thread&&t.state!=State::Unused&&t.state!=State::Zombie){
+ if !GROUP_EXIT_ACTIVE[slot].load(Ordering::Acquire){false}
+  else{let t=&mut s.tasks[slot];if t.state==State::Sleeping{t.state=State::Runnable;t.wake_tick=0;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);true}else{t.wake_pending=true;true}}
+ }else{false}};
+ if woke{kick_others();poke_idle(c)}
+}
+pub fn take_group_exit()->Option<(i32,bool)>{
+ let c=cpu();if c>=NCPU{return None}
+ let slot=CPU_CUR[c].load(Ordering::Acquire) as usize;if slot>=MAX_TASKS{return None}
+ if !GROUP_EXIT_PENDING[slot].swap(false,Ordering::AcqRel){return None}
+ let code=GROUP_EXIT_CODE[slot].load(Ordering::Relaxed);
+ let is_thread={let s=SCHED.lock();s.tasks[slot].is_thread};
+ Some((code,is_thread))
+}
+pub fn exit_group_pending(){if let Some((code,is_thread))=take_group_exit(){if is_thread{exit(code)}else{exit_group(code)}}}
+pub fn exit_group(code:i32)->!{
+ let c=cpu();let (slot,tgid,is_thread,leader_slot)={let s=SCHED.lock();let slot=s.cpu_current[c];if slot==IDLE_USIZE{crate::arch::halt()}let tgid=s.tasks[slot].tgid;let leader=(0..MAX_TASKS).find(|&i|s.tasks[i].pid==tgid&&!s.tasks[i].is_thread&&s.tasks[i].state!=State::Unused).unwrap_or(slot);(slot,tgid,s.tasks[slot].is_thread,leader)};
+ GROUP_EXIT_ACTIVE[leader_slot].store(true,Ordering::Release);
+ {
+  let mut s=SCHED.lock();
+  for i in 0..MAX_TASKS{
+   let t=&mut s.tasks[i];
+   if t.tgid!=tgid||t.state==State::Unused||t.state==State::Zombie{continue}
+   GROUP_EXIT_CODE[i].store(code,Ordering::Relaxed);
+   GROUP_EXIT_PENDING[i].store(true,Ordering::Release);
+   if t.state==State::Sleeping||t.state==State::Stopped{t.state=State::Runnable;t.wake_tick=0;t.wake_pending=false;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);}
+  }
+ }
+ kick_others();poke_idle(c);
+ if is_thread{exit(code)}
+ GROUP_EXIT_PENDING[slot].store(false,Ordering::Release);
+ while thread_count(tgid)>1{block_current()}
+ GROUP_EXIT_ACTIVE[leader_slot].store(false,Ordering::Release);
+ exit(code)
+}
+
 fn finish(code:i32,signal:u8)->!{{
- let me=current_pid();
+  let me=current_pid();
+  crate::futex::process_exit(me);
  /* Read uid with no scheduler lock held: finish() holds SCHED across the
     Zombie transition below, and the scheduler lock is a leaf (never held
     across the process table). */
@@ -941,8 +987,9 @@ fn finish(code:i32,signal:u8)->!{{
   let mut s=SCHED.lock();let current=s.cpu_current[cpu()];
   if current==IDLE_USIZE{crate::arch::halt()}
   s.tasks[current].state=State::Zombie;s.tasks[current].exit_code=code;s.tasks[current].term_signal=signal;
-  let parent=s.tasks[current].ppid;let is_thread=s.tasks[current].is_thread;
-  drop(s);
+   let parent=s.tasks[current].ppid;let is_thread=s.tasks[current].is_thread;let tgid=s.tasks[current].tgid;
+   drop(s);
+   if is_thread{wake_group_exit_leader(tgid);}
   if parent!=0&&!is_thread{
    /* No core dumps: signal deaths report CLD_KILLED, exits CLD_EXITED. */
    if signal!=0{store_sigchld(parent,crate::signal::CLD_KILLED,me,uid,signal as i32);}
