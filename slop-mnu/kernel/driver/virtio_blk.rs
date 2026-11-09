@@ -6,7 +6,7 @@
 use crate::arch::x86_64::phys::virt_to_phys;
 use crate::arch::x86_64::port;
 use crate::driver::virtio::{self,Transport};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock,SpinLock};
 use core::sync::atomic::Ordering;
 
 const VIRTIO_BLK_T_IN:u32=0;
@@ -33,7 +33,11 @@ static mut BLK_STATUS:StatusBuf=StatusBuf([0;1]);
 const DATA_MAX:usize=128*512;
 #[repr(align(512))]struct DataBuf([u8;DATA_MAX]);
 static mut DATA:DataBuf=DataBuf([0;DATA_MAX]);
-static REQ_LOCK:IrqSpinLock<()>=IrqSpinLock::new(());
+/* Serializes the single shared virtqueue/buffer, but must not mask timer
+   interrupts while polling completion: the scheduler and time accounting
+   need to keep running during device latency. No IRQ handler submits block
+   I/O, so an ordinary SMP spin lock is sufficient here. */
+static REQ_LOCK:SpinLock<()>=SpinLock::new(());
 
 fn ring()->*mut u8{unsafe{core::ptr::addr_of_mut!(RING.0)as*mut u8}}
 /* The split virtqueue layout inside the ring buffer: the descriptor table
@@ -71,6 +75,7 @@ fn do_flush()->Result<(),i64>{
  do_request_data(VIRTIO_BLK_T_FLUSH, 0, false, 0)
 }
 fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i64>{
+ let __t0=crate::time::monotonic_ns();
 
  let (t,size)={
   let blk=BLK.lock();
@@ -131,16 +136,35 @@ fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i
    round+=1;
    for _ in 0..3000{core::hint::spin_loop();}
   }
-  if used==start{unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}used=used_idx(r,size).read_volatile();}
+  crate::slop_stats::blk_poll_rounds(round as u64);
+  if used==start{
+   crate::slop_stats::blk_hlt();
+   let flags:u64;unsafe{core::arch::asm!("pushfq","pop {}",out(reg)flags,options(nomem));}
+   unsafe{core::arch::asm!("sti","hlt",options(nomem,nostack));}
+   if flags&(1<<9)==0{unsafe{core::arch::asm!("cli",options(nomem,nostack));}}
+   used=used_idx(r,size).read_volatile();
+  }
    if used!=start{break}
    attempt+=1;
-   if attempt>=3{return Err(crate::errno::EIO)}
+   if attempt>=3{blk_record(typ,data_len,__t0);return Err(crate::errno::EIO)}
   }
   let _=used_entry(r,size,used_idx(r,size).read_volatile().wrapping_sub(1)as usize);
   let sb=unsafe{core::ptr::addr_of!(BLK_STATUS.0[0]).read_volatile()};
-  if sb!=0{return Err(crate::errno::EIO)}
+  if sb!=0{blk_record(typ,data_len,__t0);return Err(crate::errno::EIO)}
  }
+ blk_record(typ,data_len,__t0);
  Ok(())
+}
+/* Records a completed request (or one that exhausted attempts) in the
+   /proc/slop-stats telemetry. Wait time covers doorbell -> completion. */
+fn blk_record(typ:u32,data_len:usize,t0:u64){
+ let wait=crate::time::monotonic_ns().saturating_sub(t0);
+ match typ{
+  VIRTIO_BLK_T_IN=>crate::slop_stats::blk_read(data_len as u64,wait),
+  VIRTIO_BLK_T_OUT=>crate::slop_stats::blk_write(data_len as u64,wait),
+  VIRTIO_BLK_T_FLUSH=>crate::slop_stats::blk_flush(wait),
+  _=>{}
+ }
 }
 
 /// Brings up the block device and returns its capacity in sectors.

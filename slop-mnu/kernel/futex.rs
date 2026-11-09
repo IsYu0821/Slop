@@ -62,6 +62,7 @@ pub fn dispatch(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64>{
    (absolute NULL). WAIT takes a relative timeout; WAIT_BITSET takes an
    absolute timeout in the clock selected by FUTEX_CLOCK_REALTIME. */
 fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
+ crate::slop_stats::futex_wait();
  let bitset_wait=op&!(FUTEX_PRIVATE_FLAG|FUTEX_CLOCK_REALTIME)==FUTEX_WAIT_BITSET;
  let realtime=op&FUTEX_CLOCK_REALTIME!=0;
  let deadline=if timeout==0{u64::MAX}else if bitset_wait{read_abstime(timeout)?}else{
@@ -93,6 +94,7 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
  }
 }
 pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
+ crate::slop_stats::futex_wake();
  let mut woken=0i64;
  let targets:([u32;MAX_WAITERS],usize)={
   let mut w=WAITERS.lock();

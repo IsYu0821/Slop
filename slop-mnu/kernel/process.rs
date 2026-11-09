@@ -210,6 +210,7 @@ impl Process{
  pub fn mlock(&mut self,addr:usize,len:usize)->Result<usize,i64>{if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}self.vm.set_locked_range(addr,len,true)?;Ok(0)}
  pub fn munlock(&mut self,addr:usize,len:usize)->Result<usize,i64>{if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}self.vm.set_locked_range(addr,len,false)?;Ok(0)}
  pub fn handle_page_fault(&mut self,addr:u64,write:bool)->Result<(),()>{
+  crate::slop_stats::fault_total();
   if addr as usize >= crate::usercopy::USER_MAX {return Err(())}
   let page=(addr as usize)&!4095;
   let root=self.root();
@@ -224,6 +225,7 @@ impl Process{
      }
      let frame=pa & crate::arch::x86_64::paging::ADDR;
      if crate::memory::refcount(frame)>1 {
+      crate::slop_stats::cow_fault();
       let new=crate::memory::alloc_frame().ok_or(())?;
       unsafe{phys.table(new).copy_from_slice(phys.table(frame));}
       let _=root.unmap_page(&phys,page as u64);
@@ -246,8 +248,10 @@ impl Process{
   if vma.flags.contains(VmFlags::EXEC){prot|=4}
   if (!vma.flags.contains(VmFlags::READ)&&!vma.flags.contains(VmFlags::WRITE)&&!vma.flags.contains(VmFlags::EXEC))||(write&&!vma.flags.contains(VmFlags::WRITE)){return Err(())}
   let pf=Self::pte_flags(prot).map_err(|_|())?;
+  crate::slop_stats::demand_fault();
   match vma.kind {
    VmKind::File{ino,offset}=>{
+    crate::slop_stats::file_fault();
     let frame=crate::memory::alloc_frame().ok_or(())?;
     unsafe{phys.table(frame).fill(0);}
     let file_off=offset + (page as u64 - vma.start as u64);

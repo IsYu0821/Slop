@@ -8,6 +8,7 @@
 //! inline in `i_block`) work like on ext2. There is no write path yet:
 //! every mutating VFS operation on an ext4 mount fails with EROFS.
 use crate::{errno, vfs};
+use crate::sync::SpinLock;
 const EXT4_MAGIC: u16 = 0xEF53;
 /* Incompatible feature bits we understand (low 32 bits of s_feature_incompat). */
 const INCOMPAT_EXTENTS: u32 = 0x40;
@@ -64,6 +65,7 @@ fn read_block(block: u64, blksize: usize, buf: &mut [u8]) -> Result<(), i64> {
     let off = block * blksize as u64;
     read_bytes(off, &mut buf[..blksize])
 }
+#[derive(Clone,Copy)]
 #[repr(C)]
 struct Super {
     s_inodes_count: u32,      // 0
@@ -88,13 +90,19 @@ struct Super {
     s_feature_compat: u32,    // 92
     s_feature_incompat: u32,  // 96
 }
+static SUPER_CACHE:SpinLock<Option<(u64,Super)>>=SpinLock::new(None);
 pub fn superblock() -> Result<Super, i64> {
+    let generation=crate::driver::blk::write_generation();
+    if let Some((cached_generation,sb))=*SUPER_CACHE.lock(){
+        if cached_generation==generation{return Ok(sb)}
+    }
     let mut buf = [0u8; 1024];
     read_bytes(1024, &mut buf)?;
     let sb: Super = unsafe { core::ptr::read(buf.as_ptr() as *const Super) };
     if sb.s_magic != EXT4_MAGIC {
         return Err(errno::EINVAL);
     }
+    if crate::driver::blk::write_generation()==generation{*SUPER_CACHE.lock()=Some((generation,sb));}
     Ok(sb)
 }
 /// True when the attached image is an ext4 filesystem we can read:
@@ -125,6 +133,7 @@ fn group_desc_block(sb: &Super) -> u64 {
         1
     }
 }
+#[derive(Clone,Copy)]
 #[repr(C)]
 struct GroupDesc {
     bg_block_bitmap_lo: u32,
@@ -140,13 +149,23 @@ fn read_group_desc(sb: &Super, g: usize) -> Result<GroupDesc, i64> {
     if g >= groups_count(sb) {
         return Err(errno::EINVAL);
     }
+    let generation=crate::driver::blk::write_generation();
+    let index=g%128;
+    {
+        let cache=GROUP_CACHE.lock();let e=cache[index];
+        if e.valid&&e.generation==generation&&e.group==g{return Ok(e.desc)}
+    }
     let bs = block_size(sb);
     let mut buf = [0u8; 4096];
     read_block(group_desc_block(sb), bs, &mut buf)?;
     let off = g * 32;
     let gd: GroupDesc = unsafe { core::ptr::read(buf[off..].as_ptr() as *const GroupDesc) };
+    if crate::driver::blk::write_generation()==generation{
+        GROUP_CACHE.lock()[index]=GroupDescCache{valid:true,generation,group:g,desc:gd};
+    }
     Ok(gd)
 }
+#[derive(Clone,Copy)]
 #[repr(C)]
 struct Inode {
     i_mode: u16,
@@ -168,7 +187,33 @@ struct Inode {
     i_obso_faddr: u32,
     i_osd2: [u8; 12],
 }
+#[derive(Clone,Copy)]
+struct GroupDescCache{valid:bool,generation:u64,group:usize,desc:GroupDesc}
+const EMPTY_GROUP_DESC:GroupDesc=GroupDesc{bg_block_bitmap_lo:0,bg_inode_bitmap_lo:0,bg_inode_table_lo:0,bg_free_blocks_count_lo:0,bg_free_inodes_count_lo:0,bg_used_dirs_count_lo:0,bg_pad:0,_r:[0;12]};
+const EMPTY_GROUP_CACHE:GroupDescCache=GroupDescCache{valid:false,generation:0,group:0,desc:EMPTY_GROUP_DESC};
+static GROUP_CACHE:SpinLock<[GroupDescCache;128]>=SpinLock::new([EMPTY_GROUP_CACHE;128]);
+
+#[derive(Clone,Copy)]
+struct InodeCacheEntry{valid:bool,generation:u64,inum:u32,inode:Inode}
+const EMPTY_INODE:Inode=Inode{i_mode:0,i_uid:0,i_size_lo:0,i_atime:0,i_ctime:0,i_mtime:0,i_dtime:0,i_gid:0,i_links_count:0,i_blocks_lo:0,i_flags:0,i_osd1:0,i_block:[0;15],i_generation:0,i_file_acl_lo:0,i_size_high:0,i_obso_faddr:0,i_osd2:[0;12]};
+const EMPTY_INODE_CACHE:InodeCacheEntry=InodeCacheEntry{valid:false,generation:0,inum:0,inode:EMPTY_INODE};
+static INODE_CACHE:SpinLock<[InodeCacheEntry;1024]>=SpinLock::new([EMPTY_INODE_CACHE;1024]);
+
 fn read_inode(sb: &Super, inum: u32) -> Result<Inode, i64> {
+    let generation=crate::driver::blk::write_generation();
+    let index=(inum as usize)%1024;
+    {
+        let cache=INODE_CACHE.lock();let e=cache[index];
+        if e.valid&&e.generation==generation&&e.inum==inum{return Ok(e.inode)}
+    }
+    let inode=read_inode_uncached(sb,inum)?;
+    if crate::driver::blk::write_generation()==generation{
+        INODE_CACHE.lock()[index]=InodeCacheEntry{valid:true,generation,inum,inode};
+    }
+    Ok(inode)
+}
+
+fn read_inode_uncached(sb: &Super, inum: u32) -> Result<Inode, i64> {
     if inum == 0 {
         return Err(errno::EINVAL);
     }
@@ -445,6 +490,14 @@ pub fn is_dir(path: &str) -> bool {
     }
 }
 pub fn readdir(path: &str, mut cb: impl FnMut(u64, u32, &str)) -> Result<usize, i64> {
+    let (count,_) = readdir_from(path,0,|ino,mode,name,_next|{cb(ino,mode,name);true})?;
+    Ok(count)
+}
+
+/// Reads a directory from an opaque byte-offset cookie. This allows
+/// getdents64 to resume at the prior record instead of rescanning every
+/// preceding directory entry on each read.
+pub fn readdir_from(path:&str,start:u64,mut cb:impl FnMut(u64,u32,&str,u64)->bool)->Result<(usize,u64),i64>{
     let inum = if path == "/" || path.is_empty() {
         2
     } else {
@@ -458,7 +511,7 @@ pub fn readdir(path: &str, mut cb: impl FnMut(u64, u32, &str)) -> Result<usize, 
     let sb = superblock()?;
     let inode = read_inode(&sb, inum)?;
     let size = inode_len(&inode) as usize;
-    let mut off = 0usize;
+    let mut off = core::cmp::min(start as usize,size);
     let mut count = 0;
     let bs = block_size(&sb);
     while off < size {
@@ -469,15 +522,6 @@ pub fn readdir(path: &str, mut cb: impl FnMut(u64, u32, &str)) -> Result<usize, 
         let mut block = [0u8; 4096];
         read_block(blk, bs, &mut block)?;
         let mut boff = off % bs;
-        if boff != 0 {
-            let rec_len =
-                u16::from_le_bytes(block[boff..boff + 2].try_into().unwrap()) as usize;
-            if rec_len == 0 {
-                break;
-            }
-            off += rec_len;
-            continue;
-        }
         while boff < bs && off < size {
             let ino = u32::from_le_bytes(block[boff..boff + 4].try_into().unwrap());
             let rec_len =
@@ -487,19 +531,20 @@ pub fn readdir(path: &str, mut cb: impl FnMut(u64, u32, &str)) -> Result<usize, 
             if rec_len == 0 || boff + rec_len > bs {
                 break;
             }
+            let next=off.saturating_add(rec_len);
             if ino != 0 && name_len > 0 && boff + 8 + name_len <= bs {
                 if let Ok(name) =
                     core::str::from_utf8(&block[boff + 8..boff + 8 + name_len])
                 {
-                    cb(ino as u64, ftype, name);
+                    if !cb(ino as u64, ftype, name,next as u64){return Ok((count,off as u64))}
                     count += 1;
                 }
             }
             boff += rec_len;
-            off += rec_len;
+            off = next;
         }
     }
-    Ok(count)
+    Ok((count,off as u64))
 }
 /// Reads a symlink target: fast symlinks store it inline in `i_block`,
 /// longer ones in data blocks (extent-mapped, like regular files).

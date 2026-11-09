@@ -43,9 +43,9 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::SYMLINKAT=>sys_symlinkat(a[0],a[1] as i64,a[2]), nr::LINKAT=>sys_linkat((a[0] as u32 as i32) as i64,a[1],a[2] as i64,a[3],a[4]),
     nr::FSTAT=>sys_fstat(a[0],a[1]), nr::LSEEK=>sys_lseek(a[0],a[1] as i64,a[2]),
     nr::OPENAT=>sys_openat((a[0] as u32 as i32) as i64,a[1],a[2]), nr::NEWFSTATAT=>sys_newfstatat((a[0] as u32 as i32) as i64,a[1],a[2],a[3]),
-    nr::MMAP=>mmap_dispatch(a),
+    nr::MMAP=>{crate::slop_stats::mmap_call();mmap_dispatch(a)},
     nr::MPROTECT=>proc_vm_unit(|p|p.mprotect(a[0] as usize,a[1] as usize,a[2])),
-    nr::MUNMAP=>proc_vm_unit(|p|p.munmap(a[0] as usize,a[1] as usize)), nr::BRK=>proc_vm_u64(|p|Ok(p.brk(a[0]))),
+    nr::MUNMAP=>{crate::slop_stats::munmap_call();proc_vm_unit(|p|p.munmap(a[0] as usize,a[1] as usize))}, nr::BRK=>{crate::slop_stats::brk_call();proc_vm_u64(|p|Ok(p.brk(a[0])))},
     nr::SCHED_YIELD=>{crate::task::yield_now();0}, nr::GETPID=>crate::task::current_tgid() as i64, nr::GETTID=>crate::task::current_pid() as i64, nr::GETPPID=>crate::task::current_ppid() as i64,
     nr::EXECVE=>sys_execve(a[0],a[1],a[2]),
     nr::GETUID=>sys_getuid(), nr::GETGID=>sys_getgid(), nr::GETEUID=>sys_geteuid(), nr::GETEGID=>sys_getegid(),
@@ -86,7 +86,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::GETRANDOM=>sys_getrandom(a[0],a[1],a[2]),
     nr::READV=>sys_readv(a[0],a[1],a[2] as i32),
     nr::WRITEV=>sys_writev(a[0],a[1],a[2] as i32),
-    nr::GETDENTS64=>sys_getdents64(a[0],a[1],a[2] as i32),
+    nr::GETDENTS64=>{let t0=crate::time::monotonic_ns();let r=sys_getdents64(a[0],a[1],a[2] as i32);crate::slop_stats::getdents_time(crate::time::monotonic_ns().saturating_sub(t0));r},
     nr::FUTEX=>sys_futex(a[0],a[1] as i32,a[2] as i32,a[3],a[4] as u64,a[5] as i32),
     nr::UNLINKAT=>sys_unlinkat((a[0] as u32 as i32) as i64,a[1],a[2]),
     nr::STATX=>sys_statx((a[0] as u32 as i32) as i64,a[1],a[2],a[3],a[4]),
@@ -108,7 +108,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::PPOLL=>sys_ppoll(a[0],a[1] as i32,a[2],a[3]),
     nr::RT_SIGSUSPEND=>sys_rt_sigsuspend(a[0]),
     nr::SIGALTSTACK=>sys_sigaltstack(a[0],a[1]),
-    nr::GETDENTS=>sys_getdents64(a[0],a[1],a[2] as i32),
+    nr::GETDENTS=>{let t0=crate::time::monotonic_ns();let r=sys_getdents64(a[0],a[1],a[2] as i32);crate::slop_stats::getdents_time(crate::time::monotonic_ns().saturating_sub(t0));r},
     nr::PREAD64=>sys_pread64(a[0],a[1],a[2] as i32,a[3] as i64),
     nr::PWRITE64=>sys_pwrite64(a[0],a[1],a[2] as i32,a[3] as i64),
     nr::EPOLL_CREATE1=>sys_epoll_create1(a[0]),
@@ -778,45 +778,28 @@ fn sys_getdents64(fd:u64,ptr:u64,count:i32)->i64{
  let inode=match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>return errno::neg(errno::ENOTDIR)};
  let path=match core::str::from_utf8(&inode.name[..inode.name_len]){Ok(p)=>p,Err(_)=>return errno::neg(errno::EINVAL)};
  let start=crate::fd::offset_get(id);
- /* Collect the directory once so the closure cannot deadlock on ROOT. */
-  let mut entries:[(u64,u32,[u8;64],usize);64]=[(0,0,[0;64],0);64];
- let mut n=0usize;
- let mut skipped=0usize;
- let _=crate::vfs::readdir(path,|ino,mode,name|{
-  if skipped<start as usize{skipped+=1;return}
-  if n<64{
-   let b=name.as_bytes();
-   let l=core::cmp::min(b.len(),63);
-   entries[n]=(ino,mode,{let mut a=[0u8;64];a[..l].copy_from_slice(&b[..l]);a},l);
-   n+=1;
-  }
- });
- if n==0{return 0}
-  let mut buf=[0u8;1024];
-  let mut off=0usize;
-  let mut idx=0usize;
-  let mut emitted=false;
-  let cap=core::cmp::min(count as usize,buf.len());
-  let base=start as usize;
-  while idx<n{
-  let (ino,mode,nb,nl)=entries[idx];
-  let reclen=(19+nl+1+7)&!7;
-  if off+reclen>cap{break}
-  let d_off=(base+idx+1)as u64;
+ let mut buf=[0u8;1024];
+ let mut off=0usize;
+ let cap=core::cmp::min(count as usize,buf.len());
+ let mut saw_entry=false;
+ let (emitted,next)=match crate::vfs::readdir_from(path,start,|ino,mode,name,next_cookie|{
+  saw_entry=true;
+  let b=name.as_bytes();let nl=core::cmp::min(b.len(),63);let reclen=(19+nl+1+7)&!7;
+  if off+reclen>cap{return false}
   buf[off..off+8].copy_from_slice(&ino.to_ne_bytes());
-  buf[off+8..off+16].copy_from_slice(&d_off.to_ne_bytes());
+  buf[off+8..off+16].copy_from_slice(&next_cookie.to_ne_bytes());
   buf[off+16..off+18].copy_from_slice(&(reclen as u16).to_ne_bytes());
-  let d_type=match mode&0o170000{0o040000=>4u8,0o100000=>8u8,_=>0};
-  buf[off+18]=d_type;
-  buf[off+19..off+19+nl].copy_from_slice(&nb[..nl]);
-  buf[off+19+nl]=0;
-  off+=reclen;
-  idx+=1;
-  emitted=true;
+  buf[off+18]=match mode&0o170000{0o040000=>4u8,0o100000=>8u8,_=>0};
+  buf[off+19..off+19+nl].copy_from_slice(&b[..nl]);buf[off+19+nl]=0;
+  off+=reclen;true
+ }){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ if off==0{
+  if saw_entry{return errno::neg(errno::EINVAL)}
+  crate::fd::offset_set(id,next);return 0
  }
- if !emitted{return 0}
- crate::fd::offset_set(id,(base+idx) as u64);
+ let _=emitted;
  if let Err(e)=crate::usercopy::copy_to_user(ptr as usize,&buf[..off]){return errno::neg(e)}
+ crate::fd::offset_set(id,next);
  off as i64
 }
 fn sys_futex(uaddr:u64,op:i32,val:i32,timeout:u64,uaddr2:u64,val3:i32)->i64{

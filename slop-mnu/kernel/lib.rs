@@ -42,6 +42,7 @@ pub mod module;
 pub mod linux_compat;
 pub mod irq;
 pub mod dma;
+pub mod slop_stats;
 
 #[repr(align(16))]
 struct Stack([u8; 131072]);

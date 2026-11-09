@@ -32,18 +32,20 @@ pub unsafe fn init(kernel_stack_top:u64){
 pub extern "sysv64" fn syscall_dispatch_raw(nr:u64,a1:u64,a2:u64,a3:u64,a4:u64,a5:u64,a6:u64)->i64{
   if nr>=200||nr==41||nr==42||nr==43||nr==49||nr==50||nr==57{}
  crate::task::stack_guard();
- crate::task::note_syscall();
+  let sample=crate::task::note_syscall(nr);
+  let t0=if sample{crate::arch::x86_64::tsc::rdtsc()}else{0};
  /* A SIGSTOP requested while running user code takes effect before the next
     syscall executes, so a SIGSTOP to a syscall-heavy task does not wait for
     its return path. stop_current parks; on SIGCONT the syscall runs. */
  if let Some(sig)=crate::task::stop_requested(){crate::task::stop_current(sig);}
- let r=linux_abi::dispatch(nr,[a1,a2,a3,a4,a5,a6]);
+  let r=linux_abi::dispatch(nr,[a1,a2,a3,a4,a5,a6]);
  /* Yield point for explicit reschedule requests (reschedule IPIs and
     lifecycle kicks): hand over when asked. Broadcast preemption on every
     syscall is deliberately avoided; the 1ms timer trap bounds the
     preemption latency for CPU-bound tasks instead. */
- crate::task::yield_if_needed();
- r
+  crate::task::yield_if_needed();
+  if sample{let t1=crate::arch::x86_64::tsc::rdtsc();crate::slop_stats::syscall_sample(nr,t1.saturating_sub(t0));}
+  r
 }
 #[unsafe(no_mangle)]pub extern "sysv64" fn bad_sysret(rip:u64,rsp:u64)->!{crate::println!("rejected SYSRET rip={:#x} rsp={:#x}",rip,rsp);crate::arch::halt()}
 

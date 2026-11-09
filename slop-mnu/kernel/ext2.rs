@@ -228,6 +228,12 @@ pub fn is_dir(path:&str)->bool{
  if let Ok(inode)=lookup(path){ inode.mode & 0o040000 !=0 } else {false}
 }
 pub fn readdir(path:&str,mut cb:impl FnMut(u64,u32,&str))->Result<usize,i64>{
+ let (count,_)=readdir_from(path,0,|ino,mode,name,_next|{cb(ino,mode,name);true})?;
+ Ok(count)
+}
+/// Reads directory records from a byte-offset cookie so repeated getdents64
+/// calls do not revisit the entries already returned.
+pub fn readdir_from(path:&str,start:u64,mut cb:impl FnMut(u64,u32,&str,u64)->bool)->Result<(usize,u64),i64>{
  // path is ext2 path without /mnt
  let inum=if path=="/" || path.is_empty() {2} else {
   // resolve the subdirectory instead of always listing the root
@@ -237,7 +243,7 @@ pub fn readdir(path:&str,mut cb:impl FnMut(u64,u32,&str))->Result<usize,i64>{
  let sb=superblock()?;
  let inode=read_inode(&sb,inum)?;
  let size=inode.i_size_lo as usize;
- let mut off=0usize; let mut count=0;
+  let mut off=core::cmp::min(start as usize,size); let mut count=0;
  let bs=block_size(&sb);
  while off < size {
   let blk=read_file_block(&sb,&inode,off/bs)?;
@@ -250,17 +256,18 @@ pub fn readdir(path:&str,mut cb:impl FnMut(u64,u32,&str))->Result<usize,i64>{
   let name_len=block[boff+6] as usize;
   let ftype=block[boff+7];
   if rec_len==0 || boff+rec_len>bs {break}
-  if ino!=0 && name_len>0 {
-   let name=core::str::from_utf8(&block[boff+8..boff+8+name_len]).unwrap_or("");
-   if name!="." && name!=".." {
-    let mode=if ftype==2 {vfs::S_IFDIR} else {vfs::S_IFREG};
-    cb((ino as u64)+0x100000, mode, name);
-    count+=1;
+   let next=off+rec_len;
+   if ino!=0 && name_len>0 {
+    let name=core::str::from_utf8(&block[boff+8..boff+8+name_len]).unwrap_or("");
+    if name!="." && name!=".." {
+     let mode=if ftype==2 {vfs::S_IFDIR} else {vfs::S_IFREG};
+     if !cb((ino as u64)+0x100000, mode, name,next as u64){return Ok((count,off as u64))}
+     count+=1;
+    }
    }
+   off=next;
   }
-  off += rec_len;
- }
- Ok(count)
+  Ok((count,off as u64))
 }
 
 /* ---------- writable support: block/inode allocation ---------- */

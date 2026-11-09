@@ -17,7 +17,9 @@ Markers:
 No Slop-specific hacks: plain stdlib only (subprocess, sys, time, os, re).
 """
 import os
+import errno
 import re
+import select
 import subprocess
 import sys
 import time
@@ -119,8 +121,66 @@ def classify(name, rc, secs, out):
     return ("FAIL", detail)
 
 
+def read_slop_stats():
+    try:
+        d = {}
+        with open("/proc/slop-stats") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        d[parts[0]] = int(parts[1])
+                        if len(parts) >= 3:
+                            d[parts[0] + ".samples"] = int(parts[2])
+                    except ValueError:
+                        pass
+        return d
+    except OSError:
+        return None
+
+
+def read_child_cpu_ticks():
+    """Read the reaped-child user/system accounting from /proc/self/stat."""
+    try:
+        with open("/proc/self/stat") as f:
+            line = f.read()
+        fields = line[line.rfind(")") + 2:].split()
+        # Tail begins at field 3 (state); cutime/cstime are fields 16/17.
+        return int(fields[13]), int(fields[14])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_process_stat(pid):
+    """Return process CPU/fault/RSS counters from a live /proc/<pid>/stat."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            line = f.read()
+        fields = line[line.rfind(")") + 2:].split()
+        return {
+            "utime": int(fields[11]), "stime": int(fields[12]),
+            "vsize": int(fields[20]), "rss_pages": int(fields[21]),
+        }
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def stat_deltas(before, after):
+    out = []
+    gauges = {"runq_len", "runq_candidate_pid", "runq_yield_current_pid", "tsc_hz"}
+    for k, v in sorted(after.items()):
+        d = v - before.get(k, 0)
+        if k in gauges:
+            out.append("%s=%d" % (k, v))
+        elif d:
+            out.append("%s=%d" % (k, d))
+    return out
+
+
 def run_one(name):
     print("PYOFF_BEGIN %s" % name, flush=True)
+    stats_before = read_slop_stats()
+    child_cpu_before = read_child_cpu_ticks()
     t0 = time.monotonic()
     # runone.py installs a faulthandler watchdog (100s) that dumps all
     # thread tracebacks and exits a stuck test, so hangs arrive back here
@@ -130,60 +190,125 @@ def run_one(name):
     deadline = PER_TEST_TIMEOUT
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, cwd="/",
-                             env=CHILD_ENV)
+                             stderr=subprocess.STDOUT, text=False, bufsize=0,
+                             cwd="/", env=CHILD_ENV)
+        pipe = p.stdout
+        if pipe is None:
+            raise RuntimeError("child stdout pipe was not created")
+        print("PYOFF_PROCESS %s driver_pid=%d child_pid=%d" %
+              (name, os.getpid(), p.pid), flush=True)
+        outbuf = bytearray()
+        pipe_open = True
+        pipe_fd = pipe.fileno()
+        exit_pipe_deadline = None
         last_beat = t0
+        last_proc_sample = 0.0
+        proc_peak = {"utime": 0, "stime": 0, "vsize": 0, "rss_pages": 0}
         rc = None
+        timed_out = False
         while True:
             now = time.monotonic()
+            if pipe_open:
+                while True:
+                    try:
+                        ready, _, _ = select.select([pipe_fd], [], [], 0)
+                    except (OSError, ValueError):
+                        ready = []
+                    if not ready:
+                        break
+                    try:
+                        chunk = os.read(pipe_fd, 65536)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            break
+                        raise
+                    if not chunk:
+                        pipe_open = False
+                        break
+                    outbuf.extend(chunk)
+                    if len(outbuf) > 1_048_576:
+                        del outbuf[:-1_048_576]
+            if now - last_proc_sample >= 1.0:
+                sample = read_process_stat(p.pid)
+                if sample is not None:
+                    for k, v in sample.items():
+                        if k in ("vsize", "rss_pages"):
+                            proc_peak[k] = max(proc_peak[k], v)
+                        else:
+                            proc_peak[k] = v
+                last_proc_sample = now
             if now - last_beat >= 30.0:
                 print("PYOFF_BEAT %s elapsed=%.1f" % (name, now - t0), flush=True)
                 last_beat = now
             prc = p.poll()
             if prc is not None:
                 rc = prc
-                break
-            if now - t0 >= deadline:
-                break
-            time.sleep(1.0)
-        secs = time.monotonic() - t0
-        if rc is None:
-            print("PYOFF_KILL %s elapsed=%.1f" % (name, secs), flush=True)
-            try:
-                p.kill()
-            except Exception as e:
-                print("PYOFF_KILLERR %s %r" % (name, e), flush=True)
-            try:
-                out, err = p.communicate(timeout=30)
-                rc = p.returncode
-            except Exception as e:
-                print("PYOFF_COMMERR %s %r" % (name, e), flush=True)
-                out, err = "", ""
-                rc = p.poll()
-        else:
-            # The main child may be dead while a stray thread (e.g. the
-            # runone watchdog) still holds the pipes open, so never wait
-            # forever here: fall back to what was captured so far.
-            try:
-                out, err = p.communicate(timeout=30)
-            except Exception as e:
-                print("PYOFF_COMMERR2 %s %r" % (name, e), flush=True)
+                if exit_pipe_deadline is None:
+                    exit_pipe_deadline = now + 30.0
+                if not pipe_open:
+                    break
+                if now >= exit_pipe_deadline:
+                    pipe_open = False
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+                    break
+            elif not timed_out and now - t0 >= deadline:
+                timed_out = True
+                print("PYOFF_KILL %s elapsed=%.1f" % (name, now - t0), flush=True)
                 try:
                     p.kill()
-                except Exception:
-                    pass
-                out, err = "", ""
+                except Exception as e:
+                    print("PYOFF_KILLERR %s %r" % (name, e), flush=True)
+            if pipe_open:
                 try:
-                    out, err = p.communicate(timeout=10)
-                except Exception:
-                    out, err = out or "", err or ""
-        out = (out or "") + ("\n---stderr---\n" if err else "") + (err or "")
+                    select.select([pipe_fd], [], [], 0.2)
+                except (OSError, ValueError):
+                    pipe_open = False
+            else:
+                time.sleep(0.2)
+        secs = time.monotonic() - t0
         if rc is None:
+            rc = p.poll()
+        try:
+            pipe.close()
+        except OSError:
+            pass
+        out = outbuf.decode("utf-8", "replace")
+        err = ""
+        stats_after = read_slop_stats()
+        if stats_before is not None and stats_after is not None:
+            deltas = stat_deltas(stats_before, stats_after)
+            child_cpu_after = read_child_cpu_ticks()
+            if child_cpu_before is not None and child_cpu_after is not None:
+                deltas.append("child_utime_ticks=%d" % (child_cpu_after[0] - child_cpu_before[0]))
+                deltas.append("child_stime_ticks=%d" % (child_cpu_after[1] - child_cpu_before[1]))
+            deltas.extend(("proc_utime_ticks=%d" % proc_peak["utime"],
+                           "proc_stime_ticks=%d" % proc_peak["stime"],
+                           "proc_max_vsize=%d" % proc_peak["vsize"],
+                           "proc_peak_rss_kb=%d" % (proc_peak["rss_pages"] * 4)))
+            print("PYOFF_STATS %s %s" % (name, " ".join(deltas)), flush=True)
+        if timed_out:
+            print("PYOFF_RESULT %s TIMEOUT %.1f timeout=%d" % (name, secs, PER_TEST_TIMEOUT), flush=True)
+        elif rc is None:
             print("PYOFF_RESULT %s TIMEOUT %.1f timeout=%d" % (name, secs, PER_TEST_TIMEOUT), flush=True)
         else:
             status, detail = classify(name, rc, secs, out)
             print("PYOFF_RESULT %s %s %.1f %s" % (name, status, secs, detail), flush=True)
             if status in ("FAIL", "CRASH", "RESDENIED"):
+                lines = out.splitlines()
+                for i, line in enumerate(lines):
+                    if re.match(r"^(FAIL|ERROR):\s", line):
+                        print("PYOFF_CASE %s %s" % (name, line[:300]), flush=True)
+                        cause = ""
+                        for candidate in lines[i + 1:]:
+                            if candidate.startswith("====") or re.match(r"^(FAIL|ERROR):\s", candidate):
+                                break
+                            if candidate.strip():
+                                cause = candidate.strip()
+                        if cause:
+                            print("PYOFF_CAUSE %s %s" % (name, cause[:300]), flush=True)
                 for line in out.splitlines()[-25:]:
                     print("PYOFF_LOG %s %s" % (name, line[:300]), flush=True)
         # A faulthandler watchdog dump (if any) survives in a file even when

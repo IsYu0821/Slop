@@ -40,6 +40,37 @@ struct MountRegistry{entries:[MountEntry;MAX_MOUNTS],tmpfs:[TmpfsStore;MAX_MOUNT
 static MOUNT_REGISTRY:SpinLock<MountRegistry>=SpinLock::new(MountRegistry{entries:[EMPTY_MOUNT;MAX_MOUNTS],tmpfs:[EMPTY_TMPFS;MAX_MOUNTS]});
 #[derive(Clone,Copy)]struct PathRoute{kind:Option<MountKind>,fs_id:usize,target:[u8;128],tlen:usize,relative:[u8;128],rlen:usize,ro:bool}
 
+/* Small positive dentry/path cache for mounted disk filesystems. Linux's
+   dcache avoids walking the same directory chain for every stat/open pair;
+   the fixed direct-mapped table gives Slop that common fast path without
+   allocation. Any block write and mount topology change advances the epoch,
+   so stale inode metadata can never survive a mutation. */
+const PATH_CACHE_SLOTS:usize=512;
+const PATH_CACHE_KEY_MAX:usize=128;
+#[derive(Clone,Copy)]struct PathCacheEntry{valid:bool,generation:u64,ns:u64,len:usize,path:[u8;PATH_CACHE_KEY_MAX],inode:Inode}
+const EMPTY_PATH_CACHE:PathCacheEntry=PathCacheEntry{valid:false,generation:0,ns:0,len:0,path:[0;PATH_CACHE_KEY_MAX],inode:EMPTY};
+static PATH_CACHE:SpinLock<[PathCacheEntry;PATH_CACHE_SLOTS]>=SpinLock::new([EMPTY_PATH_CACHE;PATH_CACHE_SLOTS]);
+static PATH_CACHE_GENERATION:AtomicU64=AtomicU64::new(1);
+
+pub fn invalidate_path_cache(){PATH_CACHE_GENERATION.fetch_add(1,Ordering::AcqRel);}
+fn path_cache_index(path:&str,ns:u64)->usize{
+ let mut h=0xcbf2_9ce4_8422_2325u64^ns;
+ for &b in path.as_bytes(){h^=b as u64;h=h.wrapping_mul(0x100_0000_01b3)}
+ (h as usize)%PATH_CACHE_SLOTS
+}
+fn path_cache_get(path:&str,ns:u64,generation:u64)->Option<Inode>{
+ if path.len()>PATH_CACHE_KEY_MAX{return None}
+ let i=path_cache_index(path,ns);let c=PATH_CACHE.lock();let e=c[i];
+ if e.valid&&e.generation==generation&&e.ns==ns&&e.len==path.len()&&(&e.path[..e.len]==path.as_bytes()){Some(e.inode)}else{None}
+}
+fn path_cache_put(path:&str,ns:u64,generation:u64,inode:Inode){
+ if path.len()>PATH_CACHE_KEY_MAX||PATH_CACHE_GENERATION.load(Ordering::Acquire)!=generation{return}
+ let i=path_cache_index(path,ns);let mut c=PATH_CACHE.lock();
+ if PATH_CACHE_GENERATION.load(Ordering::Acquire)!=generation{return}
+ let mut key=[0;PATH_CACHE_KEY_MAX];key[..path.len()].copy_from_slice(path.as_bytes());
+ c[i]=PathCacheEntry{valid:true,generation,ns,len:path.len(),path:key,inode};
+}
+
 fn current_mount_ns()->u64{crate::task::with_current_process(|p|p.ns_mnt).unwrap_or(1)}
 fn path_has_prefix(path:&str,prefix:&str)->bool{path==prefix||(path.starts_with(prefix)&&(prefix=="/"||path.as_bytes().get(prefix.len())==Some(&b'/')))}
 /* Which filesystem (if any) lives on the legacy virtio-blk/NVMe disk.
@@ -128,9 +159,10 @@ pub fn mount_filesystem(source:&str,target:&str,fstype:&str,flags:u64,ns:u64)->R
   let id=registry.tmpfs.iter().position(|s|!s.used).ok_or(errno::ENOSPC)?;
   registry.tmpfs[id]=TmpfsStore{used:true,..EMPTY_TMPFS};id
  }else{0};
- let mut name=[0u8;128];name[..target.len()].copy_from_slice(target.as_bytes());
- registry.entries[entry_slot]=MountEntry{used:true,ns,kind,fs_id,target:name,tlen:target.len(),ro};
- Ok(())
+  let mut name=[0u8;128];name[..target.len()].copy_from_slice(target.as_bytes());
+  registry.entries[entry_slot]=MountEntry{used:true,ns,kind,fs_id,target:name,tlen:target.len(),ro};
+  drop(registry);invalidate_path_cache();
+  Ok(())
 }
 /* True when path resolves under a read-only mount (explicit MS_RDONLY or
    the legacy read-only ext4 disk mount). Callers deny mutating opens. */
@@ -141,7 +173,7 @@ pub fn unmount_filesystem(target:&str,flags:u64,ns:u64)->Result<()>{
   let _=flags;let mut registry=MOUNT_REGISTRY.lock();
   let index=registry.entries.iter().position(|e|e.used&&e.ns==ns&&core::str::from_utf8(&e.target[..e.tlen]).ok()==Some(target)).ok_or(errno::EINVAL)?;
   if registry.entries.iter().any(|e|{if !e.used||e.ns!=ns||e.tlen<=target.len(){return false}let path=core::str::from_utf8(&e.target[..e.tlen]).unwrap_or("");path_has_prefix(path,target)}){return Err(errno::EBUSY)}
-  registry.entries[index].used=false;Ok(())
+   registry.entries[index].used=false;drop(registry);invalidate_path_cache();Ok(())
 }
 pub fn mount_self_test()->bool{
  const NS_A:u64=0xffff_ffff_ffff_ff01;const NS_B:u64=0xffff_ffff_ffff_ff02;
@@ -632,8 +664,29 @@ pub fn readdir(path:&str,mut cb:impl FnMut(u64,u32,&str))->Result<usize>{
    if !rest.contains('/'){cb(n.ino,n.mode,rest);count+=1}
   }
  }
- Ok(count)
-}
+  Ok(count)
+ }
+/* Resumable directory walk used by getdents64. On ext2/ext4 cookies are
+   byte offsets in the on-disk directory stream; in memory-backed and
+   virtual directories they remain entry indices. */
+pub fn readdir_from(path:&str,start:u64,mut cb:impl FnMut(u64,u32,&str,u64)->bool)->Result<(usize,u64)>{
+ let route=route_path(path,current_mount_ns());
+ match route.kind{
+  Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext2::readdir_from(rel,start,cb)},
+  Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext4::readdir_from(rel,start,cb)},
+  _=>{}
+ }
+ let skip=core::cmp::min(start,usize::MAX as u64) as usize;
+ let mut index=0usize;let mut emitted=0usize;let mut cursor=skip;let mut stopped=false;
+ readdir(path,|ino,mode,name|{
+  if stopped{return}
+  if index<skip{index+=1;cursor=index;return}
+  let next=index.saturating_add(1);
+  if cb(ino,mode,name,next as u64){emitted+=1;index=next;cursor=next;}else{stopped=true;}
+ })?;
+ if !stopped{cursor=index;}
+ Ok((emitted,cursor as u64))
+ }
 pub fn image(path:&str)->Result<&'static[u8]>{let n=lookup(path)?;Ok(unsafe{core::slice::from_raw_parts(n.data,n.size as usize)})}
 
 pub fn is_dir(path:&str)->bool{
@@ -786,7 +839,7 @@ pub fn reserve_ino(ino:u64,end:u64)->Result<()>{
 
 pub const S_IFLNK:u32=0o120000;
 
-static mut PROC_BUF:[u8;4096]=[0;4096];
+static mut PROC_BUF:[u8;8192]=[0;8192];
 
 #[derive(Clone,Copy,PartialEq)]enum ProcSubject{SelfProc,Pid(u32)}
 fn parse_proc(path:&str)->Option<(ProcSubject,&str)>{
@@ -805,7 +858,7 @@ fn proc_with<R>(subject:ProcSubject,f:impl FnOnce(&crate::process::Process)->R)-
 fn proc_exists(subject:ProcSubject)->bool{proc_with(subject,|_|()).is_some()}
 fn subject_pid(subject:ProcSubject)->u32{match subject{ProcSubject::SelfProc=>crate::task::current_pid(),ProcSubject::Pid(pid)=>pid}}
 fn proc_file_name(name:&str)->bool{matches!(name,"cmdline"|"environ"|"status"|"stat"|"statm"|"maps")}
-fn proc_sys_name(name:&str)->bool{matches!(name,"cpuinfo"|"meminfo"|"uptime"|"version"|"loadavg"|"mounts")}
+fn proc_sys_name(name:&str)->bool{matches!(name,"cpuinfo"|"meminfo"|"uptime"|"version"|"loadavg"|"mounts"|"slop-stats")}
 fn num_str<'a>(v:u32,buf:&'a mut[u8;12])->&'a str{let mut i=buf.len();let mut x=v;loop{i-=1;buf[i]=b'0'+(x%10)as u8;x/=10;if x==0{break}}core::str::from_utf8(&buf[i..]).unwrap_or("0")}
 fn proc_dir_inode(path:&str,ino:u64)->Inode{let mut name=[0u8;NAME_MAX+1];let b=path.as_bytes();let n=core::cmp::min(b.len(),NAME_MAX);name[..n].copy_from_slice(&b[..n]);Inode{ino,mode:S_IFDIR|0o555,name,name_len:n,indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0}}
 fn put_bytes(out:&mut[u8],off:&mut usize,s:&[u8]){let n=core::cmp::min(s.len(),out.len().saturating_sub(*off));out[*off..*off+n].copy_from_slice(&s[..n]);*off+=n;}
@@ -868,7 +921,7 @@ fn write_map_line(buf:&mut[u8],off:&mut usize,start:u64,end:u64,perm:&[u8;4],off
  append_hex(buf,off,start);append(buf,off,b"-");append_hex(buf,off,end);append(buf,off,b" ");append(buf,off,perm);append(buf,off,b" ");append_hex(buf,off,offset);append(buf,off,b" 00:00 ");append_num(buf,off,ino);append(buf,off,b" ");append(buf,off,path);append(buf,off,b"\n");
 }
 fn proc_fill(subject:ProcSubject,file:&str)->usize{
- unsafe{PROC_BUF=[0;4096]}
+ unsafe{PROC_BUF=[0;8192]}
  let mut off=0usize;
  let buf=unsafe{&mut *(&raw mut PROC_BUF)};
  match file{
@@ -909,6 +962,21 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
     }
     if p.stack_top>p.stack_base{let perm=[b'r',b'w',b'-',b'p'];write_map_line(buf,&mut off,p.stack_base,p.stack_top,&perm,0,0,b"[stack]");}
    });
+  }
+  "slop-stats"=>{
+   let snap=crate::slop_stats::snapshot();
+   for i in 0..snap.scalar_len {
+    let (name,value)=snap.scalars[i];
+    append(buf,&mut off,name);append(buf,&mut off,b" ");append_num(buf,&mut off,value);append(buf,&mut off,b"\n");
+   }
+   for n in 0..crate::slop_stats::MAX_SYSCALL_NR {
+    let v=snap.syscall_hist[n];
+    if v!=0 { append(buf,&mut off,b"syscall.");append_num(buf,&mut off,n as u64);append(buf,&mut off,b" ");append_num(buf,&mut off,v);append(buf,&mut off,b"\n"); }
+   }
+   for n in 0..crate::slop_stats::MAX_SYSCALL_NR{
+    let samples=snap.syscall_sample_count[n];
+    if samples!=0{append(buf,&mut off,b"scycle.");append_num(buf,&mut off,n as u64);append(buf,&mut off,b" ");append_num(buf,&mut off,snap.syscall_sample_cycles[n]);append(buf,&mut off,b" ");append_num(buf,&mut off,samples);append(buf,&mut off,b"\n");}
+   }
   }
   "cpuinfo"=>{append(buf,&mut off,b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: Slop/MNU virtual CPU\n");}
   "meminfo"=>{let (total,free)=crate::memory::frame_stats();append(buf,&mut off,b"MemTotal:       ");append_num(buf,&mut off,total*4);append(buf,&mut off,b" kB\nMemFree:        ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nMemAvailable:   ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");}
@@ -1133,12 +1201,16 @@ pub fn readlink_content(node:&Inode,out:&mut[u8])->Result<usize>{
  Ok(n)
 }
 pub fn lookup_in_namespace(path:&str,ns:u64)->Result<Inode>{
-  if !path.starts_with('/')||path.as_bytes().contains(&0){return Err(errno::ENOENT)}
-  let route=route_path(path,ns);
-  match route.kind{
-   Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_lookup(route.fs_id,rel,path)},
-   Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return visible_inode(crate::ext2::lookup(rel)?,path)},
-   Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return visible_inode(crate::ext4::lookup(rel)?,path)},
+   if !path.starts_with('/')||path.as_bytes().contains(&0){return Err(errno::ENOENT)}
+   let path_generation=PATH_CACHE_GENERATION.load(Ordering::Acquire);
+   let route=route_path(path,ns);
+   if matches!(route.kind,Some(MountKind::Ext2|MountKind::Ext4)){
+    if let Some(node)=path_cache_get(path,ns,path_generation){crate::slop_stats::path_cache_hit();return Ok(node)}
+   }
+   match route.kind{
+    Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_lookup(route.fs_id,rel,path)},
+    Some(MountKind::Ext2)=>{crate::slop_stats::path_cache_miss();let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let node=visible_inode(crate::ext2::lookup(rel)?,path)?;path_cache_put(path,ns,path_generation,node);return Ok(node)},
+    Some(MountKind::Ext4)=>{crate::slop_stats::path_cache_miss();let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let node=visible_inode(crate::ext4::lookup(rel)?,path)?;path_cache_put(path,ns,path_generation,node);return Ok(node)},
    None=>{}
   }
   if path=="/"{let mut name=[0u8;NAME_MAX+1];name[0]=b'/';return Ok(Inode{ino:1,mode:S_IFDIR|0o755,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:1})}
@@ -1243,7 +1315,7 @@ fn is_sys_file(path:&str)->bool{
  matches!(path,"/sys/kernel/hostname"|"/sys/kernel/osrelease"|"/sys/class/net/eth0/address"|"/sys/class/net/eth0/operstate"|"/sys/block/vda/size"|"/sys/block/vda/dev")
 }
 fn sys_fill(path:&str)->usize{
- unsafe{PROC_BUF=[0;4096]}
+  unsafe{PROC_BUF=[0;8192]}
  let mut off=0usize;
  let buf=unsafe{&mut *(&raw mut PROC_BUF)};
  match path{
@@ -1270,7 +1342,7 @@ fn sys_lookup(path:&str)->Result<Inode>{
   let size=sys_fill(path);
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
   let ino=0xa100+path.len() as u64;
-  return Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:4096,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0})
+  return Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0})
  }
  Err(errno::ENOENT)
 }
@@ -1279,7 +1351,7 @@ fn proc_file_inode(path:&str,subject:ProcSubject,file:&str)->Result<Inode>{
  let size=proc_fill(subject,file);
  let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); let n=core::cmp::min(b.len(),NAME_MAX); name[..n].copy_from_slice(&b[..n]);
  let ino=0x90000 + ((path.len() as u64)&0xfff);
- Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:4096,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0})
+ Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0})
 }
 
 fn proc_symlink(path:&str,target:&[u8])->Result<Inode>{

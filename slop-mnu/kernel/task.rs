@@ -59,9 +59,13 @@ static RUNQ_PUSH:AtomicU64=AtomicU64::new(0);
 static RUNQ_POP:AtomicU64=AtomicU64::new(0);
 static DOUBLE_EXEC:AtomicU64=AtomicU64::new(0);
 static AP_USER_RUN:AtomicU64=AtomicU64::new(0);
+const SYSCALL_NR_COUNT:usize=512;
 static CPU_TASKS_RUN:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_CTX:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
-static CPU_SYSCALL:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
+/* One per-CPU counter increment per syscall, replacing a separate total
+   counter while still retaining the number histogram for diagnostics. */
+static CPU_SYSCALL_NR:[[AtomicU64;SYSCALL_NR_COUNT];NCPU]=[const{[const{AtomicU64::new(0)};SYSCALL_NR_COUNT]};NCPU];
+static CPU_SYSCALL_OVERFLOW:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_IPI_SENT:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_IPI_RECV:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_IDLE_LOOPS:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
@@ -70,6 +74,9 @@ static SWITCH_YIELD:[AtomicBool;NCPU]=[const{AtomicBool::new(false)};NCPU];
 static CPU_HLTS:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_TICKS:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static CPU_TSTAGE:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
+static RUNQ_CANDIDATE_PID:AtomicU32=AtomicU32::new(0);
+static RUNQ_YIELD_CURRENT_PID:AtomicU32=AtomicU32::new(0);
+static DEFER_SYSCALL_YIELD:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 pub fn note_timer_tick(){let c=cpu();if c<NCPU{CPU_TICKS[c].fetch_add(1,Ordering::Relaxed);}}
 pub fn note_timer_stage(s:u64){let c=cpu();if c<NCPU{CPU_TSTAGE[c].store((CPU_TICKS[c].load(Ordering::Relaxed)<<8)|s,Ordering::Relaxed);}}
 unsafe extern "sysv64"{fn switch_context(old:*mut u64,new:u64,old_fpu:u64,new_fpu:u64);fn switch_context_nosave(new:u64,old_fpu:u64,new_fpu:u64);}
@@ -362,6 +369,7 @@ fn reap_thread_slot(c:usize)->Result<usize,i64>{
    was only valid until this handoff. */
 fn publish_spawn(slot:usize,task:Task){
  TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);
+ DEFER_SYSCALL_YIELD[slot].store(false,Ordering::Relaxed);
  let mut s=SCHED.lock();
  debug_assert!(s.tasks[slot].state==State::Sleeping&&s.tasks[slot].pid==0);
  s.tasks[slot]=task;
@@ -496,16 +504,39 @@ fn kick_others(){
    for syscall-return preemption: a pointless yield just re-selects the
    current task, so over-approximation is cheap. */
 pub fn runqueue_nonempty()->bool{
- RUNQ_PUSH.load(Ordering::Relaxed).wrapping_sub(RUNQ_POP.load(Ordering::Relaxed))!=0
+ /* PUSH-POP is useful accounting, but it is only a counter: a Runnable
+    task can remain owned by a CPU during a switch commit, so a positive
+    delta does not prove there is a task another CPU/current syscall can
+    claim. Scanning the bounded table avoids a pointless context switch at
+    every syscall return when that accounting delta is stale. */
+ let c=cpu();let s=SCHED.lock();let current=s.cpu_current[c];
+ for i in 0..MAX_TASKS{
+  if i==current{continue}
+  let t=&s.tasks[i];
+  if t.state!=State::Runnable{continue}
+  if DEFER_SYSCALL_YIELD[i].load(Ordering::Relaxed){continue}
+  if t.pinned!=PIN_ANY&&t.pinned!=c as u32{continue}
+  if TASK_OWNER[i].load(Ordering::Acquire)!=NO_OWNER{continue}
+  RUNQ_YIELD_CURRENT_PID.store(s.tasks[current].pid,Ordering::Relaxed);
+  RUNQ_CANDIDATE_PID.store(t.pid,Ordering::Relaxed);
+  return true
+ }
+ false
 }
+pub fn runqueue_candidate_pid()->u32{RUNQ_CANDIDATE_PID.load(Ordering::Relaxed)}
+pub fn runqueue_yield_current_pid()->u32{RUNQ_YIELD_CURRENT_PID.load(Ordering::Relaxed)}
+fn defer_current_syscall_yield(defer:bool){let s=SCHED.lock();let current=s.cpu_current[cpu()];if current!=IDLE_USIZE{DEFER_SYSCALL_YIELD[current].store(defer,Ordering::Release)}}
 /* Voluntary preemption point for code running on a task's own kernel
    stack (syscall return, #DB trap): hand the CPU over when another task
    can use it. Never call with locks held or from IST interrupt context. */
 pub fn yield_if_needed(){
- if take_need_resched()||runqueue_nonempty(){yield_now();}
+ let need=take_need_resched();let runq=runqueue_nonempty();
+ if need||runq{crate::slop_stats::yield_reason(need,runq);yield_now();}
 }
 pub fn note_ipi_recv(){let c=cpu();CPU_IPI_RECV[c].fetch_add(1,Ordering::Relaxed);}
-pub fn note_syscall(){let c=cpu();if c<NCPU{CPU_SYSCALL[c].fetch_add(1,Ordering::Relaxed);}}
+pub fn note_syscall(nr:u64)->bool{let c=cpu();if c<NCPU{let n=nr as usize;if n<SYSCALL_NR_COUNT{let old=CPU_SYSCALL_NR[c][n].fetch_add(1,Ordering::Relaxed);return old&63==0}else{CPU_SYSCALL_OVERFLOW[c].fetch_add(1,Ordering::Relaxed);}}false}
+fn cpu_syscall_count(c:usize)->u64{if c>=NCPU{return 0}let mut total=0u64;for n in 0..SYSCALL_NR_COUNT{total=total.wrapping_add(CPU_SYSCALL_NR[c][n].load(Ordering::Relaxed));}total.wrapping_add(CPU_SYSCALL_OVERFLOW[c].load(Ordering::Relaxed))}
+pub fn syscall_snapshot(out:&mut[u64;SYSCALL_NR_COUNT])->(u64,u64){out.fill(0);let mut total=0u64;let mut overflow=0u64;for c in 0..NCPU{for n in 0..SYSCALL_NR_COUNT{let v=CPU_SYSCALL_NR[c][n].load(Ordering::Relaxed);out[n]=out[n].wrapping_add(v);total=total.wrapping_add(v);}overflow=overflow.wrapping_add(CPU_SYSCALL_OVERFLOW[c].load(Ordering::Relaxed));} (total.wrapping_add(overflow),overflow)}
 /* A wake that lands before the target blocks is latched in wake_pending, so a
    register-then-block waiter can never lose it. */
 pub fn sleep_until(tick:u64){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return}s.tasks[current].wake_tick=tick;s.tasks[current].state=State::Sleeping;drop(s);schedule(true)}
@@ -514,7 +545,7 @@ fn wake_sleepers(now:u64){
  let woke={let mut s=SCHED.lock();let mut w=false;for t in &mut s.tasks{if t.state==State::Sleeping&&t.wake_pending{t.wake_pending=false;t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);w=true}else if t.state==State::Sleeping&&t.wake_tick<=now{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);w=true}}w};
   if woke{poke_idle(c)}
 }
-pub fn block_current(){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return}s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true)}
+pub fn block_current(){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}if s.tasks[current].wake_pending{s.tasks[current].wake_pending=false;return}s.tasks[current].state=State::Sleeping;s.tasks[current].wake_tick=u64::MAX;drop(s);schedule(true);}
 /* Sleep until a signal is deliverable. Returns true when a signal is
    pending after the sleep, false when the task woke for another reason. */
 pub fn block_current_until_signal()->bool{
@@ -1225,7 +1256,7 @@ pub fn reap_child_opts(pid_sel:i64,nohang:bool,untraced:bool,continued:bool)->Re
  if !has_child{return Err(crate::errno::ECHILD)}
  if nohang{Ok(WaitOutcome::NoHang)}else{Ok(WaitOutcome::Blocked)}
 }
-pub fn wait_child(child_pid:u32)->Result<i32,i64>{loop{match reap_child(child_pid as i64,false)?{WaitOutcome::Reaped(_,code,_,_)=>return Ok(code),_=>{yield_now();/* Idle until the next interrupt so sleeping children can be woken by ticks. */unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}}}}}
+pub fn wait_child(child_pid:u32)->Result<i32,i64>{loop{match reap_child(child_pid as i64,false)?{WaitOutcome::Reaped(_,code,_,_)=>return Ok(code),_=>{defer_current_syscall_yield(true);yield_now();defer_current_syscall_yield(false);/* Idle until the next interrupt after returning from a child yield. The wait hint keeps this kernel task out of syscall-return preemption while the child runs. */unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}}}}}
 pub fn scheduler_self_test()->Result<(),&'static str>{static A:AtomicU32=AtomicU32::new(0);static B:AtomicU32=AtomicU32::new(0);static TLS_OK:AtomicU32=AtomicU32::new(0);static CPU_A:AtomicU32=AtomicU32::new(0xFFFF_FFFF);static CPU_B:AtomicU32=AtomicU32::new(0xFFFF_FFFF);fn a(){CPU_A.store(cpu() as u32,Ordering::Relaxed);set_current_fs_base(0x1000);A.fetch_add(1,Ordering::Relaxed);yield_now();if unsafe{crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_FS_BASE)}==0x1000{TLS_OK.fetch_add(1,Ordering::Relaxed);}A.fetch_add(1,Ordering::Relaxed);}fn b(){CPU_B.store(cpu() as u32,Ordering::Relaxed);set_current_fs_base(0x2000);B.fetch_add(1,Ordering::Relaxed);yield_now();if unsafe{crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_FS_BASE)}==0x2000{TLS_OK.fetch_add(1,Ordering::Relaxed);}B.fetch_add(1,Ordering::Relaxed);}spawn_kernel(a).map_err(|_|"spawn A failed")?;spawn_kernel(b).map_err(|_|"spawn B failed")?; for _ in 0..8{yield_now();if A.load(Ordering::Relaxed)==2&&B.load(Ordering::Relaxed)==2&&TLS_OK.load(Ordering::Relaxed)==2{let ca=wait_child(2).map_err(|_|"reap A failed")?;let cb=wait_child(3).map_err(|_|"reap B failed")?;if ca!=0||cb!=0{return Err("unexpected child status")}let stats=resource_stats();if stats.active!=1||stats.zombies!=0||stats.unused!=MAX_TASKS-1{return Err("task slots not reclaimed after wait")}crate::println!("scheduler: context, FS base and zombie reap self-test passed cpu_a={} cpu_b={}",CPU_A.load(Ordering::Relaxed),CPU_B.load(Ordering::Relaxed));crate::println!("resources: tasks active={} zombies={} unused={}",stats.active,stats.zombies,stats.unused);return Ok(())}}
  crate::println!("scheduler: STALLED a={} b={} tls={} cpu_a={} cpu_b={}",A.load(Ordering::Relaxed),B.load(Ordering::Relaxed),TLS_OK.load(Ordering::Relaxed),CPU_A.load(Ordering::Relaxed),CPU_B.load(Ordering::Relaxed));
  {let s=SCHED.lock();
@@ -1250,7 +1281,7 @@ pub fn diag_ap_progress(){
  for c in 0..NCPU{
   if CPU_ACTIVE[c].load(Ordering::Relaxed){
    crate::println!("diag ap{} tasks={} syscalls={} ipi_r={} ticks={} loops={}",
-    c,CPU_TASKS_RUN[c].load(Ordering::Relaxed),CPU_SYSCALL[c].load(Ordering::Relaxed),
+     c,CPU_TASKS_RUN[c].load(Ordering::Relaxed),cpu_syscall_count(c),
     CPU_IPI_RECV[c].load(Ordering::Relaxed),CPU_TICKS[c].load(Ordering::Relaxed),
     CPU_IDLE_LOOPS[c].load(Ordering::Relaxed));
   }
@@ -1299,6 +1330,24 @@ pub fn diag_tasks(){
 }
 /* SMP accounting report and quiescence audit, printed once the user process
    is reaped. Proves per-CPU dispatch, IPI traffic and run-queue balance. */
+/* Summed per-CPU scheduling counters, for /proc/slop-stats. runq_len is
+   push-minus-pop across all CPUs (approximate under SMP, like Linux's
+   CPU-local rq heuristics). */
+pub fn counter_sums()->(u64,u64,u64,u64,u64,u64,u64){
+ let mut ctx=0u64;let mut ipi_s=0u64;let mut ipi_r=0u64;let mut ticks=0u64;let mut idle=0u64;let mut hlts=0u64;
+ for c in 0..NCPU{
+  if !CPU_ACTIVE[c].load(Ordering::Relaxed){continue}
+  ctx=ctx.wrapping_add(CPU_CTX[c].load(Ordering::Relaxed));
+  ipi_s=ipi_s.wrapping_add(CPU_IPI_SENT[c].load(Ordering::Relaxed));
+  ipi_r=ipi_r.wrapping_add(CPU_IPI_RECV[c].load(Ordering::Relaxed));
+  ticks=ticks.wrapping_add(CPU_TICKS[c].load(Ordering::Relaxed));
+  idle=idle.wrapping_add(CPU_IDLE_LOOPS[c].load(Ordering::Relaxed));
+  hlts=hlts.wrapping_add(CPU_HLTS[c].load(Ordering::Relaxed));
+ }
+ let runq=RUNQ_PUSH.load(Ordering::Relaxed).wrapping_sub(RUNQ_POP.load(Ordering::Relaxed));
+ (ctx,ipi_s,ipi_r,ticks,idle,hlts,runq)
+}
+
 pub fn report_smp_stats(){
  let online=crate::smp::online_count();
  crate::println!("smp: stats online={} runq_push={} runq_pop={} double_exec={} ap_user_tasks={}",
@@ -1310,7 +1359,7 @@ pub fn report_smp_stats(){
   let cur_s=if cur==IDLE_U32{"idle"}else{"task"};
   crate::println!("smp: cpu{} tasks_run={} ctx={} syscalls={} ipi_sent={} ipi_recv={} idle_loops={} hlts={} ticks={} tstage={:#x} cur={}:{}",
    slot,CPU_TASKS_RUN[slot].load(Ordering::Relaxed),CPU_CTX[slot].load(Ordering::Relaxed),
-   CPU_SYSCALL[slot].load(Ordering::Relaxed),CPU_IPI_SENT[slot].load(Ordering::Relaxed),
+   cpu_syscall_count(slot),CPU_IPI_SENT[slot].load(Ordering::Relaxed),
    CPU_IPI_RECV[slot].load(Ordering::Relaxed),CPU_IDLE_LOOPS[slot].load(Ordering::Relaxed),
    CPU_HLTS[slot].load(Ordering::Relaxed),CPU_TICKS[slot].load(Ordering::Relaxed),
    CPU_TSTAGE[slot].load(Ordering::Relaxed),cur,cur_s);

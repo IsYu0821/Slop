@@ -100,15 +100,18 @@ rm -rf "$SEED"
 # locates $exeprefix/lib/python3.12 from argv[0] (/mntpy/usr/bin/python3).
 mkdir -p "$SEED/usr/bin" "$SEED/usr/lib/python3.12"
 cp -L $PYBIN "$SEED/usr/bin/python3"
-# 1. host stdlib (minus stale pycache)
-(cd /usr/lib/python3.12 && find . -type f ! -path "*__pycache__*") | while read -r f; do
+# 1. host stdlib. The package-shipped __pycache__ is included and file
+#    mtimes are preserved (cp -p), so timestamp-based .pyc validation
+#    passes in the guest exactly like the native install; without it the
+#    guest recompiles every module on import (~500x import slowdown).
+(cd /usr/lib/python3.12 && find . -type f) | while read -r f; do
   mkdir -p "$SEED/usr/lib/python3.12/$(dirname "$f")"
-  cp "/usr/lib/python3.12/$f" "$SEED/usr/lib/python3.12/$f"
+  cp -p "/usr/lib/python3.12/$f" "$SEED/usr/lib/python3.12/$f"
 done
 # 2. overlay official test files from testsuite package
-(cd ${SCRATCH:-/tmp/slopwork}/py-testsuite/usr/lib/python3.12/test && find . -type f ! -path "*__pycache__*") | while read -r f; do
+(cd ${SCRATCH:-/tmp/slopwork}/py-testsuite/usr/lib/python3.12/test && find . -type f) | while read -r f; do
   mkdir -p "$SEED/usr/lib/python3.12/test/$(dirname "$f")"
-  cp "${SCRATCH:-/tmp/slopwork}/py-testsuite/usr/lib/python3.12/test/$f" "$SEED/usr/lib/python3.12/test/$f"
+  cp -p "${SCRATCH:-/tmp/slopwork}/py-testsuite/usr/lib/python3.12/test/$f" "$SEED/usr/lib/python3.12/test/$f"
 done
 # 3. driver + runlist + per-test runner + seed mode
 cp tests/pyofficial-driver.py "$SEED/test.py"
@@ -191,15 +194,18 @@ echo "native Linux comparison:"
 for t in $TESTS; do
   start=$(date +%s)
   set +e
-  /usr/bin/python3.12 -u -S -m test."$t" > ${SCRATCH:-/tmp/slopwork}/pyoff-host-$t.out 2>&1
+  /usr/bin/time -f "HOST_TIME $t wall=%e user=%U sys=%S vcsw=%w ivcsw=%c majflt=%F minflt=%R maxrss_kb=%M" \
+    -o ${SCRATCH:-/tmp/slopwork}/pyoff-host-$t.time \
+    /usr/bin/python3.12 -u -S -m test."$t" > ${SCRATCH:-/tmp/slopwork}/pyoff-host-$t.out 2>&1
   rc=$?
   set -e
   secs=$(( $(date +%s) - start ))
   tailout=$(tail -c 1500 ${SCRATCH:-/tmp/slopwork}/pyoff-host-$t.out | tr '\n' '|' | tail -c 400)
   if [ "$rc" -eq 0 ]; then hstatus=PASS; else hstatus=FAIL; fi
   echo "HOST_RESULT $t $hstatus $secs rc=$rc :: $tailout" | tee -a "$HOSTLOG"
+  IFS= read -r time_line < ${SCRATCH:-/tmp/slopwork}/pyoff-host-$t.time
+  echo "$time_line" | tee -a "$HOSTLOG"
 done
 echo "host comparison in $HOSTLOG"
 fi
 echo "done: tag=$TAG"
-...[truncated 3070 chars]
