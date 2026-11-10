@@ -1,9 +1,13 @@
+## 0.98.0 - 2026-11-10
+- Process-spawn legacy `clone(2)` and `clone3(2)` now accept `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, and `CLONE_PARENT_SETTID` with COW process creation. Child TID publication/clear and parent TID publication follow the supplied UAPI addresses (MS104, `docs/milestone104.md`). This removes `EINVAL` from glibc `posix_spawn` setup.
+- Verified: KVM 2 GiB/1 vCPU official `test_os` completed in 21.7s (FAIL: 21 failures, 16 errors, 63 skipped; the `os.spawn*` errors fell from 15 to 0), acceptance, differential, BusyBox 115/115, exit-group, and glibc pthread tests PASS.
+
 ## 0.97.0 - 2026-11-10
 - Linux `exit_group(2)` is no longer treated as a per-thread `exit(2)`: a group exit records the status for every live thread, wakes sleeping siblings, and lets the leader reap the group before releasing the shared address space (MS103, `docs/milestone103.md`). Threads exiting during a group exit also wake a waiting leader.
 - `thread_count(tgid)` now counts live tasks by thread-group ID rather than matching the leader's TID only. Exiting tasks are removed from the futex waiter table to prevent stale waiters after cancellation or process teardown.
 - New `tests/exit-group.c` + `tools/exit-group-test.sh` checks a worker-thread `exit_group(37)` and the exact status observed by its fork parent.
 - Verified: exit-group smoke PASS, glibc pthread/condition-variable test PASS, acceptance PASS, BusyBox 115/115.
-- The official `test_pickle` now reports a real FAIL instead of disappearing with a missing harness result; the remaining hang is `test_unpickle_module_race` (CPython threads waiting in `threading.Barrier` / import lock). Full futex/import-lock interoperability remains open.
+- The official `test_pickle` now reports a real FAIL instead of disappearing with a missing harness result; `test_unpickle_module_race` still hangs with CPython threads waiting in `threading.Barrier` / import lock. Full futex/import-lock interoperability remains open.
 
 ## 0.96.0 - 2026-11-10
 - Performance probe infrastructure (MS102, `docs/milestone102.md`): `/proc/slop-stats` exposes low-cost syscall-number, page-fault, block-I/O, cache, futex, timer, scheduler, and console counters; the Python harness records per-test deltas and `/usr/bin/time` host CPU/fault/RSS metrics. Child output is drained while tests run, avoiding pipe-capacity deadlocks.

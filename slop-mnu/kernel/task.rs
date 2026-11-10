@@ -80,6 +80,8 @@ static DEFER_SYSCALL_YIELD:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)}
 static GROUP_EXIT_PENDING:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 static GROUP_EXIT_CODE:[AtomicI32;MAX_TASKS]=[const{AtomicI32::new(0)};MAX_TASKS];
 static GROUP_EXIT_ACTIVE:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
+static CHILD_SET_TID_PENDING:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
+static CHILD_SET_TID_ADDR:[AtomicU64;MAX_TASKS]=[const{AtomicU64::new(0)};MAX_TASKS];
 pub fn note_timer_tick(){let c=cpu();if c<NCPU{CPU_TICKS[c].fetch_add(1,Ordering::Relaxed);}}
 pub fn note_timer_stage(s:u64){let c=cpu();if c<NCPU{CPU_TSTAGE[c].store((CPU_TICKS[c].load(Ordering::Relaxed)<<8)|s,Ordering::Relaxed);}}
 unsafe extern "sysv64"{fn switch_context(old:*mut u64,new:u64,old_fpu:u64,new_fpu:u64);fn switch_context_nosave(new:u64,old_fpu:u64,new_fpu:u64);}
@@ -370,12 +372,14 @@ fn reap_thread_slot(c:usize)->Result<usize,i64>{
    per-slot tables were filled with the scheduler lock released. The slot
    starts unowned (claims assign ownership); the Sleeping+owned reservation
    was only valid until this handoff. */
-fn publish_spawn(slot:usize,task:Task){
+fn publish_spawn(slot:usize,task:Task,child_set_tid:u64){
  TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);
  DEFER_SYSCALL_YIELD[slot].store(false,Ordering::Relaxed);
  GROUP_EXIT_PENDING[slot].store(false,Ordering::Relaxed);
  GROUP_EXIT_CODE[slot].store(0,Ordering::Relaxed);
  GROUP_EXIT_ACTIVE[slot].store(false,Ordering::Relaxed);
+ CHILD_SET_TID_ADDR[slot].store(child_set_tid,Ordering::Relaxed);
+ CHILD_SET_TID_PENDING[slot].store(child_set_tid!=0,Ordering::Release);
  let mut s=SCHED.lock();
  debug_assert!(s.tasks[slot].state==State::Sleeping&&s.tasks[slot].pid==0);
  s.tasks[slot]=task;
@@ -394,7 +398,7 @@ pub fn spawn_kernel(entry:fn())->Result<u32,i64>{
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  KERNEL_ENTRIES.lock()[slot]=Some(entry);
  let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
- publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32});
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }
 static KERNEL_ENTRIES:IrqSpinLock<[Option<fn()>;MAX_TASKS]>=IrqSpinLock::new([None;MAX_TASKS]);
@@ -408,20 +412,21 @@ pub fn spawn_user(loaded:crate::exec_runtime::Loaded)->Result<u32,i64>{
  let (slot,pid)=reserve_slot(c)?;
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,user_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  PROCS.lock()[slot]=Some(proc);USER_STARTS.lock()[slot]=Some(loaded);
- publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:loaded.cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY});
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:loaded.cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},0);
  poke_idle(c);Ok(pid)
 }
-pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame)->Result<u32,i64>{
+pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame,child_set_tid:u64)->Result<u32,i64>{
  let c=cpu();
  let child_cr3=child.cr3;
  let (ppid,pgid,sid,fs_base)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid,s.tasks[me].fs_base)}};
  let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{child.abandon();return Err(e)}};
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
- FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
- publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:child_cr3,fs_base,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY});
+  FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:child_cr3,fs_base,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},child_set_tid);
  poke_idle(c);Ok(pid)
 }
-pub fn fork_process(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3)){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}spawn_fork(child,frame)}
+pub fn fork_process(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64)->Result<u32,i64>{fork_process_with_tids(frame,flags,0,0)}
+pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3)){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}spawn_fork(child,frame,child_set_tid)}
 extern "sysv64" fn user_thread_trampoline()->!{
  let c=cpu();
  let slot=SCHED.lock().cpu_current[c];let loaded=USER_STARTS.lock()[slot].take().unwrap();
@@ -432,10 +437,10 @@ extern "sysv64" fn user_thread_trampoline()->!{
 /* Spawns a CLONE_VM thread: shares the caller's address space and descriptor
    table, runs on the caller-provided stack with the given TLS base. */
 pub fn spawn_thread(frame:crate::arch::x86_64::syscall::UserFrame,child_stack:u64,tls:u64,ctid:u64,ptid:u64,ns_flags:u64)->Result<u32,i64>{
- const CLONE_PARENT_SETTID:u64=0x100000;const CLONE_CHILD_SETTID:u64=0x1000000;
+  const CLONE_PARENT_SETTID:u64=0x100000;const CLONE_CHILD_CLEARTID:u64=0x200000;const CLONE_CHILD_SETTID:u64=0x1000000;
   let mut child=match with_current_process(|p|p.fork_child(p.cr3)){
    Some(Ok(child))=>child,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};
-  child.pending=0;child.sigframe=0;child.clear_child_tid=ctid;
+   child.pending=0;child.sigframe=0;child.clear_child_tid=if ns_flags&CLONE_CHILD_CLEARTID!=0{ctid}else{0};
   let cr3=child.cr3;
   if let Err(e)=apply_ns_flags(&mut child,ns_flags){return Err(e)}
   let mut frame=frame;frame.rsp=child_stack;
@@ -444,7 +449,7 @@ pub fn spawn_thread(frame:crate::arch::x86_64::syscall::UserFrame,child_stack:u6
  let (tgid,ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(pid,0,0,0)}else{let m=&s.tasks[me];(m.tgid,m.pid,m.pgid,m.sid)}};
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
- publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:tls,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:true,user_rsp:child_stack,pinned:PIN_ANY});
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:tls,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:true,user_rsp:child_stack,pinned:PIN_ANY},0);
  poke_idle(c);
  /* CLONE_PARENT_SETTID: store the child TID in the parent's memory (same
     address space here); CLONE_CHILD_SETTID: store it in the child's copy. */
@@ -462,10 +467,17 @@ extern "sysv64" fn fork_thread_trampoline()->!{
   crate::println!("smp: DOUBLE-TRAMP cpu={} slot={} pid={} state={} owner={:#x} cur0={} cur1={}",
    c,slot,pid,state,owner,SCHED.lock().cpu_current[0],SCHED.lock().cpu_current[1]);
   crate::arch::halt();
- }};
- if c!=crate::smp::bsp_slot(){AP_USER_RUN.fetch_add(1,Ordering::Relaxed);}
- crate::println!("task: fork child resumed pid={} cpu={}",current_pid(),c);
- unsafe{crate::arch::x86_64::user::resume(&frame)}
+  }};
+  if c!=crate::smp::bsp_slot(){AP_USER_RUN.fetch_add(1,Ordering::Relaxed);}
+  crate::println!("task: fork child resumed pid={} cpu={}",current_pid(),c);
+  if let Err(e)=complete_child_set_tid(){crate::println!("clone child_tid write failed errno={}",e);exit_signal(11)}
+  unsafe{crate::arch::x86_64::user::resume(&frame)}
+ }
+fn complete_child_set_tid()->Result<(),i64>{
+ let c=cpu();let slot=CPU_CUR[c].load(Ordering::Acquire) as usize;
+ if slot>=MAX_TASKS||!CHILD_SET_TID_PENDING[slot].swap(false,Ordering::AcqRel){return Ok(())}
+ let addr=CHILD_SET_TID_ADDR[slot].load(Ordering::Relaxed);let tid=current_pid();
+ crate::usercopy::copy_to_user(addr as usize,&tid.to_ne_bytes())
 }
 extern "sysv64" fn kernel_thread_trampoline()->!{
  let c=cpu();let slot=SCHED.lock().cpu_current[c];
@@ -1053,6 +1065,10 @@ fn robust_exit(){
  let head=with_current_process(|p|{let h=p.robust_list_head;p.robust_list_head=0;h}).unwrap_or(0);
  if head!=0{crate::robust::process_exit(current_pid(),head);}
 }
+fn clear_child_tid_current(){
+ let ctid=with_current_process(|p|{let v=p.clear_child_tid;p.clear_child_tid=0;v}).unwrap_or(0);
+ if ctid!=0{let zero=0u64;let _=crate::usercopy::copy_to_user(ctid as usize,&zero.to_ne_bytes());let _=crate::futex::wake(ctid,1,crate::futex::FUTEX_BITSET_MATCH_ANY);}
+}
 pub fn exit(code:i32)->!{
  let is_thread={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{crate::arch::halt()}s.tasks[m].is_thread};
  if is_thread{
@@ -1063,22 +1079,15 @@ pub fn exit(code:i32)->!{
      after the whole thread group is gone and readers never see EOF. The
      leader's references keep everything alive while it runs, so this only
      releases, never prematurely closes. */
-  with_current_process(|proc|{
-   let ctid=proc.clear_child_tid;
-   if ctid!=0{
-    let zero=0u64;
-    let _=crate::usercopy::copy_to_user(ctid as usize,&zero.to_ne_bytes());
-    let _=crate::futex::wake(ctid,1,crate::futex::FUTEX_BITSET_MATCH_ANY);
-   }
-   proc.fds.close_all();
-  });
+   clear_child_tid_current();
+   with_current_process(|proc|proc.fds.close_all());
   robust_exit();
   crate::println!("thread {} exited {}",current_pid(),code);
   finish(code,0);
  }
- robust_exit();crate::println!("task {} exited {}",current_pid(),code);with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,0)});finish(code,0)}
+  clear_child_tid_current();robust_exit();crate::println!("task {} exited {}",current_pid(),code);with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,0)});finish(code,0)}
 /* Kills the current task as if terminated by sig; wait status reports the signal. */
-pub fn exit_signal(sig:i32)->!{robust_exit();crate::println!("task {} terminated by signal {}",current_pid(),sig);with_current_process(|proc|proc.teardown_exit(128+sig,sig as u64));finish(128+sig,sig as u8)}
+pub fn exit_signal(sig:i32)->!{clear_child_tid_current();robust_exit();crate::println!("task {} terminated by signal {}",current_pid(),sig);with_current_process(|proc|proc.teardown_exit(128+sig,sig as u64));finish(128+sig,sig as u8)}
 pub fn stack_guard(){
  let r:u64;unsafe{core::arch::asm!("mov {}, rsp",out(reg)r,options(nostack,preserves_flags));}
  let top=current_kernel_stack_top();
@@ -1088,7 +1097,7 @@ pub fn stack_guard(){
   crate::arch::halt();
  }
 }
-pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{robust_exit();crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);with_current_process(|proc|proc.teardown_exit(128+11,vector));finish(128+11,11)}
+pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{clear_child_tid_current();robust_exit();crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);with_current_process(|proc|proc.teardown_exit(128+11,vector));finish(128+11,11)}
 /* Post-switch hook, called from switch_context on the incoming stack right
    after the new rsp is loaded. Completes the outgoing task's transition: a
    yielding task becomes Runnable and ownership is released. Doing this here

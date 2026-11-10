@@ -305,21 +305,22 @@ fn sys_clone(a:[u64;6])->i64{
    if a[1]==0{return errno::neg(errno::EINVAL)}
    let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
    match crate::task::spawn_thread(frame,a[1],a[4],a[3],a[2],flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
-  }else if flags&(CLONE_VM|CLONE_VFORK)!=0{
-   /* vfork-style or bare-VM spawn without a thread group (glibc posix_spawn
-      fallback): the child must exec or exit immediately, so it gets a COW
-      copy instead of shared tables (parent suspension is not implemented --
-      the same documented deviation as vfork(2)). Address-space sharing is
-      only supported within a CLONE_THREAD thread group. */
-   let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
-   match crate::task::fork_process(frame,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
-  }else{
-  if a[1]!=0||a[2]!=0||a[3]!=0||a[4]!=0{return errno::neg(errno::EINVAL)}
-  if flags & !(0x04000000|0x08000000|0x10000000|0x20000000|0x40000000|0x02000000|0x00000080|0x00020000)!=0{return errno::neg(errno::EINVAL)}
-  let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
-  match crate::task::fork_process(frame,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
+   }else{
+   /* Process-spawn clone variants (including glibc posix_spawn's
+      CHILD_SETTID/CLEARTID flags) get a COW address space. VM/VFORK parent
+      suspension is the documented vfork deviation; the child must exec or
+      exit immediately. */
+   let allowed=CLONE_VM|CLONE_VFORK|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|CLONE_DETACHED|0x04000000|0x08000000|0x10000000|0x20000000|0x40000000|0x02000000|0x00000080|0x00020000;
+   if flags&!allowed!=0||a[4]!=0{return errno::neg(errno::EINVAL)}
+   let mut frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
+   if a[1]!=0{frame.rsp=a[1]}
+   let set_tid=if flags&CLONE_CHILD_SETTID!=0{a[3]}else{0};
+   let clear_tid=if flags&CLONE_CHILD_CLEARTID!=0{a[3]}else{0};
+   let pid=match crate::task::fork_process_with_tids(frame,flags,set_tid,clear_tid){Ok(pid)=>pid,Err(e)=>return errno::neg(e)};
+   if flags&CLONE_PARENT_SETTID!=0&&a[2]!=0{let rc=copy_obj(a[2],&pid);if rc<0{return rc}}
+   pid as i64
+  }
  }
-}
 fn sys_wait4(pid:i64,status_ptr:u64,options:u64,rusage:u64)->i64{
  const WNOHANG:u64=1;const WUNTRACED:u64=2;const WCONTINUED:u64=8;
  if options&!(WNOHANG|WUNTRACED|WCONTINUED)!=0{return errno::neg(errno::EINVAL)}
@@ -1059,7 +1060,8 @@ fn sys_clone3(args:u64)->i64{
  let mut b=[0u8;64];
  if let Err(e)=unsafe{crate::usercopy::copy_from_user(&mut b,args as usize)}{return errno::neg(e)}
  let flags=u64::from_ne_bytes(b[0..8].try_into().unwrap())&!17;
- const CLONE_VM:u64=0x100;const CLONE_VFORK:u64=0x4000;const CLONE_THREAD:u64=0x10000;
+  const CLONE_VM:u64=0x100;const CLONE_VFORK:u64=0x4000;const CLONE_THREAD:u64=0x10000;
+  const CLONE_PARENT_SETTID:u64=0x100000;const CLONE_CHILD_CLEARTID:u64=0x200000;const CLONE_CHILD_SETTID:u64=0x1000000;const CLONE_DETACHED:u64=0x400000;
  let ctid=u64::from_ne_bytes(b[16..24].try_into().unwrap());
  let ptid=u64::from_ne_bytes(b[24..32].try_into().unwrap());
  let stack=u64::from_ne_bytes(b[40..48].try_into().unwrap());
@@ -1080,15 +1082,18 @@ fn sys_clone3(args:u64)->i64{
   if top==0{return errno::neg(errno::EINVAL)}
   let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
   match crate::task::spawn_thread(frame,top,tls,ctid,ptid,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
- }else if flags&(CLONE_VM|CLONE_VFORK)!=0{
-  let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
-  match crate::task::fork_process(frame,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
- }else{
-  if flags!=0{return errno::neg(errno::EINVAL)}
-  let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
-  match crate::task::fork_process(frame,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
+  }else{
+   let allowed=CLONE_VM|CLONE_VFORK|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|CLONE_DETACHED|0x04000000|0x08000000|0x10000000|0x20000000|0x40000000|0x02000000|0x00000080|0x00020000;
+   if flags&!allowed!=0{return errno::neg(errno::EINVAL)}
+   let mut frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
+   if stack!=0{let size=u64::from_ne_bytes(b[48..56].try_into().unwrap());frame.rsp=match stack.checked_add(size){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};}
+   let child_set=if flags&CLONE_CHILD_SETTID!=0{ctid}else{0};
+   let child_clear=if flags&CLONE_CHILD_CLEARTID!=0{ctid}else{0};
+   let pid=match crate::task::fork_process_with_tids(frame,flags,child_set,child_clear){Ok(pid)=>pid,Err(e)=>return errno::neg(e)};
+   if flags&CLONE_PARENT_SETTID!=0&&ptid!=0{let rc=copy_obj(ptid,&pid);if rc<0{return rc}}
+   pid as i64
+  }
  }
-}
 
 /* Reads a sockaddr_un path into a fixed buffer, requiring the AF_UNIX family.
    Filesystem paths are NUL-terminated; abstract names start with a NUL byte

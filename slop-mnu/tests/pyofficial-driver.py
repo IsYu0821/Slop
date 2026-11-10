@@ -167,7 +167,7 @@ def read_process_stat(pid):
 
 def stat_deltas(before, after):
     out = []
-    gauges = {"runq_len", "runq_candidate_pid", "runq_yield_current_pid", "tsc_hz"}
+    gauges = {"runq_len", "runq_candidate_pid", "runq_yield_current_pid", "futex_waiters", "tsc_hz"}
     for k, v in sorted(after.items()):
         d = v - before.get(k, 0)
         if k in gauges:
@@ -202,6 +202,8 @@ def run_one(name):
         pipe_fd = pipe.fileno()
         exit_pipe_deadline = None
         last_beat = t0
+        last_stats_sample = 0.0
+        peak_futex_waiters = 0
         last_proc_sample = 0.0
         proc_peak = {"utime": 0, "stime": 0, "vsize": 0, "rss_pages": 0}
         rc = None
@@ -237,6 +239,12 @@ def run_one(name):
                         else:
                             proc_peak[k] = v
                 last_proc_sample = now
+            if now - last_stats_sample >= 5.0:
+                live_stats = read_slop_stats()
+                if live_stats is not None:
+                    peak_futex_waiters = max(peak_futex_waiters,
+                                             live_stats.get("futex_waiters", 0))
+                last_stats_sample = now
             if now - last_beat >= 30.0:
                 print("PYOFF_BEAT %s elapsed=%.1f" % (name, now - t0), flush=True)
                 last_beat = now
@@ -287,7 +295,8 @@ def run_one(name):
             deltas.extend(("proc_utime_ticks=%d" % proc_peak["utime"],
                            "proc_stime_ticks=%d" % proc_peak["stime"],
                            "proc_max_vsize=%d" % proc_peak["vsize"],
-                           "proc_peak_rss_kb=%d" % (proc_peak["rss_pages"] * 4)))
+                           "proc_peak_rss_kb=%d" % (proc_peak["rss_pages"] * 4),
+                           "proc_peak_futex_waiters=%d" % peak_futex_waiters))
             print("PYOFF_STATS %s %s" % (name, " ".join(deltas)), flush=True)
         if timed_out:
             print("PYOFF_RESULT %s TIMEOUT %.1f timeout=%d" % (name, secs, PER_TEST_TIMEOUT), flush=True)

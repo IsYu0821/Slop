@@ -19,7 +19,9 @@
 `tools/exit-group-test.sh` PASS · unmodified glibc pthread/condition-variable
 test PASS · acceptance PASS · BusyBox 115/115 PASS.
 
-The test_pickle harness now returns a structured FAIL with the faulthandler
-trace instead of losing the QEMU result. Its remaining `test_unpickle_module_race`
-hang has threads blocked in CPython's barrier/import-lock interaction; the
-broader futex/import-lock race is not resolved by this milestone.
+The `test_os` battery remains FAIL (21 failures, 31 errors, 63 skipped).
+The `test_pickle` harness now returns a structured FAIL with the
+faulthandler trace instead of losing the QEMU result. Its remaining
+`test_unpickle_module_race` hang has threads blocked in CPython's
+barrier/import-lock interaction; the broader futex/import-lock race is not
+resolved by this milestone.
