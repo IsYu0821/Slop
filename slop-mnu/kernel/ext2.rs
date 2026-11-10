@@ -187,7 +187,7 @@ fn make_vfs_inode(path:&str,inum:u32,inode:&Inode,sb:&Super)->vfs::Inode{
  let size=inode.i_size_lo as u64;
  let mut name=[0u8;127+1];
  let b=path.as_bytes(); let nl=b.len().min(127); name[..nl].copy_from_slice(&b[..nl]);
- vfs::Inode{ino: (inum as u64)+0x100000, mode: if mode & 0o170000==0 {vfs::S_IFREG| (mode&0o777)} else {mode}, size, capacity:size, indirect:0, dindirect:0, data:core::ptr::null_mut(), rdev:inum as u64, pages:[0;8], npages:0, name, name_len:nl}
+  vfs::Inode{ino: (inum as u64)+0x100000, mode: if mode & 0o170000==0 {vfs::S_IFREG| (mode&0o777)} else {mode}, size, capacity:size, indirect:0, dindirect:0, data:core::ptr::null_mut(), rdev:inum as u64, pages:[0;8], npages:0, name, name_len:nl,atime_ns:(inode.i_atime as i64)*1_000_000_000,mtime_ns:(inode.i_mtime as i64)*1_000_000_000,ctime_ns:(inode.i_ctime as i64)*1_000_000_000}
 }
 /* Resolve an already-open file by on-disk inode number (for page faults and
    other ino-keyed paths that cannot re-walk a pathname). No name attached. */
@@ -1227,5 +1227,17 @@ pub fn chmod(inum:u32,mode:u32)->Result<(),i64>{
  let inode=read_inode(&sb,inum)?;
  let ft=inode.i_mode&0o170000;
  if ft!=0o100000&&ft!=0o040000{return Err(errno::EINVAL)}
- patch_inode(inum,Some(ft|(mode&0o7777) as u16),None,None,None,true,None)
+  patch_inode(inum,Some(ft|(mode&0o7777) as u16),None,None,None,true,None)
+ }
+pub fn set_times(inum:u32,atime:Option<i64>,mtime:Option<i64>)->Result<(),i64>{
+ if !ready(){return Err(errno::ENODEV)}
+ if atime.is_none()&&mtime.is_none(){return Ok(())}
+ let sb=superblock()?;let isize=sb.s_inode_size as usize;let mut entry=[0u8;512];
+ if isize>entry.len(){return Err(errno::EINVAL)}
+ read_inode_raw(&sb,inum,&mut entry)?;
+ let to_sec=|ns:i64|->Result<u32,i64>{let sec=ns.div_euclid(1_000_000_000);if sec<0||sec>u32::MAX as i64{return Err(errno::EOVERFLOW)}Ok(sec as u32)};
+ if let Some(ns)=atime{entry[8..12].copy_from_slice(&to_sec(ns)?.to_le_bytes());}
+ let now=(crate::time::realtime_ns()/1_000_000_000)as u32;entry[12..16].copy_from_slice(&now.to_le_bytes());
+ if let Some(ns)=mtime{entry[16..20].copy_from_slice(&to_sec(ns)?.to_le_bytes());}
+ write_inode_raw(&sb,inum,&entry[..isize])
 }

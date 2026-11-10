@@ -374,6 +374,9 @@ fn make_vfs_inode(path: &str, inum: u32, inode: &Inode, sb: &Super) -> vfs::Inod
         npages: 0,
         name,
         name_len: nl,
+        atime_ns:(inode.i_atime as i64)*1_000_000_000,
+        mtime_ns:(inode.i_mtime as i64)*1_000_000_000,
+        ctime_ns:(inode.i_ctime as i64)*1_000_000_000,
     }
 }
 /* Resolve an already-open file by on-disk inode number (for page faults and
@@ -1200,6 +1203,16 @@ pub fn link_path(old:&str,new:&str)->Result<crate::vfs::Inode,i64>{
     inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
     write_inode(&sb,inum,&inode)?;
     Ok(make_vfs_inode(new,inum,&inode,&sb))
+}
+pub fn set_times(inum:u32,atime:Option<i64>,mtime:Option<i64>)->Result<(),i64>{
+    if !ready(){return Err(errno::ENODEV)}
+    if atime.is_none()&&mtime.is_none(){return Ok(())}
+    let sb=superblock()?;let mut inode=read_inode(&sb,inum)?;
+    let to_sec=|ns:i64|->Result<u32,i64>{let sec=ns.div_euclid(1_000_000_000);if sec<0||sec>u32::MAX as i64{return Err(errno::EOVERFLOW)}Ok(sec as u32)};
+    if let Some(ns)=atime{inode.i_atime=to_sec(ns)?;}
+    if let Some(ns)=mtime{inode.i_mtime=to_sec(ns)?;}
+    inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
+    write_inode(&sb,inum,&inode)
 }
 /* Unlinks a regular file: remove dir entry, free blocks + inode. */
 pub fn unlink_path(path: &str) -> Result<(), i64> {

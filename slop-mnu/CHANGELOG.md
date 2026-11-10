@@ -1,3 +1,8 @@
+## 0.100.0 - 2026-11-10
+- POSIX file timestamps are stored for memory-root/tmpfs inodes and reported through stat/fstat/statx. `utimensat`, fd/empty-path time updates, `futimesat`, `utimes`, and `utime` now apply supplied nanoseconds or `UTIME_NOW`/`UTIME_OMIT`; ext2/ext4 update on-disk second-resolution timestamps (MS106, `docs/milestone106.md`).
+- Official `test_os` timestamp cases now pass: failures fell from 18 to 8 (16 errors, 63 skipped remain). `utime(fd, ns=...)` is supported via the Linux NULL-path `utimensat` form.
+- Verified: acceptance, differential, ext4 write/mutate, check-source, and check-abi PASS.
+
 ## 0.99.0 - 2026-11-10
 - Hard links now preserve the same inode number, link count, and shared file data in the memory root and ext4. ext4 updates nlink/ctime and retains data until the final unlink; `EMLINK` is defined with the Linux errno value (MS105, `docs/milestone105.md`).
 - Extended the ext4 mutation battery to verify hard-link identity, link counts, shared contents after truncate, final-unlink reclaim, and e2fsck/free-count integrity.
