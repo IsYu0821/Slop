@@ -6,7 +6,8 @@ use core::sync::atomic::{AtomicU64,Ordering};
    and file I/O resolved to the wrong node (stale size/pages, EOF on live
    data). The base is disjoint from initramfs (small), ext2 (0x100000+),
    ext4 (0x200000+) and tmpfs (tagged high) numbers. */
-static NEXT_ROOT_INO:AtomicU64=AtomicU64::new(0x4000_0000);
+pub const ROOT_INO_BASE:u64=0x4000_0000;
+static NEXT_ROOT_INO:AtomicU64=AtomicU64::new(ROOT_INO_BASE);
 fn alloc_root_ino()->u64{NEXT_ROOT_INO.fetch_add(1,Ordering::Relaxed)}
 pub type Result<T>=core::result::Result<T,i64>;
 pub const S_IFREG:u32=0o100000;pub const S_IFDIR:u32=0o040000;pub const S_IFBLK:u32=0o060000;pub const MAX_NODES:usize=512;const NAME_MAX:usize=127;
@@ -1043,7 +1044,7 @@ pub fn link(old:&str,new:&str)->Result<Inode>{
   let ns=current_mount_ns();let old_route=route_path(old,ns);let new_route=route_path(new,ns);
   if old_route.ro||new_route.ro{return Err(errno::EROFS)}
   if old_route.kind!=new_route.kind||old_route.fs_id!=new_route.fs_id{return Err(errno::EXDEV)}
-  match old_route.kind{Some(MountKind::Tmpfs)=>return Err(errno::EOPNOTSUPP),Some(MountKind::Ext2)=>{let orel=core::str::from_utf8(&old_route.relative[..old_route.rlen]).map_err(|_|errno::EINVAL)?;let nrel=core::str::from_utf8(&new_route.relative[..new_route.rlen]).map_err(|_|errno::EINVAL)?;crate::ext2::link_path(orel,nrel)?;return lookup(new)},Some(MountKind::Ext4)=>return Err(errno::EROFS),None=>{}}
+   match old_route.kind{Some(MountKind::Tmpfs)=>return Err(errno::EOPNOTSUPP),Some(MountKind::Ext2)=>{let orel=core::str::from_utf8(&old_route.relative[..old_route.rlen]).map_err(|_|errno::EINVAL)?;let nrel=core::str::from_utf8(&new_route.relative[..new_route.rlen]).map_err(|_|errno::EINVAL)?;crate::ext2::link_path(orel,nrel)?;return lookup(new)},Some(MountKind::Ext4)=>{let orel=core::str::from_utf8(&old_route.relative[..old_route.rlen]).map_err(|_|errno::EINVAL)?;let nrel=core::str::from_utf8(&new_route.relative[..new_route.rlen]).map_err(|_|errno::EINVAL)?;crate::ext4::link_path(orel,nrel)?;return lookup(new)},None=>{}}
  /* Linux links the target of a symlink, so resolve first (before taking
     the root lock, which lookup also needs). */
  let mut rout=[0u8;128];
@@ -1054,7 +1055,7 @@ pub fn link(old:&str,new:&str)->Result<Inode>{
  if m.len>=MAX_NODES{return Err(errno::ENOSPC)}
  if m.nodes[..m.len].iter().any(|n|&n.name[..n.name_len]==new.as_bytes()){return Err(errno::EEXIST)}
  let mut name=[0u8;NAME_MAX+1]; let nl=new.len(); name[..nl].copy_from_slice(new.as_bytes());
- let mut node=oldnode; node.name=name; node.name_len=nl; node.ino=alloc_root_ino(); node.rdev=oldnode.rdev; node.pages=oldnode.pages; node.indirect=oldnode.indirect; node.dindirect=oldnode.dindirect; node.npages=oldnode.npages; incref_all_pages(&node);
+  let mut node=oldnode; node.name=name; node.name_len=nl; /* hard links share one inode number and page set */ incref_all_pages(&node);
  let idx=m.len; m.nodes[idx]=node; m.len+=1;
  Ok(node)
 }
@@ -1248,8 +1249,9 @@ pub fn inode_by_ino(ino:u64)->Option<Inode>{
  if crate::ext4::is_ext4_ino(ino){return crate::ext4::stat_ino((ino-0x200000) as u32);}
  let m=ROOT.lock();
  let node=m.nodes[..m.len].iter().find(|n|n.ino==ino)?;
- Some(*node)
-}
+  Some(*node)
+ }
+pub fn root_nlink(ino:u64)->u32{let m=ROOT.lock();m.nodes[..m.len].iter().filter(|n|n.ino==ino).count().max(1) as u32}
 /* Current live size for an inode; Inode values held by open files are
    snapshots whose size field goes stale after another description writes. */
 pub fn inode_size(ino:u64)->Option<u64>{

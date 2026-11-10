@@ -1076,6 +1076,8 @@ fn dir_insert(dir_inum: u32, name: &[u8], child: u32, ftype: u8) -> Result<(), i
                 block[no + 7] = ftype;
                 block[no + 8..no + 8 + name.len()].copy_from_slice(name);
                 write_block(blk, bs, &block)?;
+                let t=(crate::time::realtime_ns()/1_000_000_000) as u32;
+                dir.i_mtime=t;dir.i_ctime=t;write_inode(&sb,dir_inum,&dir)?;
                 return Ok(());
             }
             if rec == 0 {
@@ -1180,6 +1182,24 @@ pub fn create_file(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
         return Err(e);
     }
     Ok(make_vfs_inode(path, inum, &inode, &sb))
+}
+/* Adds another directory name for an existing non-directory inode. */
+pub fn link_path(old:&str,new:&str)->Result<crate::vfs::Inode,i64>{
+    if !ready(){return Err(errno::ENODEV)}
+    let inum=lookup_inum(old)?;
+    let (dir_rel,name)=split_parent(new)?;
+    let dir_inum=lookup_inum(dir_rel)?;
+    let sb=superblock()?;
+    let mut inode=read_inode(&sb,inum)?;
+    if inode.i_mode&0o170000==0o040000{return Err(errno::EPERM)}
+    if inode.i_links_count==0{return Err(errno::ENOENT)}
+    if inode.i_links_count==u16::MAX{return Err(errno::EMLINK)}
+    let ftype=match inode.i_mode&0o170000{0o040000=>2,0o100000=>1,0o120000=>7,_=>0};
+    dir_insert(dir_inum,name.as_bytes(),inum,ftype)?;
+    inode.i_links_count+=1;
+    inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
+    write_inode(&sb,inum,&inode)?;
+    Ok(make_vfs_inode(new,inum,&inode,&sb))
 }
 /* Unlinks a regular file: remove dir entry, free blocks + inode. */
 pub fn unlink_path(path: &str) -> Result<(), i64> {

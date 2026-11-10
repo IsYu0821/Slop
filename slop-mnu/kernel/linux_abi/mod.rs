@@ -186,9 +186,11 @@ fn fd_nlink(ino:u64,rdev:u64)->u32{
   crate::ext2::nlink(rdev as u32)
  }else if crate::ext4::is_ext4_ino(ino){
   crate::ext4::nlink(rdev as u32)
- }else if let Some(fs_id)=crate::vfs::tmpfs_fs_id(ino){
-  crate::vfs::tmpfs_nlink(fs_id,ino)
- }else{1}
+  }else if let Some(fs_id)=crate::vfs::tmpfs_fs_id(ino){
+   crate::vfs::tmpfs_nlink(fs_id,ino)
+  }else if ino>=crate::vfs::ROOT_INO_BASE{
+   crate::vfs::root_nlink(ino)
+  }else{1}
 }
 /// mmap with eager private-copy for writable file mappings.
 /// process.rs rejects PROT_WRITE on file VMAs (no COW-file support there),

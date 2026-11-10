@@ -1,3 +1,8 @@
+## 0.99.0 - 2026-11-10
+- Hard links now preserve the same inode number, link count, and shared file data in the memory root and ext4. ext4 updates nlink/ctime and retains data until the final unlink; `EMLINK` is defined with the Linux errno value (MS105, `docs/milestone105.md`).
+- Extended the ext4 mutation battery to verify hard-link identity, link counts, shared contents after truncate, final-unlink reclaim, and e2fsck/free-count integrity.
+- Verified: ext4 hard-link mutation battery PASS (bytes match, e2fsck clean, no leaked blocks/inodes); official `test_os` link, link_bytes, and unicode_name checks no longer fail. The broader test_os result remains FAIL (18 failures, 16 errors, 63 skipped).
+
 ## 0.98.0 - 2026-11-10
 - Process-spawn legacy `clone(2)` and `clone3(2)` now accept `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, and `CLONE_PARENT_SETTID` with COW process creation. Child TID publication/clear and parent TID publication follow the supplied UAPI addresses (MS104, `docs/milestone104.md`). This removes `EINVAL` from glibc `posix_spawn` setup.
 - Verified: KVM 2 GiB/1 vCPU official `test_os` completed in 21.7s (FAIL: 21 failures, 16 errors, 63 skipped; the `os.spawn*` errors fell from 15 to 0), acceptance, differential, BusyBox 115/115, exit-group, and glibc pthread tests PASS.
