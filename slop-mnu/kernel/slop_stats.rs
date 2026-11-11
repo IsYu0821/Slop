@@ -131,7 +131,7 @@ pub fn path_cache_miss() {
 /// Scalar names are static byte strings; the per-syscall histogram is
 /// returned separately so the renderer can print "syscall.<nr>" itself.
 pub struct Scalar {
-    pub scalars: [(&'static [u8], u64); 40],
+    pub scalars: [(&'static [u8], u64); 48],
     pub scalar_len: usize,
     pub syscall_hist: [u64; MAX_SYSCALL_NR],
     pub syscall_sample_count:[u64;MAX_SYSCALL_NR],
@@ -140,7 +140,7 @@ pub struct Scalar {
 
 pub fn snapshot() -> Scalar {
     let mut s = Scalar {
-        scalars: [(b"", 0); 40],
+        scalars: [(b"", 0); 48],
         scalar_len: 0,
         syscall_hist: [0; MAX_SYSCALL_NR],
         syscall_sample_count:[0;MAX_SYSCALL_NR],
@@ -170,7 +170,12 @@ pub fn snapshot() -> Scalar {
     put(b"futex_wait", FUTEX_WAIT.load(Ordering::Relaxed));
     put(b"futex_wake", FUTEX_WAKE.load(Ordering::Relaxed));
     put(b"futex_wake_miss",crate::futex::wake_misses());
+    put(b"futex_wake_sleeping",crate::futex::wake_sleeping());
+    put(b"futex_wake_pending",crate::futex::wake_pending());
+    put(b"futex_wake_stopped",crate::futex::wake_stopped());
     put(b"futex_waiters",crate::futex::waiter_count());
+    put(b"futex_waiters_peak",crate::futex::waiter_peak());
+    put(b"futex_waiter_resumes",crate::futex::waiter_resumes());
     put(b"blk_read_req", BLK_READ_REQ.load(Ordering::Relaxed));
     put(b"blk_write_req", BLK_WRITE_REQ.load(Ordering::Relaxed));
     put(b"blk_flush_req", BLK_FLUSH_REQ.load(Ordering::Relaxed));

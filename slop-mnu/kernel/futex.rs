@@ -15,9 +15,26 @@ struct Waiter{used:bool,uaddr:u64,pid:u32,bitset:u32}
 const EMPTY:Waiter=Waiter{used:false,uaddr:0,pid:0,bitset:0};
 static WAITERS:SpinLock<[Waiter;MAX_WAITERS]>=SpinLock::new([EMPTY;MAX_WAITERS]);
 static WAKE_MISSES:AtomicU64=AtomicU64::new(0);
+static WAKE_SLEEPING:AtomicU64=AtomicU64::new(0);
+static WAKE_PENDING:AtomicU64=AtomicU64::new(0);
+static WAKE_STOPPED:AtomicU64=AtomicU64::new(0);
+static ACTIVE_WAITERS:AtomicU64=AtomicU64::new(0);
+static PEAK_WAITERS:AtomicU64=AtomicU64::new(0);
+static WAITER_RESUMES:AtomicU64=AtomicU64::new(0);
 pub fn wake_misses()->u64{WAKE_MISSES.load(Ordering::Relaxed)}
-pub fn waiter_count()->u64{WAITERS.lock().iter().filter(|e|e.used).count()as u64}
-pub fn process_exit(pid:u32){let mut w=WAITERS.lock();for e in w.iter_mut(){if e.used&&e.pid==pid{*e=EMPTY;}}}
+pub fn wake_sleeping()->u64{WAKE_SLEEPING.load(Ordering::Relaxed)}
+pub fn wake_pending()->u64{WAKE_PENDING.load(Ordering::Relaxed)}
+pub fn wake_stopped()->u64{WAKE_STOPPED.load(Ordering::Relaxed)}
+pub fn waiter_count()->u64{ACTIVE_WAITERS.load(Ordering::Relaxed)}
+pub fn waiter_peak()->u64{PEAK_WAITERS.load(Ordering::Relaxed)}
+pub fn waiter_resumes()->u64{WAITER_RESUMES.load(Ordering::Relaxed)}
+/* Snapshot of live waiters for diagnostics: (uaddr, pid, bitset). */
+pub fn waiters_snapshot()->([(u64,u32,u32);MAX_WAITERS],usize){
+ let w=WAITERS.lock();let mut out=[(0u64,0u32,0u32);MAX_WAITERS];let mut n=0;
+ for e in w.iter(){if e.used&&n<MAX_WAITERS{out[n]=(e.uaddr,e.pid,e.bitset);n+=1}}
+ (out,n)
+}
+pub fn process_exit(pid:u32){let mut removed=0u64;{let mut w=WAITERS.lock();for e in w.iter_mut(){if e.used&&e.pid==pid{*e=EMPTY;removed+=1;}}}if removed!=0{ACTIVE_WAITERS.fetch_sub(removed,Ordering::Relaxed);}}
 /* Reads the u32 the kernel compares against the caller-supplied value. */
 fn peek(addr:u64)->Result<u32,i64>{
  let mut b=[0u8;4];
@@ -48,6 +65,9 @@ fn read_abstime(timeout:u64)->Result<u64,i64>{
  Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
 }
 pub fn dispatch(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64>{
+ dispatch_inner(uaddr,op,val,timeout,val3)
+}
+fn dispatch_inner(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64>{
  if uaddr==0||uaddr%4!=0{return Err(errno::EFAULT)}
  match op&!(FUTEX_PRIVATE_FLAG|FUTEX_CLOCK_REALTIME){
   FUTEX_WAIT=>wait(uaddr,val,timeout,op,FUTEX_BITSET_MATCH_ANY),
@@ -88,13 +108,16 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
   {let mut w=WAITERS.lock();
    if peek(uaddr)?!=val{return Err(errno::EAGAIN)}
    if w.iter().any(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){return Err(errno::EAGAIN)}
-   match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset}},None=>return Err(errno::ENOMEM)}};
-  let res=block_until(deadline,now_ns(realtime));
+   match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset}},None=>return Err(errno::ENOMEM)};
+   let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
+  }
+   let res=block_until(deadline,now_ns(realtime));
+   WAITER_RESUMES.fetch_add(1,Ordering::Relaxed);
   /* wake() removes our entry; find it by identity rather than slot index,
      since the slot may have been reused by another waiter meanwhile. */
   let still_registered={let mut w=WAITERS.lock();
    match w.iter().position(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){Some(i)=>{w[i]=EMPTY;true},None=>false}};
-  if !still_registered{return Ok(0)}
+   if still_registered{ACTIVE_WAITERS.fetch_sub(1,Ordering::Relaxed);}else{return Ok(0)}
   match res{Ok(())=>continue,Err(e)=>return Err(e)}
  }
 }
@@ -107,11 +130,17 @@ pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
   for e in w.iter_mut(){
    if e.used&&e.uaddr==uaddr&&(e.bitset&bitset)!=0&&n<count as usize{t[n]=e.pid;e.used=false;n+=1}
   }
-  (t,n)
- };
-  for &pid in targets.0.iter().take(targets.1){
-   if !task::wake_pid(pid){WAKE_MISSES.fetch_add(1,Ordering::Relaxed);}
-   woken+=1;
+   if n!=0{ACTIVE_WAITERS.fetch_sub(n as u64,Ordering::Relaxed);}
+   (t,n)
+  };
+   for &pid in targets.0.iter().take(targets.1){
+    match task::wake_pid_status(pid){
+     1=>{WAKE_SLEEPING.fetch_add(1,Ordering::Relaxed);},
+     2=>{WAKE_PENDING.fetch_add(1,Ordering::Relaxed);},
+     3=>{WAKE_STOPPED.fetch_add(1,Ordering::Relaxed);},
+     _=>{WAKE_MISSES.fetch_add(1,Ordering::Relaxed);},
+    }
+    woken+=1;
  }
  Ok(woken)
 }

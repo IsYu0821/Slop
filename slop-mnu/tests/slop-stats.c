@@ -31,7 +31,9 @@ static unsigned long key_val(const char *key) {
 static const char *required[] = {
     "syscall_total", "fault_total", "cow_fault", "demand_fault",
     "file_fault", "mmap_calls", "munmap_calls", "brk_calls",
-    "futex_wait", "futex_wake", "futex_wake_miss", "futex_waiters", "blk_read_req", "blk_write_req",
+    "futex_wait", "futex_wake", "futex_wake_miss", "futex_wake_sleeping",
+    "futex_wake_pending", "futex_wake_stopped", "futex_waiters",
+    "futex_waiters_peak", "futex_waiter_resumes", "blk_read_req", "blk_write_req",
     "blk_read_bytes", "blk_write_bytes", "blk_wait_ns", "blk_poll_rounds", "blk_hlts",
     "ctx_switches", "ipi_sent", "ipi_recv", "timer_ticks",
     "idle_loops", "hlts", "runq_len", "console_bytes", "serial_bytes", "tlb_shootdown",

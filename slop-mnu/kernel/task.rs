@@ -491,9 +491,28 @@ extern "sysv64" fn kernel_thread_trampoline()->!{
  }};
  unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}entry();finish_current(0)}
 pub fn yield_now(){schedule(false)}
+/* Soft-lockup detector. A CPU that keeps running kernel code without a
+   syscall entry or a reschedule for SOFTLOCKUP_TICKS timer ticks is wedged
+   (no preemption point is reached); report the last syscall and the futex
+   queue once per period so the stall can be attributed. */
+const SOFTLOCKUP_TICKS:u64=5000;
+static LAST_PROGRESS:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
+static LAST_NR:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
+fn note_progress(c:usize,nr:u64){if c<NCPU{LAST_PROGRESS[c].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed);LAST_NR[c].store(nr,Ordering::Relaxed);}}
 pub fn on_timer_tick(user:bool,delta_ns:u64){
  let c=cpu();
  let now=crate::arch::x86_64::apic::ticks();account_tick(user,delta_ns);wake_sleepers(now);crate::posix_timer::tick(now);
+ let idle={let g=SCHED.lock();c>=NCPU||g.cpu_current[c]==IDLE_USIZE};
+ if user||idle{if c<NCPU{LAST_PROGRESS[c].store(now,Ordering::Relaxed)}return}
+ if c<NCPU{
+  let last=LAST_PROGRESS[c].load(Ordering::Relaxed);
+  if now>last+SOFTLOCKUP_TICKS&&(now-last)%SOFTLOCKUP_TICKS==0{
+   let pid=current_pid();
+   crate::println!("softlockup: cpu{} pid={} kernel-mode stall ticks={} last_syscall={}",c,pid,now-last,LAST_NR[c].load(Ordering::Relaxed));
+   let (w,n)=crate::futex::waiters_snapshot();
+   for i in 0..n{let (u,p,b)=w[i];let (st,pend,_)=task_debug(p);crate::println!("softlockup: futex_waiter uaddr={:#x} pid={} bitset={:#x} state={} pending={}",u,p,b,st,pend);}
+  }
+ }
 }
 /* Attributes one 1ms tick to the running process: CS&3 told us whether the
    interrupted context was user or kernel code. */
@@ -552,7 +571,7 @@ pub fn yield_if_needed(){
  if need||runq{crate::slop_stats::yield_reason(need,runq);yield_now();}
 }
 pub fn note_ipi_recv(){let c=cpu();CPU_IPI_RECV[c].fetch_add(1,Ordering::Relaxed);}
-pub fn note_syscall(nr:u64)->bool{let c=cpu();if c<NCPU{let n=nr as usize;if n<SYSCALL_NR_COUNT{let old=CPU_SYSCALL_NR[c][n].fetch_add(1,Ordering::Relaxed);return old&63==0}else{CPU_SYSCALL_OVERFLOW[c].fetch_add(1,Ordering::Relaxed);}}false}
+pub fn note_syscall(nr:u64)->bool{let c=cpu();note_progress(c,nr);if c<NCPU{let n=nr as usize;if n<SYSCALL_NR_COUNT{let old=CPU_SYSCALL_NR[c][n].fetch_add(1,Ordering::Relaxed);return old&63==0}else{CPU_SYSCALL_OVERFLOW[c].fetch_add(1,Ordering::Relaxed);}}false}
 fn cpu_syscall_count(c:usize)->u64{if c>=NCPU{return 0}let mut total=0u64;for n in 0..SYSCALL_NR_COUNT{total=total.wrapping_add(CPU_SYSCALL_NR[c][n].load(Ordering::Relaxed));}total.wrapping_add(CPU_SYSCALL_OVERFLOW[c].load(Ordering::Relaxed))}
 pub fn syscall_snapshot(out:&mut[u64;SYSCALL_NR_COUNT])->(u64,u64){out.fill(0);let mut total=0u64;let mut overflow=0u64;for c in 0..NCPU{for n in 0..SYSCALL_NR_COUNT{let v=CPU_SYSCALL_NR[c][n].load(Ordering::Relaxed);out[n]=out[n].wrapping_add(v);total=total.wrapping_add(v);}overflow=overflow.wrapping_add(CPU_SYSCALL_OVERFLOW[c].load(Ordering::Relaxed));} (total.wrapping_add(overflow),overflow)}
 /* A wake that lands before the target blocks is latched in wake_pending, so a
@@ -582,11 +601,25 @@ pub fn copy_current_fpu(dst:&mut [u8]){let area=current_fpu_area();if area!=0&&d
 /* Overwrites the running task's SSE file so the syscall-exit restore and the
    next context switch both observe the handler-approved registers. */
 pub fn write_current_fpu(src:&[u8]){let area=current_fpu_area();if area!=0&&src.len()>=256{unsafe{core::ptr::copy_nonoverlapping(src.as_ptr(),area as *mut u8,256)}}}
-pub fn wake_pid(pid:u32)->bool{
- let c=cpu();
- let r={let mut s=SCHED.lock();if let Some(t)=s.tasks.iter_mut().find(|t|t.pid==pid&&t.state!=State::Unused&&t.state!=State::Zombie){if t.state==State::Stopped{return true}if t.state==State::Sleeping{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);}else{t.wake_pending=true}true}else{false}};
- if r{poke_idle(c)}
- r
+/* Returns 0 for a missing task, 1 when a sleeping task was made runnable,
+   2 when a wake was latched for a task not currently sleeping, and 3 for a
+   stopped task. Futex diagnostics use the distinction to separate a waiter
+   delivery issue from scheduler progress. */
+pub fn wake_pid_status(pid:u32)->u8{
+  let c=cpu();
+  let result={let mut s=SCHED.lock();if let Some(t)=s.tasks.iter_mut().find(|t|t.pid==pid&&t.state!=State::Unused&&t.state!=State::Zombie){if t.state==State::Stopped{3}else if t.state==State::Sleeping{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);1}else{t.wake_pending=true;2}}else{0}};
+  if result!=0{poke_idle(c)}
+  result
+}
+pub fn wake_pid(pid:u32)->bool{wake_pid_status(pid)!=0}
+/* Diagnostic view of one task: (state code, wake_pending, sleeping deadline).
+   state codes: 0 unused, 1 running, 2 runnable, 3 sleeping, 4 stopped, 5 zombie. */
+pub fn task_debug(pid:u32)->(u8,bool,u64){
+ let s=SCHED.lock();
+ match s.tasks.iter().find(|t|t.pid==pid&&t.state!=State::Unused){
+  Some(t)=>{let st=match t.state{State::Unused=>0,State::Running=>1,State::Runnable=>2,State::Sleeping=>3,State::Stopped=>4,State::Zombie=>5};(st,t.wake_pending,t.wake_tick)},
+  None=>(0,false,0)
+ }
 }
 pub fn current_tgid()->u32{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return 0}s.tasks[m].tgid}
 /* Stops the running task like Linux does for SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU
@@ -1146,7 +1179,7 @@ fn skip_owned(s:&Scheduler,i:usize,owner:u32)->bool{
  true
 }
 fn schedule(blocked:bool){
- let cpu=cpu();
+ let cpu=cpu();if cpu<NCPU{LAST_PROGRESS[cpu].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed)}
  let mut sw_old:*mut u64=core::ptr::null_mut();
  let mut sw_new_rsp:u64=0;let mut sw_old_fpu:u64=0;let mut sw_new_fpu:u64=0;
  let mut to_idle=false;let mut next_task:Option<Task>=None;let mut abandon_old=false;

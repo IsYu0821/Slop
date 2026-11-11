@@ -16,10 +16,14 @@ def main():
     # resolves via PYTHONPATH instead.
     sys.path = [p for p in sys.path if p != "/mntpy"]
     name = sys.argv[1]
+    # "module:Class.method" selects a single unittest case inside a module.
+    selector = None
+    if ":" in name:
+        name, selector = name.split(":", 1)
     # unittest.main() consumes sys.argv[1:] as test names; the module name
     # we were given is not a test selector, so drop it.
     budget = int(sys.argv[2]) if len(sys.argv) > 2 else 120
-    sys.argv = sys.argv[:1]
+    sys.argv = sys.argv[:1] + ([selector] if selector else [])
     import faulthandler
     import runpy
     # Watchdog fires before the driver's own deadline so a stuck test

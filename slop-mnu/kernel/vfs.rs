@@ -984,6 +984,19 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
     let samples=snap.syscall_sample_count[n];
     if samples!=0{append(buf,&mut off,b"scycle.");append_num(buf,&mut off,n as u64);append(buf,&mut off,b" ");append_num(buf,&mut off,snap.syscall_sample_cycles[n]);append(buf,&mut off,b" ");append_num(buf,&mut off,samples);append(buf,&mut off,b"\n");}
    }
+   /* Live futex waiters and the scheduler state of each waiting task. */
+   let (waiters,nw)=crate::futex::waiters_snapshot();
+   for i in 0..nw{
+    let (uaddr,pid,bitset)=waiters[i];
+    let (st,pend,tick)=crate::task::task_debug(pid);
+    append(buf,&mut off,b"futex_waiter uaddr=0x");append_hex(buf,&mut off,uaddr);
+    append(buf,&mut off,b" pid=");append_num(buf,&mut off,pid as u64);
+    append(buf,&mut off,b" bitset=0x");append_hex(buf,&mut off,bitset as u64);
+    append(buf,&mut off,b" task_state=");append_num(buf,&mut off,st as u64);
+    append(buf,&mut off,b" pending=");append_num(buf,&mut off,pend as u64);
+    append(buf,&mut off,b" wake_tick=");append_num(buf,&mut off,tick);
+    append(buf,&mut off,b"\n");
+   }
   }
   "cpuinfo"=>{append(buf,&mut off,b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: Slop/MNU virtual CPU\n");}
   "meminfo"=>{let (total,free)=crate::memory::frame_stats();append(buf,&mut off,b"MemTotal:       ");append_num(buf,&mut off,total*4);append(buf,&mut off,b" kB\nMemFree:        ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nMemAvailable:   ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");}
