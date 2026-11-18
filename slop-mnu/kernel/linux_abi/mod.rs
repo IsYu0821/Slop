@@ -1189,11 +1189,19 @@ fn sys_socket(domain:i32,ty:i32,_proto:i32)->i64{
  }
 }
 fn sys_socketpair(domain:i32,ty:i32,_proto:i32,sv:u64)->i64{
- if domain!=1||(ty as u32!=crate::socket::SOCK_STREAM&&ty as u32!=crate::socket::SOCK_DGRAM){return errno::neg(errno::EAFNOSUPPORT)}
- let (a,b)=match crate::socket::socketpair_kind(ty as u32){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ /* The type argument carries SOCK_NONBLOCK/SOCK_CLOEXEC in its high bits
+    (Python and glibc pass SOCK_CLOEXEC by default), so the socket kind is
+    the low nibble and the flags apply to both descriptors, as in socket(2). */
+ let kind=ty as u32&0xf;let flags=ty as u32&!0xf;
+ if flags&!(crate::socket::SOCK_NONBLOCK|crate::socket::SOCK_CLOEXEC)!=0{return errno::neg(errno::EINVAL)}
+ if domain!=1{return errno::neg(errno::EAFNOSUPPORT)}
+ if kind!=crate::socket::SOCK_STREAM&&kind!=crate::socket::SOCK_DGRAM{return errno::neg(errno::ESOCKTNOSUPPORT)}
+ let (a,b)=match crate::socket::socketpair_kind(kind){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let da=match crate::fd::alloc_file(crate::fd::OpenKind::Socket(a)){Ok(d)=>d,Err(e)=>{crate::socket::close(a);crate::socket::close(b);return errno::neg(e)}};
  let db=match crate::fd::alloc_file(crate::fd::OpenKind::Socket(b)){Ok(d)=>d,Err(e)=>{crate::fd::release(da);crate::socket::close(a);crate::socket::close(b);return errno::neg(e)}};
  let installed=match crate::task::with_current_process(|p|p.fds.install_pair(da,db)){Some(Ok(pair))=>pair,Some(Err(e))=>{crate::fd::release(da);crate::fd::release(db);crate::socket::close(a);crate::socket::close(b);return errno::neg(e)},None=>{crate::fd::release(da);crate::fd::release(db);crate::socket::close(a);crate::socket::close(b);return errno::neg(errno::ESRCH)}};
+ if flags&crate::socket::SOCK_NONBLOCK!=0{crate::fd::flags_set(da,crate::fd::O_NONBLOCK,0);crate::fd::flags_set(db,crate::fd::O_NONBLOCK,0);}
+ if flags&crate::socket::SOCK_CLOEXEC!=0{let _=crate::task::with_current_process(|p|{p.fds.set_close_exec(installed.0 as usize,true);p.fds.set_close_exec(installed.1 as usize,true);});}
  let pair=[installed.0 as u32,installed.1 as u32];
  let bytes=unsafe{core::slice::from_raw_parts(pair.as_ptr()as*const u8,8)};
  match crate::usercopy::copy_to_user(sv as usize,bytes){Ok(())=>0,Err(e)=>{let _=crate::fd::close(installed.0 as usize);let _=crate::fd::close(installed.1 as usize);errno::neg(e)}}
@@ -2617,7 +2625,8 @@ fn sys_epoll_ctl(epfd:usize,op:i32,fd:usize,event_ptr:u64)->i64{
  }
 }
 fn epoll_ready(epfd:usize,events:u32,fd:usize)->bool{
- let id=match crate::fd::kind(fd as u32){Some(x)=>x,_=>return false};
+ /* fd is a descriptor-table index; the object lives behind its description id. */
+ let id=match fd_id(fd as u64).and_then(crate::fd::kind){Some(x)=>x,_=>return false};
  let readable=match id{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeRead(p)=>crate::pipe::has_data(p),
