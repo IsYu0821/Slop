@@ -812,8 +812,7 @@ fn sys_getdents64(fd:u64,ptr:u64,count:i32)->i64{
  off as i64
 }
 fn sys_futex(uaddr:u64,op:i32,val:i32,timeout:u64,uaddr2:u64,val3:i32)->i64{
- let _=uaddr2;
- match crate::futex::dispatch(uaddr,op as u32,val as u32,timeout,val3 as u32){Ok(v)=>v,Err(e)=>errno::neg(e)}
+ match crate::futex::dispatch(uaddr,op as u32,val as u32,timeout,uaddr2,val3 as u32){Ok(v)=>v,Err(e)=>errno::neg(e)}
 }
 
 /* statx: fills a linux statx buffer from the path or fd. Layout follows the

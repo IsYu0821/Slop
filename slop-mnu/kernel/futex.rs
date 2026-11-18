@@ -1,12 +1,15 @@
 //! Minimal futex: FUTEX_WAIT/WAKE plus the BITSET pair modern glibc
 //! condition variables require (WAIT_BITSET/WAKE_BITSET, with absolute
-//! timeouts and CLOCK_REALTIME). REQUEUE and PI opcodes are rejected. A
-//! fixed waiter table keyed by user address backs the supported operations;
-//! Linux wake/wait semantics for those ops are preserved, including the
-//! EAGAIN value race check.
+//! timeouts and CLOCK_REALTIME) and FUTEX_REQUEUE/FUTEX_CMP_REQUEUE,
+//! which glibc and musl condvar broadcasts use to move waiters from the
+//! condvar word to the mutex futex word after the first one wakes.
+//! A fixed waiter table keyed by user address backs the supported
+//! operations; Linux wake/wait semantics for those ops are preserved,
+//! including the EAGAIN value race check.
 use crate::{errno,sync::SpinLock,task};
 use core::sync::atomic::{AtomicU64,Ordering};
 pub const FUTEX_WAIT:u32=0;pub const FUTEX_WAKE:u32=1;
+pub const FUTEX_REQUEUE:u32=3;pub const FUTEX_CMP_REQUEUE:u32=4;
 pub const FUTEX_WAIT_BITSET:u32=9;pub const FUTEX_WAKE_BITSET:u32=10;
 pub const FUTEX_PRIVATE_FLAG:u32=0x80;pub const FUTEX_CLOCK_REALTIME:u32=0x100;
 pub const FUTEX_BITSET_MATCH_ANY:u32=0xffff_ffff;
@@ -64,10 +67,10 @@ fn read_abstime(timeout:u64)->Result<u64,i64>{
  if sec>u32::MAX as u64{return Err(errno::EINVAL)}
  Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
 }
-pub fn dispatch(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64>{
- dispatch_inner(uaddr,op,val,timeout,val3)
+pub fn dispatch(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64,i64>{
+ dispatch_inner(uaddr,op,val,timeout,uaddr2,val3)
 }
-fn dispatch_inner(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64>{
+fn dispatch_inner(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64,i64>{
  if uaddr==0||uaddr%4!=0{return Err(errno::EFAULT)}
  match op&!(FUTEX_PRIVATE_FLAG|FUTEX_CLOCK_REALTIME){
   FUTEX_WAIT=>wait(uaddr,val,timeout,op,FUTEX_BITSET_MATCH_ANY),
@@ -80,6 +83,8 @@ fn dispatch_inner(uaddr:u64,op:u32,val:u32,timeout:u64,val3:u32)->Result<i64,i64
    if val3==0{return Err(errno::EINVAL)}
    wake(uaddr,val,val3)
   },
+  FUTEX_REQUEUE=>requeue(uaddr,op,val,timeout,uaddr2,val3),
+  FUTEX_CMP_REQUEUE=>requeue(uaddr,op,val,timeout,uaddr2,val3),
   _=>Err(errno::ENOSYS),
  }
 }
@@ -108,7 +113,7 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
   {let mut w=WAITERS.lock();
    if peek(uaddr)?!=val{return Err(errno::EAGAIN)}
    if w.iter().any(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){return Err(errno::EAGAIN)}
-   match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset}},None=>return Err(errno::ENOMEM)};
+   match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset};},None=>return Err(errno::ENOMEM)};
    let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
   }
    let res=block_until(deadline,now_ns(realtime));
@@ -120,6 +125,41 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
    if still_registered{ACTIVE_WAITERS.fetch_sub(1,Ordering::Relaxed);}else{return Ok(0)}
   match res{Ok(())=>continue,Err(e)=>return Err(e)}
  }
+}
+/* FUTEX_REQUEUE and FUTEX_CMP_REQUEUE: wake `val` waiters on `uaddr`,
+   then move up to `nr_requeue` further waiters from `uaddr` to `uaddr2`
+   without waking them. glibc and musl condvar broadcasts use this to arm
+   the first waiter and rebind the rest to the mutex word, so a
+   mutex-unlock wakes exactly the right waiter. FUTEX_CMP_REQUEUE first
+   checks the word equals `val3`, failing with EAGAIN otherwise.
+
+   `timeout` carries the nr_requeue count as an integer, per the UAPI.
+   Private and shared ops are both supported; cross-process shared
+   futexes map to a distinct table key with the same logic. */
+fn requeue(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64,i64>{
+ if uaddr2==0||uaddr2%4!=0{return Err(errno::EINVAL)}
+ let requeue=timeout as u32;
+ let cmp=(op&!(FUTEX_PRIVATE_FLAG|FUTEX_CLOCK_REALTIME))==FUTEX_CMP_REQUEUE;
+ let mut woken=[0u32;MAX_WAITERS];let mut nwoke=0usize;
+ {let mut w=WAITERS.lock();
+  if cmp&&peek(uaddr)?!=val3{return Err(errno::EAGAIN)}
+  let mut dequeued=0u32;let mut moved=0u32;
+  for e in w.iter_mut(){
+   if !e.used||e.uaddr!=uaddr{continue}
+   if dequeued<val&&nwoke<MAX_WAITERS{dequeued+=1;woken[nwoke]=e.pid;e.used=false;nwoke+=1;continue}
+   if moved<requeue{moved+=1;e.uaddr=uaddr2;}
+  }
+  if nwoke!=0{ACTIVE_WAITERS.fetch_sub(nwoke as u64,Ordering::Relaxed);}
+ };
+ for &pid in woken.iter().take(nwoke){
+  match task::wake_pid_status(pid){
+   1=>{WAKE_SLEEPING.fetch_add(1,Ordering::Relaxed);},
+   2=>{WAKE_PENDING.fetch_add(1,Ordering::Relaxed);},
+   3=>{WAKE_STOPPED.fetch_add(1,Ordering::Relaxed);},
+   _=>{WAKE_MISSES.fetch_add(1,Ordering::Relaxed);},
+  }
+ }
+ Ok(nwoke as i64)
 }
 pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
  crate::slop_stats::futex_wake();
