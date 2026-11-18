@@ -1,3 +1,9 @@
+## 0.101.0 - 2026-11-18
+- Futex gains `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` (MS107, `docs/milestone107.md`): waits shifted by glibc/musl condvar broadcasts from the condvar word to the mutex word; `sys_futex` now passes `uaddr2` instead of discarding it.
+- `socketpair(2)` accepts `SOCK_NONBLOCK`/`SOCK_CLOEXEC` in the high bits of the type argument (Python/glibc's default invocation form); the kind is decoded from the low nibble and flags are applied to both descriptors via the fd table and `close_on_exec`. `epoll_ready` resolves fd through the descriptor-table id before `fd::kind()` (previously a raw fd was used as a description id, typically reporting wrong AF_UNIX/socketpair readiness).
+- The kernel-mode soft-lockup reporter paces once per `SOFTLOCKUP_TICKS` boundary instead of printing every tick; the IRQ-context waiter list dump is removed.
+- Python `asyncio.gather(...)` smoke PASS. `Barrier`-rooted tests still stall on single vCPU; Track 1 remains open.
+
 ## 0.100.0 - 2026-11-10
 - POSIX file timestamps are stored for memory-root/tmpfs inodes and reported through stat/fstat/statx. `utimensat`, fd/empty-path time updates, `futimesat`, `utimes`, and `utime` now apply supplied nanoseconds or `UTIME_NOW`/`UTIME_OMIT`; ext2/ext4 update on-disk second-resolution timestamps (MS106, `docs/milestone106.md`).
 - Official `test_os` timestamp cases now pass: failures fell from 18 to 8 (16 errors, 63 skipped remain). `utime(fd, ns=...)` is supported via the Linux NULL-path `utimensat` form.
