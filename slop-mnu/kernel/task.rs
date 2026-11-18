@@ -498,6 +498,7 @@ pub fn yield_now(){schedule(false)}
 const SOFTLOCKUP_TICKS:u64=5000;
 static LAST_PROGRESS:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static LAST_NR:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
+static LAST_REPORTED:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 fn note_progress(c:usize,nr:u64){if c<NCPU{LAST_PROGRESS[c].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed);LAST_NR[c].store(nr,Ordering::Relaxed);}}
 pub fn on_timer_tick(user:bool,delta_ns:u64){
  let c=cpu();
@@ -506,12 +507,13 @@ pub fn on_timer_tick(user:bool,delta_ns:u64){
  if user||idle{if c<NCPU{LAST_PROGRESS[c].store(now,Ordering::Relaxed)}return}
  if c<NCPU{
   let last=LAST_PROGRESS[c].load(Ordering::Relaxed);
-  if now>last+SOFTLOCKUP_TICKS&&(now-last)%SOFTLOCKUP_TICKS==0{
+  let stalled=now.saturating_sub(last);
+  if stalled>SOFTLOCKUP_TICKS&&stalled/SOFTLOCKUP_TICKS>LAST_REPORTED[c].load(Ordering::Relaxed){
+   LAST_REPORTED[c].store(stalled/SOFTLOCKUP_TICKS,Ordering::Relaxed);
    let pid=current_pid();
-   crate::println!("softlockup: cpu{} pid={} kernel-mode stall ticks={} last_syscall={}",c,pid,now-last,LAST_NR[c].load(Ordering::Relaxed));
-   let (w,n)=crate::futex::waiters_snapshot();
-   for i in 0..n{let (u,p,b)=w[i];let (st,pend,_)=task_debug(p);crate::println!("softlockup: futex_waiter uaddr={:#x} pid={} bitset={:#x} state={} pending={}",u,p,b,st,pend);}
+   crate::println!("softlockup: cpu{} pid={} kernel-mode stall ticks={} last_syscall={}",c,pid,stalled,LAST_NR[c].load(Ordering::Relaxed));
   }
+  if stalled<SOFTLOCKUP_TICKS{LAST_REPORTED[c].store(0,Ordering::Relaxed);}
  }
 }
 /* Attributes one 1ms tick to the running process: CS&3 told us whether the
