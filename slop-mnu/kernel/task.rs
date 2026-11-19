@@ -611,6 +611,10 @@ pub fn wake_pid_status(pid:u32)->u8{
   let c=cpu();
   let result={let mut s=SCHED.lock();if let Some(t)=s.tasks.iter_mut().find(|t|t.pid==pid&&t.state!=State::Unused&&t.state!=State::Zombie){if t.state==State::Stopped{3}else if t.state==State::Sleeping{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);1}else{t.wake_pending=true;2}}else{0}};
   if result!=0{poke_idle(c)}
+  /* Prompt handoff on UP: a woken task should run without waiting for the
+     waker to block. Flag a reschedule so syscall return and the timer trap
+     yield even if the run-queue scan would otherwise miss it. */
+  if result==1{NEED_RESCHED[c].store(true,Ordering::Release);}
   result
 }
 pub fn wake_pid(pid:u32)->bool{wake_pid_status(pid)!=0}
