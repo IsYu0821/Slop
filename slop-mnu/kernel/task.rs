@@ -621,8 +621,12 @@ pub fn wake_pid_status(pid:u32)->u8{
      direct-handoff hint so the woken task is preferred over round-robin. */
   if result==1{
    NEED_RESCHED[c].store(true,Ordering::Release);
-   let mut s=SCHED.lock();
-   if let Some(i)=(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state==State::Runnable){HANDOFF[c].store(i as u32,Ordering::Release);}
+   /* First-wins handoff: don't overwrite a pending hint, or rapid wakes
+      thrash the hint and starve earlier waiters. */
+   if HANDOFF[c].load(Ordering::Acquire)==IDLE_U32{
+    let mut s=SCHED.lock();
+    if let Some(i)=(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state==State::Runnable){HANDOFF[c].store(i as u32,Ordering::Release);}
+   }
   }
   result
 }
