@@ -168,6 +168,8 @@ fn requeue(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64
    _=>{WAKE_MISSES.fetch_add(1,Ordering::Relaxed);},
   }
  }
+ /* Direct handoff (see wake()). */
+ if nwoke!=0{crate::task::yield_now();}
  Ok(nwoke as i64)
 }
 pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
@@ -191,5 +193,11 @@ pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
     }
     woken+=1;
  }
+ /* Direct handoff on UP: a woken waiter runs before the waker re-locks.
+    Without this, the waker keeps the CPU and re-acquires the just-released
+    lock while the woken task sleeps, turning every handoff into a full
+    timeout wait. Yielding here approximates SMP, where the woken task runs
+    immediately on another CPU. */
+ if woken>0{crate::task::yield_now();}
  Ok(woken)
 }

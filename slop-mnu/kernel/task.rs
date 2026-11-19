@@ -38,6 +38,10 @@ fn uts_init(){unsafe{UTS_NAMESPACES[1][..4].copy_from_slice(b"slop");}}
 static PROCS:IrqSpinLock<[Option<Process>;MAX_TASKS]>=IrqSpinLock::new([const{None};MAX_TASKS]);
 static mut STACKS:[Stack;MAX_TASKS]=[const{Stack([0;STACK_SIZE])};MAX_TASKS];
 static NEED_RESCHED:[AtomicBool;NCPU]=[const{AtomicBool::new(false)};NCPU];
+/* Direct-handoff hint: slot of a just-woken task to prefer on the next
+   schedule, so a woken waiter runs before the waker re-locks. Best-effort:
+   validated under the scheduler lock (Runnable, unowned, unpinned). */
+static HANDOFF:[AtomicU32;NCPU]=[const{AtomicU32::new(IDLE_U32)};NCPU];
 static PID:AtomicU32=AtomicU32::new(1);
 /* Lock-free mirror of each CPU's current task slot (IDLE_U32 when idle). */
 static CPU_CUR:[AtomicU32;NCPU]=[const{AtomicU32::new(IDLE_U32)};NCPU];
@@ -613,8 +617,13 @@ pub fn wake_pid_status(pid:u32)->u8{
   if result!=0{poke_idle(c)}
   /* Prompt handoff on UP: a woken task should run without waiting for the
      waker to block. Flag a reschedule so syscall return and the timer trap
-     yield even if the run-queue scan would otherwise miss it. */
-  if result==1{NEED_RESCHED[c].store(true,Ordering::Release);}
+     yield even if the run-queue scan would otherwise miss it, and record a
+     direct-handoff hint so the woken task is preferred over round-robin. */
+  if result==1{
+   NEED_RESCHED[c].store(true,Ordering::Release);
+   let mut s=SCHED.lock();
+   if let Some(i)=(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state==State::Runnable){HANDOFF[c].store(i as u32,Ordering::Release);}
+  }
   result
 }
 pub fn wake_pid(pid:u32)->bool{wake_pid_status(pid)!=0}
@@ -1216,6 +1225,13 @@ fn schedule(blocked:bool){
    s.tasks[old].sc_fpu_parked=crate::arch::x86_64::syscall::read_fpu_parked();
   }}
   let mut next=old;let mut found=false;
+  /* Direct handoff: prefer a just-woken task over round-robin so a waiter
+     runs before the waker re-locks. Validated like any other candidate. */
+  let hint=HANDOFF[cpu].swap(IDLE_U32,Ordering::AcqRel) as usize;
+  if hint<MAX_TASKS&&hint!=old&&s.tasks[hint].state==State::Runnable
+   &&(s.tasks[hint].pinned==PIN_ANY||s.tasks[hint].pinned==cpu as u32)
+   &&TASK_OWNER[hint].load(Ordering::Acquire)==NO_OWNER{next=hint;found=true;}
+  if !found{
   for step in 1..=MAX_TASKS{
    let i=(old+step)%MAX_TASKS;
    if s.tasks[i].state!=State::Runnable{continue}
@@ -1227,6 +1243,7 @@ fn schedule(blocked:bool){
    let own_i=TASK_OWNER[i].load(Ordering::Acquire);
    if own_i!=NO_OWNER{if skip_owned(&s,i,own_i){DOUBLE_EXEC.fetch_add(1,Ordering::Relaxed);}continue}
    next=i;found=true;break;
+  }
   }
   if found{
    if next==old{
