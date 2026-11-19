@@ -23,6 +23,10 @@ static BRK_CALLS: AtomicU64 = AtomicU64::new(0);
 
 static FUTEX_WAIT: AtomicU64 = AtomicU64::new(0);
 static FUTEX_WAKE: AtomicU64 = AtomicU64::new(0);
+static FUTEX_EAGAIN: AtomicU64 = AtomicU64::new(0);
+static FUTEX_ETIMEDOUT: AtomicU64 = AtomicU64::new(0);
+static FUTEX_WOKEN: AtomicU64 = AtomicU64::new(0);
+static FUTEX_SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 static BLK_READ_REQ: AtomicU64 = AtomicU64::new(0);
 static BLK_WRITE_REQ: AtomicU64 = AtomicU64::new(0);
@@ -79,6 +83,18 @@ pub fn futex_wait() {
 }
 pub fn futex_wake() {
     inc(&FUTEX_WAKE);
+}
+pub fn futex_eagain() {
+    inc(&FUTEX_EAGAIN);
+}
+pub fn futex_etimedout() {
+    inc(&FUTEX_ETIMEDOUT);
+}
+pub fn futex_woken() {
+    inc(&FUTEX_WOKEN);
+}
+pub fn futex_spurious() {
+    inc(&FUTEX_SPURIOUS);
 }
 
 pub fn blk_read(bytes: u64, wait_ns: u64) {
@@ -176,6 +192,10 @@ pub fn snapshot() -> Scalar {
     put(b"futex_waiters",crate::futex::waiter_count());
     put(b"futex_waiters_peak",crate::futex::waiter_peak());
     put(b"futex_waiter_resumes",crate::futex::waiter_resumes());
+    put(b"futex_eagain", FUTEX_EAGAIN.load(Ordering::Relaxed));
+    put(b"futex_etimedout", FUTEX_ETIMEDOUT.load(Ordering::Relaxed));
+    put(b"futex_woken", FUTEX_WOKEN.load(Ordering::Relaxed));
+    put(b"futex_spurious", FUTEX_SPURIOUS.load(Ordering::Relaxed));
     put(b"blk_read_req", BLK_READ_REQ.load(Ordering::Relaxed));
     put(b"blk_write_req", BLK_WRITE_REQ.load(Ordering::Relaxed));
     put(b"blk_flush_req", BLK_FLUSH_REQ.load(Ordering::Relaxed));

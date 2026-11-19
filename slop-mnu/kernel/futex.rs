@@ -111,8 +111,8 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
      between the two would otherwise be lost: the waker would find no
      waiter, and the waiter would block after the word had changed. */
   {let mut w=WAITERS.lock();
-   if peek(uaddr)?!=val{return Err(errno::EAGAIN)}
-   if w.iter().any(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){return Err(errno::EAGAIN)}
+   if peek(uaddr)?!=val{crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
+   if w.iter().any(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
    match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset};},None=>return Err(errno::ENOMEM)};
    let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
   }
@@ -122,8 +122,17 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
      since the slot may have been reused by another waiter meanwhile. */
   let still_registered={let mut w=WAITERS.lock();
    match w.iter().position(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){Some(i)=>{w[i]=EMPTY;true},None=>false}};
-   if still_registered{ACTIVE_WAITERS.fetch_sub(1,Ordering::Relaxed);}else{return Ok(0)}
-  match res{Ok(())=>continue,Err(e)=>return Err(e)}
+   if still_registered{
+    ACTIVE_WAITERS.fetch_sub(1,Ordering::Relaxed);
+    /* Nobody woke us: if the relative (WAIT) or absolute (WAIT_BITSET)
+       deadline elapsed while blocked, report ETIMEDOUT the way Linux
+       does; otherwise this resume was spurious, so re-check the word.
+       A signal/exit resume must also release the slot, or the leaked
+       entry would make every later wait on this word fail EAGAIN-dup. */
+    if deadline!=u64::MAX&&now_ns(realtime)>=deadline{crate::slop_stats::futex_etimedout();return Err(errno::ETIMEDOUT)}
+    if let Err(e)=res{return Err(e)}
+    crate::slop_stats::futex_spurious();
+   }else{crate::slop_stats::futex_woken();return Ok(0)}
  }
 }
 /* FUTEX_REQUEUE and FUTEX_CMP_REQUEUE: wake `val` waiters on `uaddr`,
@@ -168,7 +177,7 @@ pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
   let mut w=WAITERS.lock();
   let mut t=[0u32;MAX_WAITERS];let mut n=0;
   for e in w.iter_mut(){
-   if e.used&&e.uaddr==uaddr&&(e.bitset&bitset)!=0&&n<count as usize{t[n]=e.pid;e.used=false;n+=1}
+   if e.used&&e.uaddr==uaddr&&(e.bitset&bitset)!=0&&n<count as usize&&n<MAX_WAITERS{t[n]=e.pid;e.used=false;n+=1}
   }
    if n!=0{ACTIVE_WAITERS.fetch_sub(n as u64,Ordering::Relaxed);}
    (t,n)
