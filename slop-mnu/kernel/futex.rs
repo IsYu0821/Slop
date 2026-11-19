@@ -112,7 +112,7 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
      waiter, and the waiter would block after the word had changed. */
   {let mut w=WAITERS.lock();
    if peek(uaddr)?!=val{crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
-   if w.iter().any(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
+   if w.iter().any(|e|e.used&&e.pid==pid){crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
    match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset};},None=>return Err(errno::ENOMEM)};
    let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
   }
@@ -121,7 +121,7 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
   /* wake() removes our entry; find it by identity rather than slot index,
      since the slot may have been reused by another waiter meanwhile. */
   let still_registered={let mut w=WAITERS.lock();
-   match w.iter().position(|e|e.used&&e.uaddr==uaddr&&e.pid==pid){Some(i)=>{w[i]=EMPTY;true},None=>false}};
+   match w.iter().position(|e|e.used&&e.pid==pid){Some(i)=>{w[i]=EMPTY;true},None=>false}};
    if still_registered{
     ACTIVE_WAITERS.fetch_sub(1,Ordering::Relaxed);
     /* Nobody woke us: if the relative (WAIT) or absolute (WAIT_BITSET)
