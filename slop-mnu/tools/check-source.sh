@@ -81,7 +81,9 @@ required={
  'tests/bbtest.sh':['out shell-echo','out fs-cat','out proc-signal','BB|done|end'],
  'tools/busybox-test.sh':['busybox compat: PASS','build/busybox','tests/musl/busybox'],
  'tests/git-local.c':['GITSTEP','GITDONE ok','concurrent-log','no-stale-lock'],
- 'tools/git-local-test.sh':['git local test: PASS','/bin/git-runner','libpcre2'], 
+ 'tools/git-local-test.sh':['git local test: PASS','/bin/git-runner','libpcre2'],
+ 'tests/tls-loopback.py':['TLSSTEP','TLS done ok','PROTOCOL_TLS_SERVER','check_hostname'],
+ 'tools/tls-loopback-test.sh':['tls loopback test: PASS','/bin/python3','libssl.so.3'], 
  'arch/x86_64/user.S':['enter_user_asm','resume_user_asm','iretq'],
 }
 for name,tokens in required.items():
