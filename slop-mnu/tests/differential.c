@@ -1982,6 +1982,83 @@ int main(int argc, char **argv) {
         unlink(lp);
         printf("DIFF_UNIXSTR_OK\n");
     }
+    /* AF_UNIX STREAM gaps: nonblocking + backpressure, peer exit EOF,
+       epoll readability, MSG_CMSG_CLOEXEC on received fds. */
+    {
+        int p1[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, p1) != 0) return fail("unixgap pair");
+        pid_t gp = fork();
+        if (gp < 0) return fail("unixgap fork");
+        if (gp == 0) {
+            close(p1[0]);
+            if (write(p1[1], "xy", 2) != 2) _exit(10);
+            _exit(0);
+        }
+        close(p1[1]);
+        char gb[4]; int gn = read(p1[0], gb, sizeof gb);
+        if (gn != 2 || memcmp(gb, "xy", 2) != 0) return fail("unixgap peerread");
+        char ge;
+        if (read(p1[0], &ge, 1) != 0) return fail("unixgap peer EOF");
+        int gst = 0; waitpid(gp, &gst, 0);
+        if (!WIFEXITED(gst) || WEXITSTATUS(gst) != 0) return fail("unixgap child status");
+        close(p1[0]);
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return fail("unixgap pair2");
+        int fl0 = fcntl(sv[0], F_GETFL);
+        int fl1 = fcntl(sv[1], F_GETFL);
+        if (fcntl(sv[0], F_SETFL, fl0 | O_NONBLOCK) != 0) return fail("unixgap nonblock0");
+        if (fcntl(sv[1], F_SETFL, fl1 | O_NONBLOCK) != 0) return fail("unixgap nonblock1");
+        char chunk[4096]; memset(chunk, 'k', sizeof chunk);
+        long total = 0;
+        for (;;) {
+            ssize_t w = write(sv[0], chunk, sizeof chunk);
+            if (w < 0) { if (errno == EAGAIN) break; return fail("unixgap fill"); }
+            total += w;
+            if (total > 4 * 1024 * 1024) return fail("unixgap no backpressure");
+        }
+        if (total <= 0) return fail("unixgap zero fill");
+        char drain[4096];
+        if (read(sv[1], drain, sizeof drain) <= 0) return fail("unixgap drain");
+        if (write(sv[0], chunk, 16) != 16) return fail("unixgap write-after-drain");
+        int ep = epoll_create1(EPOLL_CLOEXEC);
+        if (ep < 0) return fail("unixgap epoll_create1");
+        struct epoll_event eev = { .events = EPOLLIN, .data.fd = sv[1] };
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &eev) != 0) return fail("unixgap epadd");
+        struct epoll_event rev[4];
+        int nev = epoll_wait(ep, rev, 4, 2000);
+        if (nev <= 0) return fail("unixgap epwait");
+        if (!(rev[0].events & EPOLLIN)) return fail("unixgap epoll revents");
+        close(ep);
+        close(sv[0]); close(sv[1]);
+        printf("DIFF_UNIXGAP_OK\n");
+    }
+    /* SCM_RIGHTS with MSG_CMSG_CLOEXEC: received fd must be close-on-exec. */
+    {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return fail("unixcmsg pair");
+        int pp[2]; if (pipe(pp) != 0) return fail("unixcmsg pipe");
+        struct msghdr m; memset(&m, 0, sizeof m);
+        char cbuf[CMSG_SPACE(sizeof(int))]; memset(cbuf, 0, sizeof cbuf);
+        m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+        char iob = 'x'; struct iovec io = { &iob, 1 }; m.msg_iov = &io; m.msg_iovlen = 1;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &pp[1], sizeof(int));
+        if (sendmsg(sv[0], &m, 0) != 1) return fail("unixcmsg send");
+        struct msghdr rm; memset(&rm, 0, sizeof rm);
+        char rcbuf[CMSG_SPACE(sizeof(int))]; memset(rcbuf, 0, sizeof rcbuf);
+        rm.msg_control = rcbuf; rm.msg_controllen = sizeof rcbuf;
+        char rob; struct iovec rio = { &rob, 1 }; rm.msg_iov = &rio; rm.msg_iovlen = 1;
+        if (recvmsg(sv[1], &rm, MSG_CMSG_CLOEXEC) != 1) return fail("unixcmsg recv");
+        struct cmsghdr *rc = CMSG_FIRSTHDR(&rm);
+        if (!rc || rc->cmsg_type != SCM_RIGHTS) return fail("unixcmsg type");
+        int gotfd; memcpy(&gotfd, CMSG_DATA(rc), sizeof(int));
+        int gfl = fcntl(gotfd, F_GETFD);
+        if (!(gfl & FD_CLOEXEC)) { close(gotfd); return fail("unixcmsg cloexec not set"); }
+        close(gotfd);
+        close(pp[0]); close(pp[1]); close(sv[0]); close(sv[1]);
+        printf("DIFF_UNIXCMSG_OK\n");
+    }
 
 
     /* dirfd-relative *at: openat/mkdirat/unlinkat/newfstatat/statx/

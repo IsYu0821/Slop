@@ -3399,11 +3399,11 @@ fn sys_sendmsg(fd:usize,msg:u64,_flags:i32)->i64{
  }
  match crate::socket::send_anc(sock,&buf[..total],nonblock,anc){Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
 }
-fn sys_recvmsg(fd:usize,msg:u64,_flags:i32)->i64{
- let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(_flags as u64)&0x40!=0;
+fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
+ let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(flags as u64)&0x40!=0;
  if netlink_fd(fd){return 0;}
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
- let (name,_namelen,iov,iovlen,_flags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ let (name,_namelen,iov,iovlen,_msgflags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let mut total_cap=0usize;
  for i in 0..iovlen.min(16){
   let mut hdr=[0u8;16];
@@ -3420,7 +3420,7 @@ fn sys_recvmsg(fd:usize,msg:u64,_flags:i32)->i64{
   let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,&mut buf[..n],nonblock){Ok(v)=>v,Err(e)=>return errno::neg(e)};
   /* Install received fds and describe them (+creds) in the control buffer. */
   if anc.nfds>0||anc.cred{
-   let r=recv_build_cmsg(msg,anc,anc_trunc,(_flags as u32)&0x40000000!=0);
+   let r=recv_build_cmsg(msg,anc,anc_trunc,(flags as u32)&0x40000000!=0);
    if let Err(e)=r{return errno::neg(e)}
   } else if anc_trunc {
    /* Merged-overflow with nothing deliverable: still flag truncation. */
