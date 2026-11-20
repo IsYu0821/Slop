@@ -1929,11 +1929,16 @@ fn sys_sysinfo(ptr:u64)->i64{
 
 fn open_common(p:&str,flags:u64,mode:u64)->i64{
  const O_CREAT:u64=0o100;const O_CLOEXEC:u64=0o2000000;const O_APPEND:u64=0o2000;const O_NONBLOCK:u64=0o4000;
- const O_TRUNC:u64=0o1000;
+ const O_TRUNC:u64=0o1000;const O_EXCL:u64=0o200;
  /* Read-only mounts reject write-intent opens, like Linux (EROFS at
     open, not just at write). Access mode, CREAT and TRUNC all count. */
  if (flags&0o3==0o1||flags&0o3==0o2||flags&O_CREAT!=0||flags&O_TRUNC!=0)&&crate::vfs::path_readonly(p){
   return errno::neg(errno::EROFS);
+ }
+ /* O_CREAT|O_EXCL must fail when the path already exists (lock files,
+    git index.lock, etc.). */
+ if flags&(O_CREAT|O_EXCL)==(O_CREAT|O_EXCL)&&crate::vfs::lookup(p).is_ok(){
+  return errno::neg(errno::EEXIST);
  }
  let mut status=0u32;
  if flags&O_APPEND!=0{status|=crate::fd::O_APPEND}

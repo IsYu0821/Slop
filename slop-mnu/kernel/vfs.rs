@@ -729,7 +729,21 @@ pub fn rename(old:&str,new:&str)->Result<()>{
     let new_rel=core::str::from_utf8(&new_route.relative[..new_route.rlen]).map_err(|_|errno::EINVAL)?;
     let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(old_route.fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;
     let idx=store.nodes[..store.len].iter().enumerate().position(|(i,n)|store.linked[i]&&n.ino!=0&&&n.name[..n.name_len]==old_rel.as_bytes()).ok_or(errno::ENOENT)?;
-    if store.nodes[..store.len].iter().enumerate().any(|(i,n)|store.linked[i]&&n.ino!=0&&&n.name[..n.name_len]==new_rel.as_bytes()){return Err(errno::EEXIST)}
+    if old_rel==new_rel{drop(registry);return Ok(())}
+    let old_is_dir=store.nodes[idx].mode&0o170000==S_IFDIR;
+    /* Linux rename(2) atomically replaces a destination file; it is not
+       EEXIST. Unlink a destination file first (directories still follow
+       ENOTEMPTY/EISDIR rules below). */
+    if let Some(d)=(0..store.len).find(|&i|store.linked[i]&&store.nodes[i].ino!=0&&&store.nodes[i].name[..store.nodes[i].name_len]==new_rel.as_bytes()){
+     let dest_is_dir=store.nodes[d].mode&0o170000==S_IFDIR;
+     if old_is_dir!=dest_is_dir{return Err(if old_is_dir{errno::ENOTDIR}else{errno::EISDIR})}
+     if dest_is_dir{
+      let npre=new_rel.as_bytes();
+      let nonempty=store.nodes[..store.len].iter().enumerate().any(|(j,n)|j!=d&&store.linked[j]&&n.ino!=0&&n.name_len>npre.len()&&&n.name[..npre.len()]==npre&&n.name[npre.len()]==b'/');
+      if nonempty{return Err(errno::ENOTEMPTY)}
+     }
+     store.linked[d]=false;
+    }
     if !tmpfs_parent_exists(store,new_rel){return Err(errno::ENOENT)}
     let old_bytes=old_rel.as_bytes();let new_bytes=new_rel.as_bytes();
     for i in 0..store.len{if !store.linked[i]{continue}let name=&store.nodes[i].name[..store.nodes[i].name_len];let matches=i==idx||name.starts_with(old_bytes)&&name.len()>old_bytes.len()&&name[old_bytes.len()]==b'/';if !matches{continue}
@@ -740,12 +754,32 @@ pub fn rename(old:&str,new:&str)->Result<()>{
    }
   }}
   let mut m=ROOT.lock();
+ let idx0=m.nodes[..m.len].iter().position(|n|&n.name[..n.name_len]==old.as_bytes()).ok_or(errno::ENOENT)?;
+ if old==new{return Ok(())}
+ /* Linux rename(2) replaces a destination file instead of EEXIST. Unlink
+    a destination file first (directories still follow ENOTEMPTY/EISDIR
+    rules); then fall through to the rename below. */
+ if let Some(d)=(0..m.len).find(|&i|&m.nodes[i].name[..m.nodes[i].name_len]==new.as_bytes()){
+  let old_is_dir=m.nodes[idx0].mode&0o170000==S_IFDIR;
+  let dest_is_dir=m.nodes[d].mode&0o170000==S_IFDIR;
+  if old_is_dir!=dest_is_dir{return Err(if old_is_dir{errno::ENOTDIR}else{errno::EISDIR})}
+  if dest_is_dir{
+   let npre=new.as_bytes();
+   let nonempty=(0..m.len).any(|j|j!=d&&m.nodes[j].name_len>npre.len()&&&m.nodes[j].name[..npre.len()]==npre&&m.nodes[j].name[npre.len()]==b'/');
+   if nonempty{return Err(errno::ENOTEMPTY)}
+  }
+  /* Unlink destination with the same left-compaction as unlink(). */
+  let ino=m.nodes[d].ino;
+  if !crate::fd::any_open_ino(ino){let mut n=m.nodes[d];free_all_pages(&mut n);}
+  for i in d..m.len-1{m.nodes[i]=m.nodes[i+1];}
+  m.len-=1;
+ }
+ /* Re-resolve old after a possible dest unlink above. */
  let idx=m.nodes[..m.len].iter().position(|n|&n.name[..n.name_len]==old.as_bytes()).ok_or(errno::ENOENT)?;
- if m.nodes[..m.len].iter().any(|n|&n.name[..n.name_len]==new.as_bytes()){return Err(errno::EEXIST)}
  let nl=new.len();
- if nl>NAME_MAX{return Err(errno::ENAMETOOLONG)}
- let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(new.as_bytes());
- m.nodes[idx].name=name;m.nodes[idx].name_len=nl;
+  if nl>NAME_MAX{return Err(errno::ENAMETOOLONG)}
+  let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(new.as_bytes());
+  m.nodes[idx].name=name;m.nodes[idx].name_len=nl;
  let oldb=old.as_bytes();let newb=new.as_bytes();
  for i in 0..m.len{
   if i==idx{continue}
