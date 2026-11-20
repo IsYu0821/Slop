@@ -80,6 +80,8 @@ required={
  'arch/x86_64/syscall.S':['push %r11','push %r15','mov 48(%rsp), %r8','push 56(%rsp)','call syscall_dispatch_raw','%gs:73','%gs:40','%gs:24','iretq','signal_pending_check','USER_CS','USER_SS','%gs:0'],
  'tests/bbtest.sh':['out shell-echo','out fs-cat','out proc-signal','BB|done|end'],
  'tools/busybox-test.sh':['busybox compat: PASS','build/busybox','tests/musl/busybox'],
+ 'tests/git-local.c':['GITSTEP','GITDONE ok','concurrent-log','no-stale-lock'],
+ 'tools/git-local-test.sh':['git local test: PASS','/bin/git-runner','libpcre2'], 
  'arch/x86_64/user.S':['enter_user_asm','resume_user_asm','iretq'],
 }
 for name,tokens in required.items():
