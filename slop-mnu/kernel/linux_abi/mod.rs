@@ -1639,7 +1639,7 @@ fn sys_fchownat(dirfd:i64,path_ptr:u64,_uid:u32,_gid:u32,flags:u64)->i64{
  match crate::vfs::lookup(p){Ok(_)=>0,Err(e)=>errno::neg(e)}
 }
 fn sys_gettimeofday(tv:u64,tz:u64)->i64{
- let ns=crate::time::monotonic_ns();
+ let ns=crate::time::realtime_ns();
  #[repr(C)] struct Timeval{tv_sec:i64,tv_usec:i64}
  let t=Timeval{tv_sec:(ns/1_000_000_000)as i64,tv_usec:((ns%1_000_000_000)/1000)as i64};
  if tv!=0{let r=copy_obj(tv,&t);if r<0{return r;}}
@@ -2278,7 +2278,7 @@ fn sys_eventfd2(init:u64,flags:u64)->i64{
  match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>{if flags&EFD_CLOEXEC!=0{let _=crate::task::with_current_process(|q|q.fds.set_close_exec(fd as usize,true));}fd as i64},Some(Err(e))=>{crate::fd::release(id);errno::neg(e)},None=>{crate::fd::release(id);errno::neg(errno::ESRCH)}}
 }
 fn sys_time(ptr:u64)->i64{
- let sec=(crate::time::monotonic_ns()/1_000_000_000) as i64;
+ let sec=(crate::time::realtime_ns()/1_000_000_000) as i64;
  if ptr!=0{let _=copy_obj(ptr,&sec);}
  sec
 }
@@ -3137,6 +3137,22 @@ fn sys_getsockopt(fd:usize,_level:i32,_optname:i32,optval:u64,optlen:u64)->i64{
   return 0
  }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
+ /* SO_TYPE (level SOL_SOCKET=1, optname 3): SOCK_STREAM=1, SOCK_DGRAM=2.
+    Python ssl and others gate on this; report the real socket kind.
+    AF_INET sockets live in net.rs id ranges, AF_UNIX in the SOCKS table. */
+ if _level==1&&_optname==3{
+  if optval!=0&&optlen!=0{
+   let v=match crate::socket::inet_kind(sock){
+    Some(true)=>1i32,
+    Some(false)=>2i32,
+    None=>match crate::socket::kind_of(sock){Some(crate::socket::SockKind::Stream)=>1i32,Some(crate::socket::SockKind::Dgram)=>2i32,None=>0i32},
+   };
+   let _=crate::usercopy::copy_to_user(optval as usize,&v.to_ne_bytes());
+   let _=crate::usercopy::copy_to_user(optlen as usize,&4u32.to_ne_bytes());
+  }
+  return 0
+ }
+ /* SO_PASSCRED (level SOL_SOCKET=1, optname 16) on AF_UNIX sockets. */
  if _level==1&&_optname==16&&crate::socket::inet_kind(sock).is_none(){
   if optval!=0 && optlen!=0{
    let v=match crate::socket::get_passcred(sock){Ok(on)=>if on{1i32}else{0i32},Err(_)=>0i32};
