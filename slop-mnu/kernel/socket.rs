@@ -580,9 +580,12 @@ pub fn recv(id:u8,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
  }
  /* poll/select/epoll readiness: readable when data is buffered, the peer
    closed (EOF), or a listening socket has a pending connection; writable
-   when there is buffer space. AF_INET ids keep the legacy answer. */
+   when there is buffer space. */
 pub fn poll_readable(id:u8)->bool{
- if inet_kind(id).is_some(){return true}
+ if let Some(tcp)=inet_kind(id){
+  let idx=id-(if tcp{INET_TCP_BASE}else{INET_UDP_BASE});
+  return if tcp{crate::net::tcp_readable(idx)}else{crate::net::udp_readable(idx)};
+ }
  if !valid(id){return false}
  let s=SOCKS[id as usize].lock();
  if !s.used{return false}
@@ -597,7 +600,10 @@ pub fn poll_readable(id:u8)->bool{
  }
 }
 pub fn poll_writable(id:u8)->bool{
- if inet_kind(id).is_some(){return true}
+ if let Some(tcp)=inet_kind(id){
+  let idx=id-(if tcp{INET_TCP_BASE}else{INET_UDP_BASE});
+  return if tcp{crate::net::tcp_writable(idx)}else{true};
+ }
  if !valid(id){return false}
  let s=SOCKS[id as usize].lock();
  if !s.used{return false}

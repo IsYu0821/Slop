@@ -2662,7 +2662,6 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
  if !matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::Epoll)){return errno::neg(errno::EINVAL)}
  let c=unsafe{EPOLL_COUNT[epfd]} as usize;
  let mut ready_count=0i64;
- let mut retries=0u32;
  loop{
   for i in 0..c{
    let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
@@ -2683,9 +2682,31 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
   if ready_count>0{return ready_count}
   if timeout==0{return 0}
   if timeout>0{
-   if retries as i32 >= timeout {return 0} // coarse: 1ms per retry
-   crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
-   retries+=1;
+   /* Absolute deadline in ticks: 1ms sleeps would quantize to 4ms ticks
+      and stretch short timeouts 4x. Sleep to the deadline instead. */
+   let end=crate::arch::x86_64::apic::ticks()+crate::time::ns_to_ticks_ceil((timeout as u64).saturating_mul(1_000_000));
+   loop{
+    crate::task::sleep_until(end);
+    /* Re-scan after wakeup; return 0 once the deadline passes. */
+    for i in 0..c{
+     let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
+     let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
+     if !epoll_ready(epfd,evmask,fd){continue}
+     let mut rev=0u32;
+     if evmask&0x1!=0 && epoll_ready(epfd,0x1,fd){rev|=0x1}
+     if evmask&0x4!=0 && epoll_ready(epfd,0x4,fd){rev|=0x4}
+     if rev==0{rev=evmask&0x3;}
+     let mut buf=[0u8;12];
+     buf[0..4].copy_from_slice(&rev.to_ne_bytes());
+     buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
+     let off=(ready_count as usize)*12;
+     if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
+     ready_count+=1;
+     if ready_count>=maxevents as i64{break}
+    }
+    if ready_count>0{return ready_count}
+    if crate::arch::x86_64::apic::ticks()>=end{return 0}
+   }
   } else {
    crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
   }

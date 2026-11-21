@@ -598,6 +598,35 @@ pub fn tcp_pending(id:u8)->bool{
  let t=TCPS[i].lock();
  t.used&&t.state==TcpState::Listen&&acceptq_len(i)>0
 }
+/* Readiness for poll/select/epoll on AF_INET sockets. TCP: readable when
+   bytes are buffered, the peer sent FIN/RST, or (listening) a connection
+   is pending; writable when send buffer has space. UDP: readable when a
+   datagram is queued; always writable (best-effort). */
+pub fn tcp_readable(id:u8)->bool{
+ let i=id as usize;
+ if i>=MAX_TCP{return false}
+ let t=TCPS[i].lock();
+ if !t.used{return false}
+ match t.state{
+  TcpState::Listen=>acceptq_len(i)>0,
+  TcpState::Closed=>false,
+  _=>t.wlen>0||t.peer_fin||t.reset,
+ }
+}
+pub fn tcp_writable(id:u8)->bool{
+ let i=id as usize;
+ if i>=MAX_TCP{return false}
+ let t=TCPS[i].lock();
+ if !t.used{return false}
+ /* Send buffer has room (simplified: not full). */
+ t.rlen<TCP_SND_CAP
+}
+pub fn udp_readable(id:u8)->bool{
+ let i=id as usize;
+ if i>=MAX_UDP{return false}
+ let u=UDPS[i].lock();
+ u.used&&u.rxn>0
+}
 pub fn tcp_connect(id:u8,ip:u32,port:u16)->Result<(),i64>{
  let i=id as usize;
  if i>=MAX_TCP{return Err(errno::EBADF)}
