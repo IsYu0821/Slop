@@ -731,7 +731,15 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
    }
   }
   Some(crate::fd::OpenKind::Socket(_))=>{
-   // FIONBIO etc stub
+   /* FIONBIO etc: set/clear O_NONBLOCK on the open file description. */
+   if cmd==0x5421{
+    let mut b=[0u8;4];
+    if crate::usercopy::copy_from_user(&mut b,arg as usize).is_err(){return errno::neg(errno::EFAULT)}
+    let on=i32::from_ne_bytes(b);
+    if on!=0{crate::fd::flags_set(id,crate::fd::O_NONBLOCK,0);}
+    else{crate::fd::flags_set(id,0,crate::fd::O_NONBLOCK);}
+    return 0;
+   }
    0
   }
   Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg),
