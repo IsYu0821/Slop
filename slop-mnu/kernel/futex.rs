@@ -14,9 +14,12 @@ pub const FUTEX_WAIT_BITSET:u32=9;pub const FUTEX_WAKE_BITSET:u32=10;
 pub const FUTEX_PRIVATE_FLAG:u32=0x80;pub const FUTEX_CLOCK_REALTIME:u32=0x100;
 pub const FUTEX_BITSET_MATCH_ANY:u32=0xffff_ffff;
 const MAX_WAITERS:usize=64;
-struct Waiter{used:bool,uaddr:u64,pid:u32,bitset:u32}
-const EMPTY:Waiter=Waiter{used:false,uaddr:0,pid:0,bitset:0};
+struct Waiter{used:bool,uaddr:u64,pid:u32,bitset:u32,seq:u64}
+const EMPTY:Waiter=Waiter{used:false,uaddr:0,pid:0,bitset:0,seq:u64::MAX};
 static WAITERS:SpinLock<[Waiter;MAX_WAITERS]>=SpinLock::new([EMPTY;MAX_WAITERS]);
+/* Arrival order for FIFO wake selection (Linux wakes longest-waiting first;
+   slot-index order would permanently starve high-slot waiters). */
+static WAIT_SEQ:AtomicU64=AtomicU64::new(0);
 static WAKE_MISSES:AtomicU64=AtomicU64::new(0);
 static WAKE_SLEEPING:AtomicU64=AtomicU64::new(0);
 static WAKE_PENDING:AtomicU64=AtomicU64::new(0);
@@ -110,12 +113,13 @@ fn wait(uaddr:u64,val:u32,timeout:u64,op:u32,bitset:u32)->Result<i64,i64>{
      waker uses to take the waiter out of the table. A wakeup that comes
      between the two would otherwise be lost: the waker would find no
      waiter, and the waiter would block after the word had changed. */
-  {let mut w=WAITERS.lock();
-   if peek(uaddr)?!=val{crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
-   if w.iter().any(|e|e.used&&e.pid==pid){crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
-   match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset};},None=>return Err(errno::ENOMEM)};
-   let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
-  }
+   {let mut w=WAITERS.lock();
+    if peek(uaddr)?!=val{crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
+    if w.iter().any(|e|e.used&&e.pid==pid){crate::slop_stats::futex_eagain();return Err(errno::EAGAIN)}
+    let seq=WAIT_SEQ.fetch_add(1,Ordering::Relaxed);
+    match w.iter().position(|e|!e.used){Some(i)=>{w[i]=Waiter{used:true,uaddr,pid,bitset,seq};},None=>return Err(errno::ENOMEM)};
+    let active=ACTIVE_WAITERS.fetch_add(1,Ordering::Relaxed)+1;PEAK_WAITERS.fetch_max(active,Ordering::Relaxed);
+   }
    let res=block_until(deadline,now_ns(realtime));
    WAITER_RESUMES.fetch_add(1,Ordering::Relaxed);
   /* wake() removes our entry; find it by identity rather than slot index,
@@ -150,14 +154,25 @@ fn requeue(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64
  let requeue=timeout as u32;
  let cmp=(op&!(FUTEX_PRIVATE_FLAG|FUTEX_CLOCK_REALTIME))==FUTEX_CMP_REQUEUE;
  let mut woken=[0u32;MAX_WAITERS];let mut nwoke=0usize;
- {let mut w=WAITERS.lock();
-  if cmp&&peek(uaddr)?!=val3{return Err(errno::EAGAIN)}
-  let mut dequeued=0u32;let mut moved=0u32;
-  for e in w.iter_mut(){
-   if !e.used||e.uaddr!=uaddr{continue}
-   if dequeued<val&&nwoke<MAX_WAITERS{dequeued+=1;woken[nwoke]=e.pid;e.used=false;nwoke+=1;continue}
-   if moved<requeue{moved+=1;e.uaddr=uaddr2;}
-  }
+  {let mut w=WAITERS.lock();
+   if cmp&&peek(uaddr)?!=val3{return Err(errno::EAGAIN)}
+   /* FIFO: wake/move longest-waiting first (lowest seq), not slot order. */
+   for _ in 0..val{
+    let mut best:Option<usize>=None;
+    for (i,e) in w.iter().enumerate(){
+     if !e.used||e.uaddr!=uaddr{continue}
+     match best{None=>best=Some(i),Some(b)=>if e.seq<w[b].seq{best=Some(i)}}
+    }
+    match best{Some(i)=>{if nwoke<MAX_WAITERS{woken[nwoke]=w[i].pid;nwoke+=1;}w[i]=EMPTY;},None=>break}
+   }
+   for _ in 0..requeue{
+    let mut best:Option<usize>=None;
+    for (i,e) in w.iter().enumerate(){
+     if !e.used||e.uaddr!=uaddr{continue}
+     match best{None=>best=Some(i),Some(b)=>if e.seq<w[b].seq{best=Some(i)}}
+    }
+    match best{Some(i)=>{w[i].uaddr=uaddr2;},None=>break}
+   }
   if nwoke!=0{ACTIVE_WAITERS.fetch_sub(nwoke as u64,Ordering::Relaxed);}
  };
  for &pid in woken.iter().take(nwoke){
@@ -173,17 +188,25 @@ fn requeue(uaddr:u64,op:u32,val:u32,timeout:u64,uaddr2:u64,val3:u32)->Result<i64
  Ok(nwoke as i64)
 }
 pub fn wake(uaddr:u64,count:u32,bitset:u32)->Result<i64,i64>{
- crate::slop_stats::futex_wake();
- let mut woken=0i64;
- let targets:([u32;MAX_WAITERS],usize)={
-  let mut w=WAITERS.lock();
-  let mut t=[0u32;MAX_WAITERS];let mut n=0;
-  for e in w.iter_mut(){
-   if e.used&&e.uaddr==uaddr&&(e.bitset&bitset)!=0&&n<count as usize&&n<MAX_WAITERS{t[n]=e.pid;e.used=false;n+=1}
-  }
-   if n!=0{ACTIVE_WAITERS.fetch_sub(n as u64,Ordering::Relaxed);}
-   (t,n)
-  };
+  crate::slop_stats::futex_wake();
+  let mut woken=0i64;
+  let targets:([u32;MAX_WAITERS],usize)={
+   let mut w=WAITERS.lock();
+   let mut t=[0u32;MAX_WAITERS];let mut n=0;
+   /* FIFO: wake longest-waiting first (lowest seq), not slot order, so a
+      waiter that fell behind can never be permanently skipped. */
+   for _ in 0..count as usize{
+    if n>=MAX_WAITERS{break}
+    let mut best:Option<usize>=None;
+    for (i,e) in w.iter().enumerate(){
+     if !e.used||e.uaddr!=uaddr||(e.bitset&bitset)==0{continue}
+     match best{None=>best=Some(i),Some(b)=>if e.seq<w[b].seq{best=Some(i)}}
+    }
+    match best{Some(i)=>{t[n]=w[i].pid;w[i]=EMPTY;n+=1;},None=>break}
+   }
+    if n!=0{ACTIVE_WAITERS.fetch_sub(n as u64,Ordering::Relaxed);}
+    (t,n)
+   };
    for &pid in targets.0.iter().take(targets.1){
     match task::wake_pid_status(pid){
      1=>{WAKE_SLEEPING.fetch_add(1,Ordering::Relaxed);},
