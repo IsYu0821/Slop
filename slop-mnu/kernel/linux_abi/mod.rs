@@ -730,8 +730,9 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
     _=>errno::neg(errno::ENOTTY)
    }
   }
-  Some(crate::fd::OpenKind::Socket(_))|Some(crate::fd::OpenKind::PipeRead(_))|Some(crate::fd::OpenKind::PipeWrite(_))=>{
-   /* FIONBIO: set/clear O_NONBLOCK on the open file description. */
+  Some(crate::fd::OpenKind::Socket(_))=>{
+   /* FIONBIO: set/clear O_NONBLOCK. Other socket ioctls keep the legacy
+      stub-success so existing networking is unaffected. */
    if cmd==0x5421{
     let mut b=[0u8;4];
     if crate::usercopy::copy_from_user(&mut b,arg as usize).is_err(){return errno::neg(errno::EFAULT)}
@@ -741,6 +742,19 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
     return 0;
    }
    0
+  }
+  Some(crate::fd::OpenKind::PipeRead(_))|Some(crate::fd::OpenKind::PipeWrite(_))=>{
+   /* FIONBIO: set/clear O_NONBLOCK. Pipes are not ttys: TCGETS etc. must
+      fail (ENOTTY) so isatty() is false, like Linux. */
+   if cmd==0x5421{
+    let mut b=[0u8;4];
+    if crate::usercopy::copy_from_user(&mut b,arg as usize).is_err(){return errno::neg(errno::EFAULT)}
+    let on=i32::from_ne_bytes(b);
+    if on!=0{crate::fd::flags_set(id,crate::fd::O_NONBLOCK,0);}
+    else{crate::fd::flags_set(id,0,crate::fd::O_NONBLOCK);}
+    return 0;
+   }
+   errno::neg(errno::ENOTTY)
   }
   Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg),
   _=>errno::neg(errno::ENOTTY)
