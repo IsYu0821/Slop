@@ -39,7 +39,7 @@ else is explicitly marked Experimental or Unsupported.
   functionally complete but slow (tens of seconds) or stalled; 1-4
   threads are Stable. Repro saved under test logs; do not use for
   latency-sensitive work.
-- **`_asyncio`**: executor shutdown hangs under investigation; tracked
+- **`_asyncio` core (loop/timers/tasks/timeout/TCP+Unix echo): verified working; full test_asyncio suite has teardown-hygiene failures under investigation; tracked
   separately from Level 1.
 - **multiprocessing**, resource-heavy or very slow stdlib tests:
   not attempted for Level 1; categorized per-run, never inferred.
