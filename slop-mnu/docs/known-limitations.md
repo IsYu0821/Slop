@@ -1,0 +1,58 @@
+# Known limitations (Level 1)
+
+This file lists verified restrictions. It is normative: anything not
+listed here as limited is expected to work per the Stable lists.
+
+## Concurrency
+
+- **Python 5+ threads / 5+ party barriers**: GIL handoff stalls;
+  1-4 threads complete in <1s, 5+ may take minutes or stall.
+  Reproducer saved (barrier-5 harness + waiter snapshots). 1-4 threads
+  are Stable; 5+ is Experimental. Tracked separately from Level 1.
+- **8 vCPU**: boots and runs core tests; scheduling latency limits
+  documented per-test. Stable gate covers 1, 2 and 4 vCPU.
+- **TCG (no KVM)**: smoke-tested only; timing-sensitive tests may be
+  slow. KVM is the Stable path; TCG is an Experimental extension gate.
+
+## Storage and filesystems
+
+- **ext4 is Experimental**: normal ops, create/write/extend/truncate,
+  mkdir/rmdir/unlink/rename and fsync work on scratch images, but there
+  is **no JBD2, no journal replay and no crash recovery**. Do not use
+  for important data. ext2 + tmpfs + initramfs root are Stable.
+- **No crash-consistency testing**: power-loss/replay scenarios are
+  not covered; only clean-mount e2fsck + byte-platter verification.
+
+## Network and drivers
+
+- **No external network** in sandbox: HTTPS is loopback-only by design;
+  external inaccessibility is not a Slop failure.
+- **Drivers**: only the EDU vertical + in-tree virtio-blk/net, e1000,
+  AHCI, NVMe, xHCI are verified. Arbitrary `.ko` are refused unless
+  they match the published profile. No DRM/KMS, GPU, sound, Wi-Fi,
+  USB function drivers. QEMU/KVM only; no bare-metal verification.
+- **GUI**: none (no DRM/KMS, Wayland, X11). No systemd, no containers.
+
+## Software scope
+
+- **OpenSSH**: not run in-guest (no peer to test against); loopback
+  SSH is future work. Not claimed as working.
+- **curl/wget/OpenSSL clients**: present on host; in-guest loopback
+  use is covered indirectly by the TLS test; native client binaries
+  not yet run in-guest.
+- **`_asyncio`**: executor shutdown hangs under investigation;
+  Experimental, tracked separately.
+- **multiprocessing / resource-heavy / very slow stdlib tests**: not
+  attempted for Level 1; each run is classified PASS/FAIL/CRASH/
+  TIMEOUT/SKIP/ENVIRONMENT LIMITATION, never inferred.
+
+## Reproducibility
+
+- Every Stable claim names its test script. Tests run serially
+  (shared artifacts); harness trap logic restores `minimal-linux.S`
+  and `build-initramfs.py` after each run (verify with
+  `tools/check-source.sh`, which must pass).
+- `CARGO_TARGET_DIR=/tmp/opencode/slop-target` for builds; do not
+  touch other users' KVM/VMs.
+- 8 vCPU, 5+ Python threads and TCG long runs live in the Experimental
+  extension gate with published results, never hidden.

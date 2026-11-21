@@ -70,7 +70,9 @@ def main():
         sc = ctx.wrap_socket(s, server_hostname="localhost")
         ok = sc.version() in ("TLSv1.2", "TLSv1.3")
         ciph = sc.cipher()
-        ciph_name = ciph[0] if isinstance(ciph, tuple) else "?"
+        ciph_name = "?"
+        if isinstance(ciph, tuple) and len(ciph) > 0:
+            ciph_name = str(ciph[0])
         detail = "%s %s" % (sc.version(), ciph_name)
         sc.sendall(b"hello-valid")
         data = sc.recv(100)
