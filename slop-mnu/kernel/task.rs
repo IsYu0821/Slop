@@ -640,6 +640,17 @@ pub fn task_debug(pid:u32)->(u8,bool,u64){
   None=>(0,false,0)
  }
 }
+/* True when the thread-group leader pid has exited (Zombie) or is gone,
+   so a pidfd on it reads ready (Linux: pidfd becomes readable on exit).
+   Threads (is_thread) do not count: pidfds track whole processes. */
+pub fn pid_exited(pid:u32)->bool{
+ let s=SCHED.lock();
+ match s.tasks.iter().find(|t|t.pid==pid&&!t.is_thread&&t.state!=State::Unused){
+  Some(t)=>t.state==State::Zombie,
+  /* Slot gone (reaped): the process is dead; pidfd reads ready. */
+  None=>true,
+ }
+}
 pub fn current_tgid()->u32{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return 0}s.tasks[m].tgid}
 /* Stops the running task like Linux does for SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU
    with the default disposition: the task leaves the syscall path, reports
