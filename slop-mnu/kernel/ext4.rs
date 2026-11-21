@@ -1186,9 +1186,64 @@ pub fn create_file(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     }
     Ok(make_vfs_inode(path, inum, &inode, &sb))
 }
+/* Creates a symlink: fast targets (<=60 bytes) live inline in i_block
+   with no extent flag (Linux fast-symlink layout); longer targets use the
+   extent-mapped body like regular files. */
+pub fn symlink_path(path:&str,target:&str)->Result<crate::vfs::Inode,i64>{
+ if !ready(){return Err(errno::ENODEV)}
+ let t=target.as_bytes();
+ if t.len()>4095{return Err(errno::ENAMETOOLONG)}
+ let (dir_rel,name)=split_parent(path)?;
+ let dir_inum=lookup_inum(dir_rel)?;
+ let sb=superblock()?;
+ let inum=alloc_inode(&sb,false)?;
+ let tm=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ let mut inode=read_inode(&sb,inum)?;
+ inode.i_mode=0o120000|0o777;
+ inode.i_uid=0;inode.i_gid=0;
+ inode.i_size_lo=t.len() as u32;inode.i_size_high=0;
+ inode.i_atime=tm;inode.i_ctime=tm;inode.i_mtime=tm;inode.i_dtime=0;
+ inode.i_links_count=1;inode.i_blocks_lo=0;inode.i_flags=0;
+ for w in inode.i_block.iter_mut(){*w=0;}
+ let mut slow=false;
+ if t.len()<=60{
+  let raw=unsafe{core::slice::from_raw_parts_mut(inode.i_block.as_mut_ptr() as *mut u8,60)};
+  raw[..t.len()].copy_from_slice(t);
+  write_inode(&sb,inum,&inode)?;
+ }else{
+  slow=true;
+  inode.i_flags=0x80000; /* EXTENTS_FL */
+  let iblk=unsafe{core::slice::from_raw_parts_mut(inode.i_block.as_mut_ptr() as *mut u8,60)};
+  iblk[0..2].copy_from_slice(&0xF30Au16.to_ne_bytes());
+  iblk[4..6].copy_from_slice(&4u16.to_ne_bytes());
+  write_inode(&sb,inum,&inode)?;
+  let bs=block_size(&sb);
+  let mut done=0usize;
+  let mut lb=0u32;
+  let mut fail:Option<i64>=None;
+  while done<t.len(){
+   if lb>12{fail=Some(errno::ENAMETOOLONG);break}
+   let pblk=match alloc_block(&sb){Ok(b)=>b,Err(_)=>{fail=Some(errno::ENOSPC);break}};
+   let n=core::cmp::min(t.len()-done,bs);
+   let mut block=[0u8;4096];
+   block[..n].copy_from_slice(&t[done..done+n]);
+   if write_block(pblk,bs,&block[..bs.min(4096)]).is_err(){let _=free_block(&sb,pblk);fail=Some(errno::EIO);break}
+   if extent_append(&sb,&mut inode,lb,pblk).is_err(){let _=free_block(&sb,pblk);fail=Some(errno::ENOSPC);break}
+   inode.i_blocks_lo=inode.i_blocks_lo.saturating_add((bs/512) as u32);
+   done+=n;lb+=1;
+  }
+  if let Some(e)=fail{let _=free_all_blocks(&sb,&mut inode);let _=write_inode(&sb,inum,&inode);let _=free_inode(&sb,inum,false);return Err(e)}
+  if write_inode(&sb,inum,&inode).is_err(){let _=free_all_blocks(&sb,&mut inode);let _=write_inode(&sb,inum,&inode);let _=free_inode(&sb,inum,false);return Err(errno::EIO)}
+ }
+ if let Err(e)=dir_insert(dir_inum,name.as_bytes(),inum,7){
+  if slow{let _=free_all_blocks(&sb,&mut inode);let _=write_inode(&sb,inum,&inode);}
+  let _=free_inode(&sb,inum,false);
+  return Err(e);
+ }
+ Ok(make_vfs_inode(path,inum,&inode,&sb))
+}
 /* Adds another directory name for an existing non-directory inode. */
-pub fn link_path(old:&str,new:&str)->Result<crate::vfs::Inode,i64>{
-    if !ready(){return Err(errno::ENODEV)}
+pub fn link_path(old:&str,new:&str)->Result<crate::vfs::Inode,i64>{    if !ready(){return Err(errno::ENODEV)}
     let inum=lookup_inum(old)?;
     let (dir_rel,name)=split_parent(new)?;
     let dir_inum=lookup_inum(dir_rel)?;
@@ -1236,13 +1291,39 @@ pub fn unlink_path(path: &str) -> Result<(), i64> {
     inode.i_ctime = t;
     if inode.i_links_count == 0 {
         inode.i_dtime = t;
-        free_all_blocks(&sb, &mut inode)?;
+        /* Open-unlink: a last close reclaims the orphan (Linux semantics:
+           reads/writes via the open fd keep working after unlink). While any
+           description is open, leave blocks+inode allocated. */
+        let vfs_ino=(inum as u64)+INO_BASE;
+        if crate::fd::any_open_ino(vfs_ino){
+         write_inode(&sb, inum, &inode)?;
+         return Ok(());
+        }
+        /* Fast symlinks (inline target, no extents) own no blocks. */
+        if is_extents(&inode){
+         free_all_blocks(&sb, &mut inode)?;
+        }
         write_inode(&sb, inum, &inode)?;
         free_inode(&sb, inum, false)?;
     } else {
         write_inode(&sb, inum, &inode)?;
     }
     Ok(())
+}
+/* Reclaims an orphan inode (nlink==0) on its last close. Called when the
+   final open description for an ext4 inode is dropped; unlinked-but-open
+   files stay readable/writable until then. No-op if still linked. */
+pub fn free_orphan_if_unlinked(inum:u32){
+ if !ready(){return}
+ let sb=match superblock(){Ok(v)=>v,Err(_)=>return};
+ let inode=match read_inode(&sb,inum){Ok(v)=>v,Err(_)=>return};
+ if inode.i_links_count!=0{return}
+ let mut inode=inode;
+ let t=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ inode.i_dtime=t;
+ if is_extents(&inode){let _=free_all_blocks(&sb,&mut inode);}
+ let _=write_inode(&sb,inum,&inode);
+ let _=free_inode(&sb,inum,false);
 }
 /* Makes a directory with . and .. entries. */
 pub fn mkdir_path(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {

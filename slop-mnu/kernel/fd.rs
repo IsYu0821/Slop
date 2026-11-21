@@ -108,7 +108,9 @@ fn release_inner(id:u32,closed:bool){
  if closed{if let OpenKind::Inode(n)=kind{crate::record_lock::on_close(crate::task::current_pid(),n.ino);}}
  if !last{return}
  crate::flock::release(id);crate::record_lock::release_ofd(id);
- match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),_=>{}}
+ match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
+  OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
+  _=>{}}
 }
 pub fn kind(id:u32)->Option<OpenKind>{OPEN.lock()[id as usize].map(|f|f.kind)}
 /* True when any open file description refers to the given inode number.

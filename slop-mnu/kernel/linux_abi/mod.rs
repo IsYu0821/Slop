@@ -2316,7 +2316,7 @@ fn sys_fstatfs(fd:usize,buf:u64)->i64{
  copy_obj(buf,&st)
 }
 fn sys_symlink(target_ptr:u64,path_ptr:u64)->i64{
- let mut tb=[0u8;128];let mut pb=[0u8;128];
+ let mut tb=[0u8;4096];let mut pb=[0u8;128];
  let t=match copy_path(target_ptr,&mut tb){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let (out,n)=match resolve_path_ptr_nofollow(path_ptr){Ok(v)=>v,Err(e)=>return e};
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
@@ -2347,7 +2347,7 @@ fn sys_linkat(olddir:i64,old_ptr:u64,newdir:i64,new_ptr:u64,flags:u64)->i64{
  match crate::vfs::link(old,newp){Ok(_)=>0,Err(e)=>errno::neg(e)}
 }
 fn sys_symlinkat(target_ptr:u64,newdir:i64,path_ptr:u64)->i64{
- let mut tb=[0u8;128];
+ let mut tb=[0u8;4096];
  let t=match copy_path(target_ptr,&mut tb){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let (out,n)=match at_resolve(newdir,path_ptr,false){Ok(v)=>v,Err(e)=>return e};
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
