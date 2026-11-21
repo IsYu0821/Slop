@@ -53,7 +53,8 @@ or hangs, Linux-compatible errno/blocking/lifetime on the covered paths.
 
 ### Filesystems and storage
 - tmpfs + root initramfs read/write; ext2 normal read/write + fsync;
-  file-backed exec; fsync.
+  file-backed exec; fsync; `mknod`/`mknodat` (fifo + device nodes,
+  EEXIST on duplicate; EROFS on read-only ext2/ext4 mounts).
 - virtio-blk, NVMe, AHCI/SATA; virtio-net, e1000; TCP/UDP; HTTP;
   loopback; epoll socket readiness.
 - Test: acceptance, `tools/ext2-test.sh`, `tools/nvme-test.sh`,
@@ -78,7 +79,7 @@ or hangs, Linux-compatible errno/blocking/lifetime on the covered paths.
 - `.ko` beyond the documented EDU vertical (see `docs/linux-driver-status.md`).
 - systemd units, containers/namespaces beyond UTS/pid basics, auditors,
   32-bit ELFs.
-- `mknodat`, unsupported `*at` flag combos: ENOSYS/EINVAL/EOPNOTSUPP.
+- Unsupported `*at` flag combos: ENOSYS/EINVAL/EOPNOTSUPP.
 
 ## Reproduction
 

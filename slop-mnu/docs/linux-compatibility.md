@@ -33,7 +33,7 @@ Every `*at` syscall (`openat`, `mkdirat`, `unlinkat`, `renameat`,
 errors (`ENOTDIR`, `EBADF`) and flag handling (`AT_SYMLINK_NOFOLLOW`,
 `AT_REMOVEDIR`, `AT_EMPTY_PATH`, `RENAME_NOREPLACE`).
 `execveat(AT_EMPTY_PATH)` executes the open file. Dirfd paths are
-snapshots taken at open. `mknodat` stays `ENOSYS`.
+snapshots taken at open. `mknodat` creates fifo/device nodes on tmpfs/rootfs.
 
 ## On-disk links and renames
 
@@ -42,7 +42,7 @@ followed), `rename` (file and empty-directory replacement with Linux
 errors, `..` and parent counts fixed on moves) and symlinks (fast
 inline targets up to 60 bytes, block-backed beyond, fully traversed
 by path resolution and `readlink`). `stat` reports the real link
-count. `mknodat` stays `ENOSYS`.
+count. `mknodat` creates nodes on tmpfs/rootfs (EROFS on read-only ext mounts).
 
 ## signalfd
 

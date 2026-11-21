@@ -24,7 +24,7 @@ timerfd/inotify, socket/socketpair/bind/listen/accept/connect/shutdown,
 send/recv/sendto/recvfrom/sendmsg/recvmsg/sendmmsg, getsockopt/
 setsockopt (SO_TYPE/SO_REUSEADDR/SO_PASSCRED/SO_PEERCRED/SO_RCVTIMEO),
 SCM_RIGHTS/SCM_CREDENTIALS incl. MSG_CMSG_CLOEXEC, getpeername/
-getsockname, symlink/readlink, mkdir/rmdir/unlink/link/rename,
+getsockname, symlink/readlink, mkdir/rmdir/unlink/link/rename/mknod/mknodat,
 truncate/ftruncate/fallocate, chmod/fchmod/fchown, utimens, fsync/
 fdatasync/sync, getdents, chdir/getcwd, mount/umount (test harness),
 statfs/fstatfs, sysinfo, getrlimit/setrlimit, getrusage, uname,
@@ -46,7 +46,7 @@ openat2 (basic), execveat, pidfd_open/pidfd_getfd (subset).
 
 - DRM/KMS ioctls, Wayland/X11 protocols, D-Bus: ENOSYS.
 - `.ko` beyond the documented EDU vertical.
-- `mknodat`, device-node creation by guests: EPERM/ENOSYS.
+- `mknodat` on read-only ext2/ext4 mounts: EROFS (works on tmpfs/rootfs).
 - Unsupported `*at` flag combos, `RENAME_NOREPLACE` where noted:
   documented EINVAL.
 - 32-bit compat syscalls: ENOSYS.
