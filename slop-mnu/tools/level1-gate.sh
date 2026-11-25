@@ -41,6 +41,7 @@ run_gate glibc-dynamic sh tools/glibc-test.sh
 run_gate pthread sh tools/glibc-pthread-test.sh
 run_gate futex sh tools/glibc-test.sh
 run_gate epoll sh tools/glibc-epoll-test.sh
+run_gate asyncio sh tools/asyncio-test.sh
 run_gate unix-stream sh tools/glibc-scm-test.sh
 run_gate scm sh tools/glibc-scm-test.sh
 run_gate sqlite sh tools/python-sqlite-test.sh

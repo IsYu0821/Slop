@@ -43,7 +43,9 @@ or hangs, Linux-compatible errno/blocking/lifetime on the covered paths.
 - SQLite: `tools/python-sqlite-test.sh` (PASS where wired).
 - Python 3.12 stdlib basics: bool/int/dict/list pass via
   `tools/python-official-test.sh`; file I/O, import, subprocess,
-  socket/select/poll/epoll covered by differential + stdlib runs.
+  `asyncio` core (loop/timers/tasks/timeout/TCP+Unix echo/piped
+  subprocess: `tools/asyncio-test.sh`), socket/select/poll/epoll covered
+  by differential + stdlib runs.
 - Git local ops (init/add/commit/status/diff/log/branch/checkout/merge,
   concurrent readers, failed-op cleanup, close/reopen):
   `tools/git-local-test.sh` (PASS).

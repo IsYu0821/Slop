@@ -84,6 +84,8 @@ required={
  'tools/git-local-test.sh':['git local test: PASS','/bin/git-runner','libpcre2'],
  'tests/tls-loopback.py':['TLSSTEP','TLS done ok','PROTOCOL_TLS_SERVER','check_hostname'],
  'tools/tls-loopback-test.sh':['tls loopback test: PASS','/bin/python3','libssl.so.3'], 
+ 'tests/asyncio.py':['ASYNCIO import ok','ASYNCIO subprocess ok','ASYNCIO done ok','create_subprocess_exec'],
+ 'tools/asyncio-test.sh':['asyncio test: PASS','tests/asyncio.py','/bin/pyrun-dbg'],
  'arch/x86_64/user.S':['enter_user_asm','resume_user_asm','iretq'],
 }
 for name,tokens in required.items():

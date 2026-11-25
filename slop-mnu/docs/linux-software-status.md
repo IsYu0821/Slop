@@ -35,12 +35,15 @@ else is explicitly marked Experimental or Unsupported.
 
 ## Experimental
 
+- **Python 3.12 `asyncio` core**: import, event loop, timers, tasks,
+  timeout/cancellation, TCP + AF_UNIX loopback echo, and piped subprocess
+  stdin/stdout/stderr all PASS via `tools/asyncio-test.sh`.
 - **Python 5+ threads / 5+ party barriers / GIL-heavy workloads**:
   functionally complete but slow (tens of seconds) or stalled; 1-4
   threads are Stable. Repro saved under test logs; do not use for
   latency-sensitive work.
-- **`_asyncio` core (loop/timers/tasks/timeout/TCP+Unix echo): verified working; full test_asyncio suite has teardown-hygiene failures under investigation; tracked
-  separately from Level 1.
+- **Full `test_asyncio` suite**: core paths pass, but the complete suite
+  still has cancellation/teardown failures under investigation.
 - **multiprocessing**, resource-heavy or very slow stdlib tests:
   not attempted for Level 1; categorized per-run, never inferred.
 - **curl/wget/OpenSSL s_client**: present on host; loopback use is
