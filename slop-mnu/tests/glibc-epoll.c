@@ -7,6 +7,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
+#include <sys/select.h>
+#include <poll.h>
 int main(void){
  int ep=epoll_create1(EPOLL_CLOEXEC);
  if(ep<0){printf("EPOLL_FAIL create %d\n",errno);return 1;}
@@ -44,12 +46,30 @@ int main(void){
  /* 4. timeout with nothing ready */
  n=epoll_wait(ep,out,4,100);
  if(n!=0){printf("EPOLL_FAIL wait4 n=%d\n",n);return 1;}
- /* 5. poll() on pipe (now empty -> 0) then writable check */
- struct pollfd {int fd; short events; short revents;} pf;
- pf.fd=pp[1]; pf.events=0x4; pf.revents=0; /* POLLOUT */
- /* use libc poll via syscall number to avoid header dep */
- extern int poll(void*,unsigned long,int);
- if(poll(&pf,1,500)!=1||!(pf.revents&0x4)){puts("EPOLL_FAIL poll");return 1;}
+  n=epoll_wait(ep,out,4,100);
+  if(n!=0){printf("EPOLL_FAIL empty-pipe n=%d\n",n);return 1;}
+  struct pollfd pfd={pp[0],POLLIN,0};
+  if(poll(&pfd,1,100)!=0||pfd.revents!=0){puts("EPOLL_FAIL poll-empty-pipe");return 1;}
+  fd_set readset; FD_ZERO(&readset); FD_SET(pp[0],&readset);
+  struct timeval tv={0,100000};
+  if(select(pp[0]+1,&readset,NULL,NULL,&tv)!=0){puts("EPOLL_FAIL select-empty-pipe");return 1;}
+  if(write(pp[1],"z",1)!=1){puts("EPOLL_FAIL write2");return 1;}
+  n=epoll_wait(ep,out,4,1000);
+  if(n!=1||out[0].data.fd!=pp[0]||!(out[0].events&EPOLLIN)){printf("EPOLL_FAIL pipe-data n=%d ev=%x\n",n,n>0?out[0].events:0);return 1;}
+  if(read(pp[0],b,1)!=1||b[0]!='z'){puts("EPOLL_FAIL read2");return 1;}
+  close(pp[1]);
+  n=epoll_wait(ep,out,4,1000);
+  if(n!=1||out[0].data.fd!=pp[0]||!(out[0].events&EPOLLHUP)){printf("EPOLL_FAIL pipe-eof n=%d ev=%x\n",n,n>0?out[0].events:0);return 1;}
+  if(read(pp[0],b,1)!=0){puts("EPOLL_FAIL eof-read");return 1;}
+  pfd.revents=0;
+  if(poll(&pfd,1,0)!=1||!(pfd.revents&POLLHUP)||(pfd.revents&POLLIN)){printf("EPOLL_FAIL poll-eof ev=%x\n",pfd.revents);return 1;}
+  FD_ZERO(&readset); FD_SET(pp[0],&readset); tv.tv_sec=0; tv.tv_usec=0;
+  if(select(pp[0]+1,&readset,NULL,NULL,&tv)!=1||!FD_ISSET(pp[0],&readset)){puts("EPOLL_FAIL select-eof");return 1;}
+  close(pp[0]);
+  if(pipe(pp)){puts("EPOLL_FAIL pipe2");return 1;}
+  struct pollfd pf={pp[1],POLLOUT,0};
+  if(poll(&pf,1,500)!=1||!(pf.revents&POLLOUT)){puts("EPOLL_FAIL poll");return 1;}
+  close(pp[0]); close(pp[1]);
  puts("EPOLL_OK");
  return 0;
 }

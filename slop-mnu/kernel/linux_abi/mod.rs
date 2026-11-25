@@ -1003,12 +1003,11 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
    if fd<0{continue}
    /* Linux poll reports only the requested events. */
    let want=u16::from_ne_bytes([b[4],b[5]]);
-   match fd_id(fd as u64){
-    Some(id)=>{
-     /* A descriptor is readable when it has data or is at EOF. */
+    match fd_id(fd as u64){
+     Some(id)=>{
       let readable=match crate::fd::kind(id){
        Some(crate::fd::OpenKind::Console)=>true,
-       Some(crate::fd::OpenKind::PipeRead(_))=>true,
+       Some(crate::fd::OpenKind::PipeRead(p))=>crate::pipe::has_data(p),
        Some(crate::fd::OpenKind::Inode(_))=>true,
        Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),
        Some(crate::fd::OpenKind::EventFd(c,_))=>c!=0,
@@ -1017,24 +1016,31 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),
        _=>false,
       };
-     let writable=match crate::fd::kind(id){
-      Some(crate::fd::OpenKind::Console)|Some(crate::fd::OpenKind::PipeWrite(_))=>true,
-      Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),
-      Some(crate::fd::OpenKind::EventFd(_, _))=>true,
-      _=>false,
-     };
-     /* Honor the requested mask: only report events the caller asked for. */
-     let mut rev=0u16;
-     if want&0x1!=0 && readable{rev|=0x1}
-     if want&0x4!=0 && writable{rev|=0x4}
-     if rev!=0{
+      let writable=match crate::fd::kind(id){
+       Some(crate::fd::OpenKind::Console)=>true,
+       Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_writable(p),
+       Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),
+       Some(crate::fd::OpenKind::EventFd(_, _))=>true,
+       _=>false,
+      };
+      let error=match crate::fd::kind(id){Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_error(p),_=>false};
+      let hangup=match crate::fd::kind(id){Some(crate::fd::OpenKind::PipeRead(p))=>crate::pipe::poll_hangup(p),_=>false};
+      /* Honor the requested mask: only report events the caller asked for. */
+      let mut rev=0u16;
+      if want&0x1!=0 && readable{rev|=0x1}
+      if want&0x4!=0 && writable{rev|=0x4}
+      if error{rev|=0x8}
+      if hangup{rev|=0x10}
       let addr=(fds as usize)+(i as usize*8)+6;
       if let Err(e)=crate::usercopy::copy_to_user(addr,&rev.to_ne_bytes()){return errno::neg(e)}
+      if rev!=0{ready+=1;}
+     }
+     None=>{
+      let addr=(fds as usize)+(i as usize*8)+6;
+      if let Err(e)=crate::usercopy::copy_to_user(addr,&0x20u16.to_ne_bytes()){return errno::neg(e)}
       ready+=1;
      }
     }
-    None=>{return errno::neg(errno::EBADF)}
-   }
   }
   if ready>0{return ready}
   /* A handled signal interrupts the wait, like wait4 and friends. */
@@ -1755,8 +1761,8 @@ fn select_impl(nfds:i32,rfds:u64,wfds:u64,efds:u64,mut to_ns:u64,has_timeout:boo
    if !want_r&&!want_w{continue;}
    match fd_id(fd as u64){
     Some(id)=>{
-     let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(_))=>true,Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),_=>false};
-     let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)|Some(crate::fd::OpenKind::PipeWrite(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),_=>false};
+      let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(p))=>crate::pipe::poll_readable(p),Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),_=>false};
+      let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_writable(p),Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),_=>false};
      if want_r&&readable{bit_set(&mut r_out,fd);ready+=1;}
      if want_w&&writable{bit_set(&mut w_out,fd);ready+=1;}
     }
@@ -2652,9 +2658,8 @@ fn sys_epoll_ctl(epfd:usize,op:i32,fd:usize,event_ptr:u64)->i64{
   _=>errno::neg(errno::EINVAL)
  }
 }
-fn epoll_ready(epfd:usize,events:u32,fd:usize)->bool{
- /* fd is a descriptor-table index; the object lives behind its description id. */
- let id=match fd_id(fd as u64).and_then(crate::fd::kind){Some(x)=>x,_=>return false};
+fn epoll_revents(events:u32,fd:usize)->u32{
+ let id=match fd_id(fd as u64).and_then(crate::fd::kind){Some(x)=>x,_=>return 0};
  let readable=match id{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeRead(p)=>crate::pipe::has_data(p),
@@ -2669,16 +2674,20 @@ fn epoll_ready(epfd:usize,events:u32,fd:usize)->bool{
  };
  let writable=match id{
   crate::fd::OpenKind::Console=>true,
-  crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::has_space(p),
+  crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_writable(p),
   crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_writable(sid),
   crate::fd::OpenKind::CharDevice(_)=>true,
   crate::fd::OpenKind::EventFd(_,_)=>true,
   _=>false,
  };
- let mut ready=false;
- if events&0x1!=0 && readable{ready=true;}
- if events&0x4!=0 && writable{ready=true;}
- ready
+ let error=match id{crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_error(p),_=>false};
+ let hangup=match id{crate::fd::OpenKind::PipeRead(p)=>crate::pipe::poll_hangup(p),_=>false};
+ let mut rev=0u32;
+ if events&0x1!=0&&readable{rev|=0x1;}
+ if events&0x4!=0&&writable{rev|=0x4;}
+ if error{rev|=0x8;}
+ if hangup{rev|=0x10;}
+ rev
 }
 fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
  if maxevents<=0{return errno::neg(errno::EINVAL)}
@@ -2687,50 +2696,42 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
  let c=unsafe{EPOLL_COUNT[epfd]} as usize;
  let mut ready_count=0i64;
  loop{
-  for i in 0..c{
-   let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
-   let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
-   if !epoll_ready(epfd,evmask,fd){continue}
-   let mut rev=0u32;
-   if evmask&0x1!=0 && epoll_ready(epfd,0x1,fd){rev|=0x1}
-   if evmask&0x4!=0 && epoll_ready(epfd,0x4,fd){rev|=0x4}
-   if rev==0{rev=evmask&0x3;}
-   let mut buf=[0u8;12];
-   buf[0..4].copy_from_slice(&rev.to_ne_bytes());
-   buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
-   let off=(ready_count as usize)*12;
-   if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
-   ready_count+=1;
-   if ready_count>=maxevents as i64{break}
-  }
+   for i in 0..c{
+    let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
+    let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
+    let rev=epoll_revents(evmask,fd);
+    if rev==0{continue}
+    let mut buf=[0u8;12];
+    buf[0..4].copy_from_slice(&rev.to_ne_bytes());
+    buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
+    let off=(ready_count as usize)*12;
+    if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
+    ready_count+=1;
+    if ready_count>=maxevents as i64{break}
+   }
   if ready_count>0{return ready_count}
   if timeout==0{return 0}
-  if timeout>0{
-   /* Absolute deadline in ticks: 1ms sleeps would quantize to 4ms ticks
-      and stretch short timeouts 4x. Sleep to the deadline instead. */
-   let end=crate::arch::x86_64::apic::ticks()+crate::time::ns_to_ticks_ceil((timeout as u64).saturating_mul(1_000_000));
-   loop{
-    crate::task::sleep_until(end);
-    /* Re-scan after wakeup; return 0 once the deadline passes. */
-    for i in 0..c{
-     let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
-     let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
-     if !epoll_ready(epfd,evmask,fd){continue}
-     let mut rev=0u32;
-     if evmask&0x1!=0 && epoll_ready(epfd,0x1,fd){rev|=0x1}
-     if evmask&0x4!=0 && epoll_ready(epfd,0x4,fd){rev|=0x4}
-     if rev==0{rev=evmask&0x3;}
-     let mut buf=[0u8;12];
-     buf[0..4].copy_from_slice(&rev.to_ne_bytes());
-     buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
-     let off=(ready_count as usize)*12;
-     if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
-     ready_count+=1;
-     if ready_count>=maxevents as i64{break}
+   if timeout>0{
+    let end=crate::arch::x86_64::apic::ticks()+crate::time::ns_to_ticks_ceil((timeout as u64).saturating_mul(1_000_000));
+    loop{
+     let poll_end=core::cmp::min(end,crate::time::ticks_after_ns(1_000_000));
+     crate::task::sleep_until(poll_end);
+     for i in 0..c{
+      let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
+      let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
+      let rev=epoll_revents(evmask,fd);
+      if rev==0{continue}
+      let mut buf=[0u8;12];
+      buf[0..4].copy_from_slice(&rev.to_ne_bytes());
+      buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
+      let off=(ready_count as usize)*12;
+      if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
+      ready_count+=1;
+      if ready_count>=maxevents as i64{break}
+     }
+     if ready_count>0{return ready_count}
+     if crate::arch::x86_64::apic::ticks()>=end{return 0}
     }
-    if ready_count>0{return ready_count}
-    if crate::arch::x86_64::apic::ticks()>=end{return 0}
-   }
   } else {
    crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
   }
