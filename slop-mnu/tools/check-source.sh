@@ -75,6 +75,8 @@ required={
   'kernel/ext4.rs':['extent_lookup','EXTENTS_FL','EXT_MAGIC','readlink_into','INO_BASE','is_ext4_ino','probe','extent_insert_block'],
   'tests/ext4-sparse-test.c':['EXT4S_OK','1048576','st_blocks'],
   'tools/ext4-sparse-test.sh':['ext4-sparse: PASS','tests/ext4-sparse-test.c','e2fsck'],
+  'tests/ext4-large-test.c':['EXT4L_OK','5368709120','st_blocks'],
+  'tools/ext4-large-test.sh':['ext4-large: PASS','tests/ext4-large-test.c','e2fsck'],
  'tools/run-qemu.sh':['virtio-net-pci','-netdev user'],
  'tools/net-echo.py':['udp_loop','tcp_loop','net-echo.ready'],
  'tools/build-initramfs.py':['/bin/hello-socket','/bin/hello-net','/lib/vdso.so'],
