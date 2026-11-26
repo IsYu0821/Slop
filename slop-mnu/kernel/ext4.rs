@@ -1112,11 +1112,45 @@ fn dir_insert(dir_inum: u32, name: &[u8], child: u32, ftype: u8) -> Result<(), i
     write_block(pblk, bs, &block)?;
     Ok(())
 }
+fn dir_upsert(dir_inum: u32, name: &[u8], child: u32, ftype: u8) -> Result<Option<u32>, i64> {
+    let sb = superblock()?;
+    let bs = block_size(&sb);
+    let mut dir = read_inode(&sb, dir_inum)?;
+    if dir.i_mode & 0o170000 != 0o040000 {
+        return Err(errno::ENOTDIR);
+    }
+    let size = inode_len(&dir) as usize;
+    let nblocks = (size + bs - 1) / bs;
+    for bi in 0..nblocks {
+        let blk = read_file_block(&sb, &dir, bi as u32)?;
+        if blk == 0 { continue; }
+        let mut block = [0u8; 4096];
+        read_block(blk, bs, &mut block)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let ino = u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
+            let rec = u16::from_le_bytes(block[off + 4..off + 6].try_into().unwrap()) as usize;
+            let nl = block[off + 6] as usize;
+            if rec == 0 || off + rec > bs || off + 8 + nl > bs { break; }
+            if ino != 0 && nl == name.len() && &block[off + 8..off + 8 + nl] == name {
+                block[off..off + 4].copy_from_slice(&child.to_le_bytes());
+                block[off + 7] = ftype;
+                write_block(blk, bs, &block)?;
+                let t=(crate::time::realtime_ns()/1_000_000_000) as u32;
+                dir.i_mtime=t;dir.i_ctime=t;write_inode(&sb,dir_inum,&dir)?;
+                return Ok(Some(ino));
+            }
+            off += rec;
+        }
+    }
+    dir_insert(dir_inum, name, child, ftype)?;
+    Ok(None)
+}
 /* Removes a directory entry (marks ino=0; slack reused by future inserts). */
 fn dir_remove(dir_inum: u32, name: &[u8]) -> Result<u32, i64> {
     let sb = superblock()?;
     let bs = block_size(&sb);
-    let dir = read_inode(&sb, dir_inum)?;
+    let mut dir = read_inode(&sb, dir_inum)?;
     if dir.i_mode & 0o170000 != 0o040000 {
         return Err(errno::ENOTDIR);
     }
@@ -1134,12 +1168,14 @@ fn dir_remove(dir_inum: u32, name: &[u8]) -> Result<u32, i64> {
             let ino = u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
             let rec = u16::from_le_bytes(block[off + 4..off + 6].try_into().unwrap()) as usize;
             let nl = block[off + 6] as usize;
-            if rec == 0 || off + rec > bs {
+            if rec == 0 || off + rec > bs || off + 8 + nl > bs {
                 break;
             }
             if ino != 0 && nl == name.len() && &block[off + 8..off + 8 + nl] == name {
                 block[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
                 write_block(blk, bs, &block)?;
+                let t=(crate::time::realtime_ns()/1_000_000_000) as u32;
+                dir.i_mtime=t;dir.i_ctime=t;write_inode(&sb,dir_inum,&dir)?;
                 return Ok(ino);
             }
             off += rec;
@@ -1269,6 +1305,22 @@ pub fn set_times(inum:u32,atime:Option<i64>,mtime:Option<i64>)->Result<(),i64>{
     inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
     write_inode(&sb,inum,&inode)
 }
+fn inode_file_type(inode:&Inode)->u8{match inode.i_mode&0o170000{0o040000=>2,0o100000=>1,0o120000=>7,_=>0}}
+fn drop_inode_link(sb:&Super,inum:u32)->Result<(),i64>{
+ let mut inode=read_inode(sb,inum)?;
+ if inode.i_mode&0o170000==0o040000{return Err(errno::EISDIR)}
+ if inode.i_links_count>0{inode.i_links_count-=1;}
+ let t=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ inode.i_ctime=t;
+ if inode.i_links_count==0{
+  inode.i_dtime=t;
+  let vfs_ino=(inum as u64)+INO_BASE;
+  if crate::fd::any_open_ino(vfs_ino){return write_inode(sb,inum,&inode);}
+  if is_extents(&inode){free_all_blocks(sb,&mut inode)?;}
+  write_inode(sb,inum,&inode)?;
+  free_inode(sb,inum,false)
+ }else{write_inode(sb,inum,&inode)}
+}
 /* Unlinks a regular file: remove dir entry, free blocks + inode. */
 pub fn unlink_path(path: &str) -> Result<(), i64> {
     if !ready() {
@@ -1278,37 +1330,12 @@ pub fn unlink_path(path: &str) -> Result<(), i64> {
     let dir_inum = lookup_inum(dir_rel)?;
     let inum = dir_remove(dir_inum, name.as_bytes())?;
     let sb = superblock()?;
-    let mut inode = read_inode(&sb, inum)?;
+    let inode = read_inode(&sb, inum)?;
     if inode.i_mode & 0o170000 == 0o040000 {
-        /* Restore entry (rmdir must be used); best-effort reinsert. */
         let _ = dir_insert(dir_inum, name.as_bytes(), inum, 2);
         return Err(errno::EISDIR);
     }
-    if inode.i_links_count > 0 {
-        inode.i_links_count -= 1;
-    }
-    let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
-    inode.i_ctime = t;
-    if inode.i_links_count == 0 {
-        inode.i_dtime = t;
-        /* Open-unlink: a last close reclaims the orphan (Linux semantics:
-           reads/writes via the open fd keep working after unlink). While any
-           description is open, leave blocks+inode allocated. */
-        let vfs_ino=(inum as u64)+INO_BASE;
-        if crate::fd::any_open_ino(vfs_ino){
-         write_inode(&sb, inum, &inode)?;
-         return Ok(());
-        }
-        /* Fast symlinks (inline target, no extents) own no blocks. */
-        if is_extents(&inode){
-         free_all_blocks(&sb, &mut inode)?;
-        }
-        write_inode(&sb, inum, &inode)?;
-        free_inode(&sb, inum, false)?;
-    } else {
-        write_inode(&sb, inum, &inode)?;
-    }
-    Ok(())
+    drop_inode_link(&sb,inum)
 }
 /* Reclaims an orphan inode (nlink==0) on its last close. Called when the
    final open description for an ext4 inode is dropped; unlinked-but-open
@@ -1497,37 +1524,40 @@ pub fn rmdir_path(path: &str) -> Result<(), i64> {
     }
     Ok(())
 }
-/* Renames (files only in v1; dirs fail EXDEV to keep link-count logic simple
-   and honest). Overwrites an existing file target atomically-ish. */
 pub fn rename_path(old: &str, new: &str) -> Result<(), i64> {
     if !ready() {
         return Err(errno::ENODEV);
     }
+    if old==new{lookup_inum(old)?;return Ok(())}
     let (odir_rel, oname) = split_parent(old)?;
     let (ndir_rel, nname) = split_parent(new)?;
     let odir = lookup_inum(odir_rel)?;
     let ndir = lookup_inum(ndir_rel)?;
     let sb = superblock()?;
-    let inum = dir_remove(odir, oname.as_bytes())?;
-    let inode = read_inode(&sb, inum)?;
-    if inode.i_mode & 0o170000 == 0o040000 {
-        let _ = dir_insert(odir, oname.as_bytes(), inum, 2);
-        return Err(errno::EXDEV);
+    let odir_inode=read_inode(&sb,odir)?;
+    let ndir_inode=read_inode(&sb,ndir)?;
+    if odir_inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
+    if ndir_inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
+    let inum=lookup_inum(old)?;
+    let inode=read_inode(&sb,inum)?;
+    if inode.i_mode&0o170000==0o040000{return Err(errno::EXDEV)}
+    let target=match lookup_inum(new){Ok(v)=>Some(v),Err(e)if e==errno::ENOENT=>None,Err(e)=>return Err(e)};
+    if target==Some(inum){return Ok(())}
+    let ftype=inode_file_type(&inode);
+    let mut previous_ftype=None;
+    if let Some(dest)=target{
+     let dest_inode=read_inode(&sb,dest)?;
+     if dest_inode.i_mode&0o170000==0o040000{return Err(errno::EISDIR)}
+     previous_ftype=Some(inode_file_type(&dest_inode));
     }
-    let ftype = 1u8;
-    /* If target exists and is a file, unlink it first (overwrite). */
-    let sb2 = superblock()?;
-    let mut dir = read_inode(&sb2, ndir)?;
-    if dir.i_mode & 0o170000 != 0o040000 {
-        let _ = dir_insert(odir, oname.as_bytes(), inum, ftype);
-        return Err(errno::ENOTDIR);
+    let previous=dir_upsert(ndir,nname.as_bytes(),inum,ftype)?;
+    if let Err(e)=dir_remove(odir,oname.as_bytes()){
+     let _=match (previous,previous_ftype){(Some(dest),Some(dest_type))=>dir_upsert(ndir,nname.as_bytes(),dest,dest_type),(None,_)=>dir_remove(ndir,nname.as_bytes()).map(|_|None),_=>Ok(None)};
+     return Err(e)
     }
-    /* Best-effort overwrite: remove existing target file if present. */
-    let _ = unlink_path(new);
-    if let Err(e) = dir_insert(ndir, nname.as_bytes(), inum, ftype) {
-        let _ = dir_insert(odir, oname.as_bytes(), inum, ftype);
-        return Err(e);
-    }
+    let t=(crate::time::realtime_ns()/1_000_000_000)as u32;
+    let mut moved=inode;moved.i_ctime=t;write_inode(&sb,inum,&moved)?;
+    if let Some(dest)=previous{drop_inode_link(&sb,dest)?;}
     Ok(())
 }
 /* Truncates (shrink frees tail blocks; grow sets size, holes read as zeros). */

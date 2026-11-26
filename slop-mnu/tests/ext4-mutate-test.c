@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
 int main(void) {
@@ -53,6 +54,29 @@ int main(void) {
     char rb[16] = {0};
     if (read(fd, rb, 10) != 10 || memcmp(rb, "inner-data", 10)) { printf("ext4m: renamed content bad\n"); close(fd); return 1; }
     close(fd);
+    fd=open("/mntw/xdiag4/overwrite-src",O_CREAT|O_RDWR,0644);
+    if(fd<0||write(fd,"SOURCE",6)!=6){printf("ext4m: overwrite src failed\n");return 1;}
+    close(fd);
+    fd=open("/mntw/xdiag4/overwrite-dst",O_CREAT|O_RDWR,0644);
+    if(fd<0||write(fd,"DEST",4)!=4){printf("ext4m: overwrite dst failed\n");return 1;}
+    int old_dst=fd;
+    if(rename("/mntw/xdiag4/overwrite-src","/mntw/xdiag4/overwrite-dst")!=0){printf("ext4m: overwrite rename failed\n");return 1;}
+    memset(rb,0,sizeof(rb));
+    if(lseek(old_dst,0,SEEK_SET)!=0||read(old_dst,rb,4)!=4||memcmp(rb,"DEST",4)!=0){printf("ext4m: overwritten open fd changed\n");return 1;}
+    close(old_dst);
+    fd=open("/mntw/xdiag4/overwrite-dst",O_RDONLY);
+    if(fd<0||read(fd,rb,6)!=6||memcmp(rb,"SOURCE",6)!=0){printf("ext4m: overwrite content bad\n");return 1;}
+    close(fd);
+    if(stat("/mntw/xdiag4/overwrite-src",&st)==0){printf("ext4m: overwrite source remains\n");return 1;}
+    if(link("/mntw/xdiag4/overwrite-dst","/mntw/xdiag4/same-a")!=0||link("/mntw/xdiag4/overwrite-dst","/mntw/xdiag4/same-b")!=0){printf("ext4m: same inode links failed\n");return 1;}
+    if(rename("/mntw/xdiag4/same-a","/mntw/xdiag4/same-b")!=0){printf("ext4m: same inode rename failed\n");return 1;}
+    if(stat("/mntw/xdiag4/same-a",&st)||stat("/mntw/xdiag4/same-b",&alias_st)||st.st_ino!=alias_st.st_ino||st.st_nlink!=3){printf("ext4m: same inode rename changed links\n");return 1;}
+    if(symlink("overwrite-dst","/mntw/xdiag4/rename-sym")!=0){printf("ext4m: symlink create failed\n");return 1;}
+    if(rename("/mntw/xdiag4/rename-sym","/mntw/xdiag4/renamed-sym")!=0){printf("ext4m: symlink rename failed\n");return 1;}
+    struct stat lst;
+    if(lstat("/mntw/xdiag4/renamed-sym",&lst)||!S_ISLNK(lst.st_mode)){printf("ext4m: symlink type lost\n");return 1;}
+    if(readlink("/mntw/xdiag4/renamed-sym",rb,sizeof(rb)-1)!=13||memcmp(rb,"overwrite-dst",13)!=0){printf("ext4m: symlink target bad\n");return 1;}
+    if(unlink("/mntw/xdiag4/overwrite-dst")||unlink("/mntw/xdiag4/same-a")||unlink("/mntw/xdiag4/same-b")||unlink("/mntw/xdiag4/renamed-sym")){printf("ext4m: rename cleanup failed\n");return 1;}
     /* truncate the 3000B file to 100B */
     if (truncate("/mntw/xdiag4/newfile.bin", 100) != 0) { printf("ext4m: truncate failed\n"); return 1; }
     if (stat("/mntw/xdiag4/newfile.bin", &st) || st.st_size != 100) { printf("ext4m: stat size %ld\n", (long)st.st_size); return 1; }
