@@ -32,6 +32,8 @@ int main(void) {
     if (mount("vda", "/mntw", "ext4", 0, NULL) != 0) { printf("ext4m: mount failed\n"); return 1; }
     {
         char target60[61], target61[62], readback[128];
+        struct stat st = {0};
+        int fd = -1;
         memset(target60, 'a', 60); target60[60] = 0;
         memset(target61, 'b', 61); target61[61] = 0;
         if (symlink("", "/mntw/xdiag4/empty-link") != -1 || errno != ENOENT) {
@@ -48,6 +50,40 @@ int main(void) {
         if (mkdir("/mntw/xdiag4/sub2", 0755) != 0 ||
             mkdir("/mntw/xdiag4/sub2", 0755) != -1 || errno != EEXIST) {
             printf("ext4m: duplicate mkdir errno=%d\n", errno); return 1;
+        }
+        if (mkdir("/mntw/xdiag4/dir-src", 0755) || mkdir("/mntw/xdiag4/dir-dst", 0755) ||
+            mkdir("/mntw/xdiag4/dir-parent", 0755) || mkdir("/mntw/xdiag4/dir-nonempty", 0755)) {
+            printf("ext4m: directory rename setup failed\n"); return 1;
+        }
+        fd = open("/mntw/xdiag4/dir-src/child", O_CREAT|O_WRONLY, 0644);
+        if (fd < 0 || write(fd, "child", 5) != 5) { printf("ext4m: directory child failed\n"); return 1; }
+        close(fd);
+        if (rename("/mntw/xdiag4/dir-src", "/mntw/xdiag4/dir-dst") ||
+            stat("/mntw/xdiag4/dir-src", &st) == 0 || stat("/mntw/xdiag4/dir-dst", &st) ||
+            !S_ISDIR(st.st_mode) || st.st_nlink != 2) {
+            printf("ext4m: directory overwrite rename failed\n"); return 1;
+        }
+        fd = open("/mntw/xdiag4/dir-dst/child", O_RDONLY);
+        if (fd < 0 || read(fd, readback, 5) != 5 || memcmp(readback, "child", 5)) {
+            printf("ext4m: directory rename content bad\n"); return 1;
+        }
+        close(fd);
+        if (rename("/mntw/xdiag4/dir-dst", "/mntw/xdiag4/dir-parent/moved") ||
+            stat("/mntw/xdiag4/dir-parent/moved", &st) || st.st_nlink != 2) {
+            printf("ext4m: cross-directory rename failed\n"); return 1;
+        }
+        fd = open("/mntw/xdiag4/dir-nonempty/file", O_CREAT|O_WRONLY, 0644);
+        if (fd < 0) { printf("ext4m: nonempty setup failed\n"); return 1; }
+        close(fd);
+        if (rename("/mntw/xdiag4/dir-parent/moved", "/mntw/xdiag4/dir-nonempty") != -1 || errno != ENOTEMPTY ||
+            rename("/mntw/xdiag4/dir-parent/moved", "/mntw/xdiag4/dir-parent/moved/inside") != -1 || errno != EINVAL ||
+            rename("/mntw/xdiag4/dir-parent/moved", "/mntw/xdiag4/dir-parent") != -1 || errno != EINVAL) {
+            printf("ext4m: directory rename rejection errno=%d\n", errno); return 1;
+        }
+        if (unlink("/mntw/xdiag4/dir-nonempty/file") || rmdir("/mntw/xdiag4/dir-nonempty") ||
+            unlink("/mntw/xdiag4/dir-parent/moved/child") || rmdir("/mntw/xdiag4/dir-parent/moved") ||
+            rmdir("/mntw/xdiag4/dir-parent")) {
+            printf("ext4m: directory rename cleanup failed\n"); return 1;
         }
     }
     {

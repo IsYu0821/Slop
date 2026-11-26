@@ -1590,6 +1590,36 @@ pub fn rmdir_path(path: &str) -> Result<(), i64> {
     }
     Ok(())
 }
+fn dir_is_empty(inum:u32)->Result<bool,i64>{
+ let sb=superblock()?;let inode=read_inode(&sb,inum)?;
+ if inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
+ let size=inode_len(&inode)as usize;let bs=block_size(&sb);let nblocks=(size+bs-1)/bs;let mut entries=0u32;
+ for bi in 0..nblocks{
+  let blk=read_file_block(&sb,&inode,bi as u32)?;if blk==0{continue}
+  let mut block=[0u8;4096];read_block(blk,bs,&mut block)?;let mut off=0usize;
+  while off+8<=bs{
+   let ino=u32::from_le_bytes(block[off..off+4].try_into().unwrap());
+   let rec=u16::from_le_bytes(block[off+4..off+6].try_into().unwrap())as usize;
+   if rec==0||off+rec>bs{break}
+   if ino!=0{entries+=1}off+=rec;
+  }
+ }
+ Ok(entries<=2)
+}
+fn delete_directory_inode(sb:&Super,inum:u32)->Result<(),i64>{
+ let mut inode=read_inode(sb,inum)?;
+ if inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
+ free_all_blocks(sb,&mut inode)?;
+ let t=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ inode.i_links_count=0;inode.i_dtime=t;inode.i_ctime=t;inode.i_mtime=t;inode.i_atime=t;
+ inode.i_size_lo=0;inode.i_size_high=0;write_inode(sb,inum,&inode)?;free_inode(sb,inum,true)
+}
+fn adjust_dir_link(sb:&Super,inum:u32,delta:i32)->Result<(),i64>{
+ let mut inode=read_inode(sb,inum)?;
+ if inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
+ if delta<0{if inode.i_links_count>0{inode.i_links_count-=1}}else{inode.i_links_count=inode.i_links_count.saturating_add(1)}
+ inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;write_inode(sb,inum,&inode)
+}
 pub fn rename_path(old: &str, new: &str) -> Result<(), i64> {
     if !ready() {
         return Err(errno::ENODEV);
@@ -1606,24 +1636,35 @@ pub fn rename_path(old: &str, new: &str) -> Result<(), i64> {
     if ndir_inode.i_mode&0o170000!=0o040000{return Err(errno::ENOTDIR)}
     let inum=lookup_inum(old)?;
     let inode=read_inode(&sb,inum)?;
-    if inode.i_mode&0o170000==0o040000{return Err(errno::EXDEV)}
+    let source_is_dir=inode.i_mode&0o170000==0o040000;
+    if source_is_dir{
+     let old_bytes=old.as_bytes();let new_bytes=new.as_bytes();
+     if new_bytes.starts_with(old_bytes)&&new_bytes.get(old_bytes.len())==Some(&b'/')||old_bytes.starts_with(new_bytes)&&old_bytes.get(new_bytes.len())==Some(&b'/'){return Err(errno::EINVAL)}
+    }
     let target=match lookup_inum(new){Ok(v)=>Some(v),Err(e)if e==errno::ENOENT=>None,Err(e)=>return Err(e)};
     if target==Some(inum){return Ok(())}
     let ftype=inode_file_type(&inode);
     let mut previous_ftype=None;
     if let Some(dest)=target{
      let dest_inode=read_inode(&sb,dest)?;
-     if dest_inode.i_mode&0o170000==0o040000{return Err(errno::EISDIR)}
+     let dest_is_dir=dest_inode.i_mode&0o170000==0o040000;
+     if source_is_dir!=dest_is_dir{return Err(if source_is_dir{errno::ENOTDIR}else{errno::EISDIR})}
+     if dest_is_dir&&!dir_is_empty(dest)?{return Err(errno::ENOTEMPTY)}
      previous_ftype=Some(inode_file_type(&dest_inode));
     }
     let previous=dir_upsert(ndir,nname.as_bytes(),inum,ftype)?;
+    if source_is_dir{if let Err(e)=dir_upsert(inum,b"..",ndir,2){let _=match (previous,previous_ftype){(Some(dest),Some(dest_type))=>dir_upsert(ndir,nname.as_bytes(),dest,dest_type),(None,_)=>dir_remove(ndir,nname.as_bytes()).map(|_|None),_=>Ok(None)};return Err(e)}}
     if let Err(e)=dir_remove(odir,oname.as_bytes()){
+     if source_is_dir{let _=dir_upsert(inum,b"..",odir,2);}
      let _=match (previous,previous_ftype){(Some(dest),Some(dest_type))=>dir_upsert(ndir,nname.as_bytes(),dest,dest_type),(None,_)=>dir_remove(ndir,nname.as_bytes()).map(|_|None),_=>Ok(None)};
      return Err(e)
     }
     let t=(crate::time::realtime_ns()/1_000_000_000)as u32;
     let mut moved=inode;moved.i_ctime=t;write_inode(&sb,inum,&moved)?;
-    if let Some(dest)=previous{drop_inode_link(&sb,dest)?;}
+    if source_is_dir&&odir!=ndir{adjust_dir_link(&sb,odir,-1)?;adjust_dir_link(&sb,ndir,1)?;}
+    if let Some(dest)=previous{
+     if source_is_dir{delete_directory_inode(&sb,dest)?;adjust_dir_link(&sb,ndir,-1)?;}else{drop_inode_link(&sb,dest)?;}
+    }
     Ok(())
 }
 /* Truncates (shrink frees tail blocks; grow sets size, holes read as zeros). */
