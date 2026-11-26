@@ -35,15 +35,22 @@ else is explicitly marked Experimental or Unsupported.
 
 ## Experimental
 
-- **Python 3.12 `asyncio` core**: import, event loop, timers, tasks,
-  timeout/cancellation, TCP + AF_UNIX loopback echo, and piped subprocess
-  stdin/stdout/stderr all PASS via `tools/asyncio-test.sh`.
+- **Python 3.12 `asyncio` core**: import, explicit loop close, coroutine,
+  sleep, timeout/cancellation, multiple tasks, Future/Task, Queue, Lock,
+  Event, Condition, Semaphore, partial TCP + AF_UNIX stream I/O, EOF,
+  connection refusal, subprocess I/O/cancellation, signal handling, and
+  add_reader/add_writer registration PASS via `tools/asyncio-test.sh`.
+  The dedicated gate completed 100 iterations on 1-vCPU KVM, 10 iterations
+  on 2/4-vCPU KVM, and 3 iterations on 1/2/4-vCPU TCG with unchanged fd and
+  futex-waiter counts.
 - **Python 5+ threads / 5+ party barriers / GIL-heavy workloads**:
   functionally complete but slow (tens of seconds) or stalled; 1-4
   threads are Stable. Repro saved under test logs; do not use for
   latency-sensitive work.
-- **Full `test_asyncio` suite**: core paths pass, but the complete suite
-  still has cancellation/teardown failures under investigation.
+- **Full `test_asyncio` suite**: not complete. Representative official
+  TimerTests, HandleTests, four subprocess watcher cases, Unix connection,
+  EOF and readexactly cases PASS; TCP `test_open_connection` currently FAILs
+  with connection refused against the threaded test server.
 - **multiprocessing**, resource-heavy or very slow stdlib tests:
   not attempted for Level 1; categorized per-run, never inferred.
 - **curl/wget/OpenSSL s_client**: present on host; loopback use is

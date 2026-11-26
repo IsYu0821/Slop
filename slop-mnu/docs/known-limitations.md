@@ -41,10 +41,12 @@ listed here as limited is expected to work per the Stable lists.
 - **curl/wget/OpenSSL clients**: present on host; in-guest loopback
   use is covered indirectly by the TLS test; native client binaries
   not yet run in-guest.
-- **Full `test_asyncio` suite**: import/loop/timers/tasks/TCP/Unix echo/
-  piped subprocess pass; complete-suite cancellation and teardown cases
-  still fail or time out. The dedicated `tools/asyncio-test.sh` core gate
-  is Stable.
+- **Full `test_asyncio` suite**: the dedicated core gate covers loop close,
+  coroutines, sleep, timeout/cancellation, tasks, Future/Task, Queue, Lock,
+  Event, Condition, Semaphore, partial TCP/Unix I/O, EOF, refusal,
+  subprocess, signals and fd registration. Representative official cases
+  pass, but TCP `test_open_connection` still fails against its threaded
+  server; the complete suite is not claimed.
 - **multiprocessing / resource-heavy / very slow stdlib tests**: not
   attempted for Level 1; each run is classified PASS/FAIL/CRASH/
   TIMEOUT/SKIP/ENVIRONMENT LIMITATION, never inferred.

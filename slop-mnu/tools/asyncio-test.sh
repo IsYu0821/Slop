@@ -7,6 +7,7 @@ SCRATCH=${SCRATCH:-/tmp/opencode}
 PROFILE=${PROFILE:-A}
 TAG=${TAG:-asyncio}
 TIMEOUT=${TIMEOUT:-240}
+REPEATS=${REPEATS:-1}
 SEED=$SCRATCH/asyncio-seed
 IMG=$SCRATCH/asyncio.img
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/slop-asyncio.XXXXXX")
@@ -27,6 +28,7 @@ cp -L /usr/bin/python3.12 "$SEED/usr/bin/python3"
   cp -p "/usr/lib/python3.12/$file" "$SEED/usr/lib/python3.12/$file"
 done
 cp tests/asyncio.py "$SEED/mini.py"
+printf '%s\n' "$REPEATS" > "$SEED/repeats.txt"
 mkdir -p build tests/glibc/lib64 tests/glibc/lib-x86_64
 cp -L /usr/bin/python3.12 tests/glibc/python3.12
 cp -L /lib64/ld-linux-x86-64.so.2 tests/glibc/lib64/
@@ -110,4 +112,4 @@ if [ "$status" -ne 33 ]; then
   echo "guest QEMU status $status (expected 33)"
   exit 1
 fi
-echo "asyncio test: PASS (profile $PROFILE)"
+echo "asyncio test: PASS (profile $PROFILE smp=${SMP:-1} accel=${ACCEL:-auto} repeats=$REPEATS)"
