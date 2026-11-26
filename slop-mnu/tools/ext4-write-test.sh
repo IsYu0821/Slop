@@ -11,6 +11,7 @@ BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/slop-ext4w.XXXXXX")
 cp tests/minimal-linux.S "$BACKUP_DIR/minimal-linux.S"
 cp tools/build-initramfs.py "$BACKUP_DIR/build-initramfs.py"
 cleanup() {
+  umount /tmp/opencode/ext4w-mnt 2>/dev/null || true
   cp "$BACKUP_DIR/minimal-linux.S" tests/minimal-linux.S
   cp "$BACKUP_DIR/build-initramfs.py" tools/build-initramfs.py
   rm -f tests/musl/ext4-write-test
@@ -40,10 +41,16 @@ try:
 except FileExistsError:
     pass
 PY
+python3 - "$SEED/xdiag4/hello.txt" "$BACKUP_DIR/expected-hello.txt" <<'PY'
+import sys
+data=open(sys.argv[1],"rb").read()
+data=data[:19]+b"SECOND"+data[25:]
+open(sys.argv[2],"wb").write(data)
+PY
 rm -f "$IMG"
 mke2fs -t ext4 -b 4096 -N 256 -O extent,^64bit,^metadata_csum,^dir_index,^huge_file,^flex_bg,^uninit_bg -d "$SEED" -q "$IMG" 8192
 cp "$IMG" build/ext4-write-test.img
-dumpe2fs -h build/ext4-write-test.img 2>/dev/null | grep -E '^(Free blocks|Free inodes):' > /tmp/opencode/ext4w-before.txt || true
+dumpe2fs -h build/ext4-write-test.img 2>/dev/null | grep -E '^(Free blocks|Free inodes):' > /tmp/opencode/ext4w-before.txt
 cat /tmp/opencode/ext4w-before.txt
 
 cat > tests/minimal-linux.S <<'INNER_EOF'
@@ -93,23 +100,27 @@ timeout 90 qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 256M -smp 1 \
 status=$?
 set -e
 echo "qemu status $status"
+[ "$status" -eq 33 ] || { echo "guest QEMU status $status (expected 33)"; exit 1; }
 grep -a "ext4w:\|EXT4W_OK" "$LOG" | head -n 8 || true
 grep -q "EXT4W_OK" "$LOG" || { echo "guest write test failed"; tail -n 15 "$LOG"; exit 1; }
 echo "--- linux re-mount check ---"
 mkdir -p /tmp/opencode/ext4w-mnt
 if mount -o loop,ro build/ext4-write-test.img /tmp/opencode/ext4w-mnt 2>/dev/null; then
-  cat /tmp/opencode/ext4w-mnt/xdiag4/hello.txt
+  cmp "$BACKUP_DIR/expected-hello.txt" /tmp/opencode/ext4w-mnt/xdiag4/hello.txt
   umount /tmp/opencode/ext4w-mnt || true
 else
   echo "(loop mount unavailable, checking via debugfs)"
-  debugfs -R "cat xdiag4/hello.txt" build/ext4-write-test.img 2>/dev/null | head -n 3 || true
+  debugfs -R "cat xdiag4/hello.txt" build/ext4-write-test.img 2>/dev/null > "$BACKUP_DIR/actual-hello.txt"
+  cmp "$BACKUP_DIR/expected-hello.txt" "$BACKUP_DIR/actual-hello.txt"
 fi
 echo "--- e2fsck ---"
-if ! e2fsck -n -f build/ext4-write-test.img 2>&1 | tail -n 3; then
+if ! e2fsck -n -f build/ext4-write-test.img > "$BACKUP_DIR/e2fsck.log" 2>&1; then
+  cat "$BACKUP_DIR/e2fsck.log"
   echo "ext4 test: e2fsck reported errors on build/ext4-write-test.img" >&2
   exit 1
 fi
-dumpe2fs -h build/ext4-write-test.img 2>/dev/null | grep -E '^(Free blocks|Free inodes):' > /tmp/opencode/ext4w-after.txt || true
+cat "$BACKUP_DIR/e2fsck.log"
+dumpe2fs -h build/ext4-write-test.img 2>/dev/null | grep -E '^(Free blocks|Free inodes):' > /tmp/opencode/ext4w-after.txt
 cat /tmp/opencode/ext4w-after.txt
 if ! diff -q /tmp/opencode/ext4w-before.txt /tmp/opencode/ext4w-after.txt >/dev/null; then
   echo "free counts changed (allocation happened?)"; exit 1
