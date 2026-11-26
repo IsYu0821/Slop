@@ -135,6 +135,27 @@ static void *pt_tls_worker(void *arg) {
     return (void *)(long)pt_tls_slot;
 }
 
+static pid_t pt_fork_child;
+static int pt_wait_status;
+static int pt_shared_pipe[2];
+static void *pt_pipe_closer(void *arg) {
+    (void)arg;
+    close(pt_shared_pipe[1]);
+    return 0;
+}
+static void *pt_fork_maker(void *arg) {
+    (void)arg;
+    pt_fork_child = fork();
+    if (pt_fork_child == 0) _exit(37);
+    return 0;
+}
+
+static void *pt_fork_waiter(void *arg) {
+    (void)arg;
+    if (waitpid(pt_fork_child, &pt_wait_status, 0) != pt_fork_child) return (void *)1;
+    return 0;
+}
+
 /* Stopped/continued job control and the ucontext floating-point state. */
 static volatile sig_atomic_t fp_hits;
 static volatile int fp_fpregs_ok;
@@ -273,6 +294,26 @@ int main(int argc, char **argv) {
     int status = 0;
     if (waitpid(child, &status, 0) != child) return fail("waitpid");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) return fail("wait status");
+
+    pthread_t fork_maker, fork_waiter;
+    if (pthread_create(&fork_maker, 0, pt_fork_maker, 0)) return fail("fork-thread create");
+    if (pthread_join(fork_maker, 0)) return fail("fork-thread join");
+    if (pt_fork_child <= 0) return fail("fork-thread child");
+    if (pthread_create(&fork_waiter, 0, pt_fork_waiter, 0)) return fail("wait-thread create");
+    void *fork_wait_result;
+    if (pthread_join(fork_waiter, &fork_wait_result)) return fail("wait-thread join");
+    if (fork_wait_result != 0 || !WIFEXITED(pt_wait_status) || WEXITSTATUS(pt_wait_status) != 37)
+        return fail("cross-thread waitpid");
+    printf("DIFF_WAIT_THREAD_OK\n");
+
+    if (pipe(pt_shared_pipe)) return fail("shared-fd pipe");
+    pthread_t pipe_closer;
+    if (pthread_create(&pipe_closer, 0, pt_pipe_closer, 0)) return fail("shared-fd closer");
+    if (pthread_join(pipe_closer, 0)) return fail("shared-fd join");
+    char eof_byte;
+    if (read(pt_shared_pipe[0], &eof_byte, 1) != 0) return fail("shared-fd EOF");
+    close(pt_shared_pipe[0]);
+    printf("DIFF_SHARED_FD_OK\n");
 
     /* Memory APIs. */
     void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

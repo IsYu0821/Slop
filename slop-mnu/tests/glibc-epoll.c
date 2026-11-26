@@ -70,6 +70,25 @@ int main(void){
   struct pollfd pf={pp[1],POLLOUT,0};
   if(poll(&pf,1,500)!=1||!(pf.revents&POLLOUT)){puts("EPOLL_FAIL poll");return 1;}
   close(pp[0]); close(pp[1]);
- puts("EPOLL_OK");
+  int reuse_ep=epoll_create1(EPOLL_CLOEXEC);
+  if(reuse_ep<0||pipe(pp)){puts("EPOLL_FAIL reuse-setup");return 1;}
+  ev.events=EPOLLIN; ev.data.fd=pp[0];
+  if(epoll_ctl(reuse_ep,EPOLL_CTL_ADD,pp[0],&ev)){puts("EPOLL_FAIL reuse-add1");return 1;}
+  close(pp[0]); close(pp[1]);
+  if(pipe(pp)){puts("EPOLL_FAIL reuse-pipe2");return 1;}
+  ev.data.fd=pp[0];
+  if(epoll_ctl(reuse_ep,EPOLL_CTL_ADD,pp[0],&ev)){puts("EPOLL_FAIL reuse-add2");return 1;}
+  int reuse_dup=dup(pp[0]);
+  if(reuse_dup<0){puts("EPOLL_FAIL reuse-dup");return 1;}
+  close(pp[0]);
+  if(write(pp[1],"d",1)!=1){puts("EPOLL_FAIL reuse-write");return 1;}
+  n=epoll_wait(reuse_ep,out,4,1000);
+  if(n!=1||out[0].data.fd!=pp[0]||!(out[0].events&EPOLLIN)){puts("EPOLL_FAIL dup-survives-close");return 1;}
+  if(read(reuse_dup,b,1)!=1||b[0]!='d'){puts("EPOLL_FAIL reuse-read");return 1;}
+  close(reuse_dup);
+  n=epoll_wait(reuse_ep,out,4,100);
+  if(n!=0){puts("EPOLL_FAIL last-close-removes");return 1;}
+  close(pp[1]); close(reuse_ep);
+  puts("EPOLL_OK");
  return 0;
 }

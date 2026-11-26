@@ -2606,61 +2606,91 @@ fn sys_tee(fd_in:usize,fd_out:usize,len:usize,_flags:u64)->i64{
  done as i64
 }
 
-static mut EPOLL_COUNT:[u8;64]=[0;64];
-static mut EPOLL_FDS:[[u32;16];64]=[[0;16];64];
-static mut EPOLL_EVENTS:[[u32;16];64]=[[0;16];64];
-static mut EPOLL_DATA:[[u64;16];64]=[[0;16];64];
+static mut EPOLL_COUNT:[u8;crate::fd::MAX_OPEN]=[0;crate::fd::MAX_OPEN];
+static mut EPOLL_FDS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
+static mut EPOLL_IDS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
+static mut EPOLL_EVENTS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
+static mut EPOLL_DATA:[[u64;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
+static EPOLL_LOCK:crate::sync::SpinLock<()>=crate::sync::SpinLock::new(());
 
-fn epoll_find(epfd:usize,fd:usize)->Option<usize>{
- if epfd>=64{return None}
+pub fn epoll_destroy(id:usize){
+ if id>=crate::fd::MAX_OPEN{return}
+ let _guard=EPOLL_LOCK.lock();
+ unsafe{EPOLL_COUNT[id]=0;}
+}
+pub fn epoll_remove_id(id:u32){
+ let _guard=EPOLL_LOCK.lock();
+ for ep in 0..crate::fd::MAX_OPEN{
+  let mut i=0;
+  loop{
+   let c=unsafe{EPOLL_COUNT[ep]} as usize;
+   if i>=c{break}
+   if unsafe{EPOLL_IDS[ep][i]}==id{
+    for j in i..c.saturating_sub(1){
+     unsafe{EPOLL_FDS[ep][j]=EPOLL_FDS[ep][j+1];EPOLL_IDS[ep][j]=EPOLL_IDS[ep][j+1];EPOLL_EVENTS[ep][j]=EPOLL_EVENTS[ep][j+1];EPOLL_DATA[ep][j]=EPOLL_DATA[ep][j+1];}
+    }
+    unsafe{EPOLL_COUNT[ep]-=1;}
+   }else{i+=1;}
+  }
+ }
+}
+fn epoll_find(epfd:usize,fd:usize,id:u32)->Option<usize>{
+ if epfd>=crate::fd::MAX_OPEN{return None}
  let c=unsafe{EPOLL_COUNT[epfd]} as usize;
- for i in 0..c{ if unsafe{EPOLL_FDS[epfd][i]} as usize==fd {return Some(i)} }
+ for i in 0..c{ if unsafe{EPOLL_FDS[epfd][i]} as usize==fd&&unsafe{EPOLL_IDS[epfd][i]}==id {return Some(i)} }
  None
 }
+fn epoll_snapshot(id:usize)->([(u32,u32,u64);16],usize){
+ let _guard=EPOLL_LOCK.lock();
+ let c=unsafe{EPOLL_COUNT[id]} as usize;
+ let mut out=[(0u32,0u32,0u64);16];
+ for i in 0..c{out[i]=(unsafe{EPOLL_IDS[id][i]},unsafe{EPOLL_EVENTS[id][i]},unsafe{EPOLL_DATA[id][i]});}
+ (out,c)
+}
 fn sys_epoll_ctl(epfd:usize,op:i32,fd:usize,event_ptr:u64)->i64{
- let id=match fd_id(epfd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
- if !matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::Epoll)){return errno::neg(errno::EINVAL)}
- if fd>=32{return errno::neg(errno::EBADF)}
+ let ep_id=match fd_id(epfd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ if !matches!(crate::fd::kind(ep_id),Some(crate::fd::OpenKind::Epoll)){return errno::neg(errno::EINVAL)}
+ if fd>=crate::fd::MAX_FDS{return errno::neg(errno::EBADF)}
+ let target_id=match fd_id(fd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ let ep_idx=ep_id as usize;
+ let mut ev=[0u8;12];
+ if op==1||op==3{
+  if event_ptr==0{return errno::neg(errno::EFAULT)}
+  if let Err(e)=crate::usercopy::copy_from_user(&mut ev,event_ptr as usize){return errno::neg(e)}
+ }
+ let events=u32::from_ne_bytes(ev[0..4].try_into().unwrap());
+ let data=u64::from_ne_bytes(ev[4..12].try_into().unwrap());
+ let _guard=EPOLL_LOCK.lock();
  match op{
-  1=>{ // EPOLL_CTL_ADD
-   if epoll_find(epfd,fd).is_some(){return errno::neg(errno::EEXIST)}
-   let mut ev=[0u8;12];
-   if event_ptr==0{return errno::neg(errno::EFAULT)}
-   if let Err(e)=crate::usercopy::copy_from_user(&mut ev,event_ptr as usize){return errno::neg(e)}
-   let events=u32::from_ne_bytes(ev[0..4].try_into().unwrap());
-   let data=u64::from_ne_bytes(ev[4..12].try_into().unwrap());
-   let c=unsafe{EPOLL_COUNT[epfd]} as usize;
-   if c>=16{return errno::neg(errno::ENOMEM)}
-   unsafe{EPOLL_FDS[epfd][c]=fd as u32;EPOLL_EVENTS[epfd][c]=events;EPOLL_DATA[epfd][c]=data;EPOLL_COUNT[epfd]+=1;}
+  1=>{
+   if epoll_find(ep_idx,fd,target_id).is_some(){return errno::neg(errno::EEXIST)}
+    let c=unsafe{EPOLL_COUNT[ep_idx]} as usize;
+    if c>=16{return errno::neg(errno::ENOMEM)}
+    unsafe{EPOLL_FDS[ep_idx][c]=fd as u32;EPOLL_IDS[ep_idx][c]=target_id;EPOLL_EVENTS[ep_idx][c]=events;EPOLL_DATA[ep_idx][c]=data;EPOLL_COUNT[ep_idx]+=1;}
    0
   }
   2=>{ // EPOLL_CTL_DEL
-   if let Some(i)=epoll_find(epfd,fd){
-    let c=unsafe{EPOLL_COUNT[epfd]} as usize;
+   if let Some(i)=epoll_find(ep_idx,fd,target_id){
+    let c=unsafe{EPOLL_COUNT[ep_idx]} as usize;
     for j in i..c.saturating_sub(1){
-     unsafe{EPOLL_FDS[epfd][j]=EPOLL_FDS[epfd][j+1];EPOLL_EVENTS[epfd][j]=EPOLL_EVENTS[epfd][j+1];EPOLL_DATA[epfd][j]=EPOLL_DATA[epfd][j+1];}
+     unsafe{EPOLL_FDS[ep_idx][j]=EPOLL_FDS[ep_idx][j+1];EPOLL_IDS[ep_idx][j]=EPOLL_IDS[ep_idx][j+1];EPOLL_EVENTS[ep_idx][j]=EPOLL_EVENTS[ep_idx][j+1];EPOLL_DATA[ep_idx][j]=EPOLL_DATA[ep_idx][j+1];}
     }
-    unsafe{EPOLL_COUNT[epfd]-=1;}
+    unsafe{EPOLL_COUNT[ep_idx]-=1;}
     0
    }else{errno::neg(errno::ENOENT)}
   }
   3=>{ // EPOLL_CTL_MOD
-   if let Some(i)=epoll_find(epfd,fd){
-    let mut ev=[0u8;12];
-    if event_ptr==0{return errno::neg(errno::EFAULT)}
-    if let Err(e)=crate::usercopy::copy_from_user(&mut ev,event_ptr as usize){return errno::neg(e)}
-    let events=u32::from_ne_bytes(ev[0..4].try_into().unwrap());
-    let data=u64::from_ne_bytes(ev[4..12].try_into().unwrap());
-    unsafe{EPOLL_EVENTS[epfd][i]=events;EPOLL_DATA[epfd][i]=data;}
+   if let Some(i)=epoll_find(ep_idx,fd,target_id){
+    unsafe{EPOLL_EVENTS[ep_idx][i]=events;EPOLL_DATA[ep_idx][i]=data;}
     0
    }else{errno::neg(errno::ENOENT)}
   }
   _=>errno::neg(errno::EINVAL)
  }
 }
-fn epoll_revents(events:u32,fd:usize)->u32{
- let id=match fd_id(fd as u64).and_then(crate::fd::kind){Some(x)=>x,_=>return 0};
- let readable=match id{
+fn epoll_revents(events:u32,id:u32)->u32{
+ let kind=match crate::fd::kind(id){Some(x)=>x,_=>return 0};
+ let readable=match kind{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeRead(p)=>crate::pipe::has_data(p),
   crate::fd::OpenKind::Inode(_)=>true,
@@ -2672,7 +2702,7 @@ fn epoll_revents(events:u32,fd:usize)->u32{
   crate::fd::OpenKind::PidFd(pid)=>crate::task::pid_exited(pid),
   _=>false,
  };
- let writable=match id{
+ let writable=match kind{
   crate::fd::OpenKind::Console=>true,
   crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_writable(p),
   crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_writable(sid),
@@ -2680,8 +2710,8 @@ fn epoll_revents(events:u32,fd:usize)->u32{
   crate::fd::OpenKind::EventFd(_,_)=>true,
   _=>false,
  };
- let error=match id{crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_error(p),_=>false};
- let hangup=match id{crate::fd::OpenKind::PipeRead(p)=>crate::pipe::poll_hangup(p),_=>false};
+ let error=match kind{crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_error(p),_=>false};
+ let hangup=match kind{crate::fd::OpenKind::PipeRead(p)=>crate::pipe::poll_hangup(p),_=>false};
  let mut rev=0u32;
  if events&0x1!=0&&readable{rev|=0x1;}
  if events&0x4!=0&&writable{rev|=0x4;}
@@ -2693,17 +2723,17 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
  if maxevents<=0{return errno::neg(errno::EINVAL)}
  let id=match fd_id(epfd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
  if !matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::Epoll)){return errno::neg(errno::EINVAL)}
- let c=unsafe{EPOLL_COUNT[epfd]} as usize;
+ let c=unsafe{EPOLL_COUNT[id as usize]} as usize;
  let mut ready_count=0i64;
  loop{
+   let (registrations,c)=epoll_snapshot(id as usize);
    for i in 0..c{
-    let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
-    let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
-    let rev=epoll_revents(evmask,fd);
+    let (target_id,evmask,data)=registrations[i];
+    let rev=epoll_revents(evmask,target_id);
     if rev==0{continue}
     let mut buf=[0u8;12];
     buf[0..4].copy_from_slice(&rev.to_ne_bytes());
-    buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
+    buf[4..12].copy_from_slice(&data.to_ne_bytes());
     let off=(ready_count as usize)*12;
     if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
     ready_count+=1;
@@ -2716,14 +2746,14 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
     loop{
      let poll_end=core::cmp::min(end,crate::time::ticks_after_ns(1_000_000));
      crate::task::sleep_until(poll_end);
+     let (registrations,c)=epoll_snapshot(id as usize);
      for i in 0..c{
-      let fd=unsafe{EPOLL_FDS[epfd][i]} as usize;
-      let evmask=unsafe{EPOLL_EVENTS[epfd][i]};
-      let rev=epoll_revents(evmask,fd);
+      let (target_id,evmask,data)=registrations[i];
+      let rev=epoll_revents(evmask,target_id);
       if rev==0{continue}
       let mut buf=[0u8;12];
       buf[0..4].copy_from_slice(&rev.to_ne_bytes());
-      buf[4..12].copy_from_slice(&unsafe{EPOLL_DATA[epfd][i]}.to_ne_bytes());
+      buf[4..12].copy_from_slice(&data.to_ne_bytes());
       let off=(ready_count as usize)*12;
       if let Err(e)=crate::usercopy::copy_to_user(events_ptr as usize+off,&buf){return errno::neg(e)}
       ready_count+=1;

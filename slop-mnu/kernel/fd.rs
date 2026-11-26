@@ -3,7 +3,7 @@
 use crate::{errno,sync::SpinLock,vfs};
 /* Linux allows 1024 descriptors per process and a far larger system-wide
    table; the old 32/64 limits made ordinary shells fail with EMFILE. */
-pub const MAX_FDS:usize=1024;const MAX_OPEN:usize=512;
+pub const MAX_FDS:usize=1024;pub const MAX_OPEN:usize=512;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ResourceStats{pub descriptors:usize,pub open_descriptions:usize,pub open_references:usize}
 #[derive(Clone,Copy)]pub enum OpenKind{Console,Inode(vfs::Inode),PipeRead(u8),PipeWrite(u8),Socket(u8),EventFd(u64,u8),Epoll,TimerFd(u64,u64),CharDevice(u64),BlockDevice(u64),Inotify,SignalFd(u64),Netlink,IoUring,PidFd(u32)}
@@ -23,50 +23,103 @@ static mut IOURING_MAP_REFS:[u32;MAX_OPEN]=[0;MAX_OPEN];
 static mut IOURING_CLOSING:[bool;MAX_OPEN]=[false;MAX_OPEN];
 
 const FREE_FD:i32=-1;
-/* The close-on-exec flags are a bitmap: a descriptor table with a thousand
-   entries must still fit in a kernel stack. */
 const CLOSE_WORDS:usize=MAX_FDS/64;
-pub struct FdTable{slots:[i32;MAX_FDS],close_exec:[u64;CLOSE_WORDS]}
+const MAX_FD_TABLES:usize=64;
+const INVALID_FD_TABLE:u16=u16::MAX;
+#[derive(Clone,Copy)]struct FdState{used:bool,refs:u32,slots:[i32;MAX_FDS],close_exec:[u64;CLOSE_WORDS]}
+const EMPTY_FD_STATE:FdState=FdState{used:false,refs:0,slots:[FREE_FD;MAX_FDS],close_exec:[0;CLOSE_WORDS]};
+static FD_TABLES:SpinLock<[FdState;MAX_FD_TABLES]>=SpinLock::new([EMPTY_FD_STATE;MAX_FD_TABLES]);
+pub struct FdTable{id:u16}
 impl FdTable{
- pub fn stdio()->Result<Self,i64>{let mut t=Self{slots:[FREE_FD;MAX_FDS],close_exec:[0;CLOSE_WORDS]};for fd in 0..3{let id=alloc_file(OpenKind::Console)?;t.slots[fd]=id as i32;}Ok(t)}
- pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS{return None}if self.slots[fd]<0{None}else{Some(self.slots[fd]as u32)}}
- fn clear_close(&mut self,fd:usize){self.close_exec[fd/64]&=!(1u64<<(fd%64));}
- fn set_close_bit(&mut self,fd:usize){self.close_exec[fd/64]|=1u64<<(fd%64);}
- fn close_bit(&self,fd:usize)->bool{self.close_exec[fd/64]&(1u64<<(fd%64))!=0}
- pub fn install(&mut self,id:u32)->Result<i32,i64>{self.install_from(0,id)}
- pub fn install_from(&mut self,min:usize,id:u32)->Result<i32,i64>{let fd=(min..MAX_FDS).find(|&i|self.slots[i]<0).ok_or(errno::EMFILE)?;self.slots[fd]=id as i32;self.clear_close(fd);Ok(fd as i32)}
- pub fn install_pair(&mut self,first:u32,second:u32)->Result<(i32,i32),i64>{let a=(0..MAX_FDS).find(|&i|self.slots[i]<0).ok_or(errno::EMFILE)?;self.slots[a]=first as i32;self.clear_close(a);let b=match (a+1..MAX_FDS).find(|&i|self.slots[i]<0){Some(b)=>b,None=>{self.slots[a]=FREE_FD;return Err(errno::EMFILE)}};self.slots[b]=second as i32;self.clear_close(b);Ok((a as i32,b as i32))}
- pub fn replace(&mut self,fd:usize,id:u32)->Result<(),i64>{if fd>=MAX_FDS{return Err(errno::EBADF)}if self.slots[fd]>=0{release_closed(self.slots[fd]as u32)}self.slots[fd]=id as i32;self.clear_close(fd);Ok(())}
-   pub fn close(&mut self,fd:usize)->Result<(),i64>{if fd>=MAX_FDS{return Err(errno::EBADF)}let s=self.slots[fd];if s<0{return Err(errno::EBADF)}self.slots[fd]=FREE_FD;self.clear_close(fd);release_closed(s as u32);Ok(())}
-   pub fn get_close_exec(&self,fd:usize)->Option<bool>{if fd>=MAX_FDS||self.slots[fd]<0{return None}Some(self.close_bit(fd))}
-   pub fn set_close_exec(&mut self,fd:usize,v:bool)->Result<(),i64>{if fd>=MAX_FDS||self.slots[fd]<0{return Err(errno::EBADF)}if v{self.set_close_bit(fd)}else{self.clear_close(fd)}Ok(())}
-   /* Closes every descriptor marked FD_CLOEXEC, as execve must. Sockets need
-      the extra peer teardown that close(2) performs. */
-   pub fn close_on_exec(&mut self)->usize{
-    let mut closed=0;
-    for i in 0..MAX_FDS{
-     if !self.close_bit(i)||self.slots[i]<0{continue}
-     let id=self.slots[i]as u32;
-     self.slots[i]=FREE_FD;self.clear_close(i);
-     /* release_closed frees the description (and its socket, if any) only
-        on the last reference; never close the socket unconditionally, since
-        fork-shared siblings may still hold it. */
-     release_closed(id);
-     closed+=1;
-    }
-    closed
-   }
-   pub fn clone_incref(&self)->Self{let mut t=Self{slots:self.slots,close_exec:self.close_exec};for &s in t.slots.iter(){if s>=0{incref(s as u32)}}t}
-  pub fn descriptor_count(&self)->usize{self.slots.iter().filter(|&&s|s>=0).count()}
-  pub fn open_fds(&self,mut cb:impl FnMut(usize)){for i in 0..MAX_FDS{if self.slots[i]>=0{cb(i)}}}
-  pub fn open_description_count(&self)->usize{
-   let mut ids=[FREE_FD;MAX_FDS];let mut count=0;
-   for &slot in &self.slots{if slot<0||ids[..count].contains(&slot){continue}ids[count]=slot;count+=1;}
-   count
+ fn alloc_empty()->Result<Self,i64>{
+  let mut tables=FD_TABLES.lock();
+  let id=tables.iter().position(|t|!t.used).ok_or(errno::EMFILE)?;
+  tables[id]=FdState{used:true,refs:1,..EMPTY_FD_STATE};
+  Ok(Self{id:id as u16})
+ }
+ pub fn stdio()->Result<Self,i64>{
+  let table=Self::alloc_empty()?;
+  let mut ids=[0u32;3];let mut count=0;
+  for fd in 0..3{
+   match alloc_file(OpenKind::Console){Ok(id)=>{ids[count]=id;count+=1;},Err(e)=>{for &id in &ids[..count]{release(id);}drop(table);return Err(e)}}
   }
-  pub fn close_all(&mut self)->usize{let mut closed=0;for i in 0..MAX_FDS{let s=self.slots[i];if s>=0{release(s as u32);self.slots[i]=FREE_FD;self.clear_close(i);closed+=1}}closed}
+  let mut tables=FD_TABLES.lock();let state=&mut tables[table.id as usize];
+  for fd in 0..3{state.slots[fd]=ids[fd]as i32;}
+  Ok(table)
+ }
+ pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let s=tables[self.id as usize].slots[fd];if s<0{None}else{Some(s as u32)}}
+ fn clear_close(state:&mut FdState,fd:usize){state.close_exec[fd/64]&=!(1u64<<(fd%64));}
+ fn set_close_bit(state:&mut FdState,fd:usize){state.close_exec[fd/64]|=1u64<<(fd%64);}
+ fn close_bit(state:&FdState,fd:usize)->bool{state.close_exec[fd/64]&(1u64<<(fd%64))!=0}
+ pub fn install(&mut self,id:u32)->Result<i32,i64>{self.install_from(0,id)}
+ pub fn install_from(&mut self,min:usize,id:u32)->Result<i32,i64>{
+  let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
+  let fd=(min..MAX_FDS).find(|&i|state.slots[i]<0).ok_or(errno::EMFILE)?;
+  state.slots[fd]=id as i32;Self::clear_close(state,fd);Ok(fd as i32)
+ }
+ pub fn install_pair(&mut self,first:u32,second:u32)->Result<(i32,i32),i64>{
+  let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
+  let a=(0..MAX_FDS).find(|&i|state.slots[i]<0).ok_or(errno::EMFILE)?;
+  let b=match (a+1..MAX_FDS).find(|&i|state.slots[i]<0){Some(v)=>v,None=>return Err(errno::EMFILE)};
+  state.slots[a]=first as i32;state.slots[b]=second as i32;Self::clear_close(state,a);Self::clear_close(state,b);Ok((a as i32,b as i32))
+ }
+ pub fn replace(&mut self,fd:usize,id:u32)->Result<(),i64>{
+  if fd>=MAX_FDS{return Err(errno::EBADF)}
+  let old={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];state.slots[fd]=id as i32;Self::clear_close(state,fd);old};
+  if old>=0{let old=old as u32;release_closed(old);}
+  Ok(())
+ }
+ pub fn close(&mut self,fd:usize)->Result<(),i64>{
+  if fd>=MAX_FDS{return Err(errno::EBADF)}
+  let old={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];if old<0{return Err(errno::EBADF)}state.slots[fd]=FREE_FD;Self::clear_close(state,fd);old as u32};
+  release_closed(old);Ok(())
+ }
+ pub fn get_close_exec(&self,fd:usize)->Option<bool>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let state=&tables[self.id as usize];if state.slots[fd]<0{None}else{Some(Self::close_bit(state,fd))}}
+ pub fn set_close_exec(&mut self,fd:usize,v:bool)->Result<(),i64>{
+  if fd>=MAX_FDS{return Err(errno::EBADF)}
+  let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];if state.slots[fd]<0{return Err(errno::EBADF)}if v{Self::set_close_bit(state,fd)}else{Self::clear_close(state,fd)}Ok(())
+ }
+ pub fn close_on_exec(&mut self)->usize{
+  let mut fds=[0usize;MAX_FDS];let mut ids=[0u32;MAX_FDS];let mut count=0;
+  {let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
+   for i in 0..MAX_FDS{if !Self::close_bit(state,i)||state.slots[i]<0{continue}fds[count]=i;ids[count]=state.slots[i]as u32;count+=1;state.slots[i]=FREE_FD;Self::clear_close(state,i);}}
+  for k in 0..count{release_closed(ids[k]);}
+  count
+ }
+ pub fn clone_incref(&self)->Self{let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];state.refs=state.refs.saturating_add(1);Self{id:self.id}}
+ pub fn clone_fork(&self)->Result<Self,i64>{
+  let out=Self::alloc_empty()?;let mut ids=[0u32;MAX_FDS];let mut count=0;
+  {let mut tables=FD_TABLES.lock();let src=&tables[self.id as usize];let slots=src.slots;let close_exec=src.close_exec;
+   for &slot in &slots{if slot>=0{ids[count]=slot as u32;count+=1;}}
+   let dst=&mut tables[out.id as usize];dst.slots=slots;dst.close_exec=close_exec;}
+  for &id in &ids[..count]{incref(id);}
+  Ok(out)
+ }
+ pub fn descriptor_count(&self)->usize{let tables=FD_TABLES.lock();tables[self.id as usize].slots.iter().filter(|&&s|s>=0).count()}
+ pub fn open_fds(&self,mut cb:impl FnMut(usize)){let tables=FD_TABLES.lock();for i in 0..MAX_FDS{if tables[self.id as usize].slots[i]>=0{cb(i)}}}
+ pub fn open_description_count(&self)->usize{
+  let tables=FD_TABLES.lock();let slots=&tables[self.id as usize].slots;let mut ids=[FREE_FD;MAX_FDS];let mut count=0;
+  for &slot in slots{if slot<0||ids[..count].contains(&slot){continue}ids[count]=slot;count+=1;}count
+ }
+ pub fn close_all(&mut self)->usize{
+  let mut fds=[0usize;MAX_FDS];let mut ids=[0u32;MAX_FDS];let mut count=0;
+  {let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
+   for i in 0..MAX_FDS{if state.slots[i]<0{continue}fds[count]=i;ids[count]=state.slots[i]as u32;count+=1;state.slots[i]=FREE_FD;Self::clear_close(state,i);}}
+  for k in 0..count{release(ids[k]);}
+  count
+ }
 }
-impl Drop for FdTable{fn drop(&mut self){let _=self.close_all();}}
+impl Drop for FdTable{
+ fn drop(&mut self){
+  if self.id==INVALID_FD_TABLE{return}
+  let mut ids=[0u32;MAX_FDS];let mut count=0;
+  let last={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];state.refs=state.refs.saturating_sub(1);if state.refs!=0{false}else{
+   for i in 0..MAX_FDS{if state.slots[i]<0{continue}ids[count]=state.slots[i]as u32;count+=1;state.slots[i]=FREE_FD;Self::clear_close(state,i);}
+   state.used=false;true
+  }};
+  if last{for k in 0..count{release(ids[k]);}}
+ }
+}
 
 pub fn resource_stats()->ResourceStats{
  let t=OPEN.lock();
@@ -84,7 +137,7 @@ pub fn resource_self_test()->bool{
  let clone=table.clone_incref();
  if clone.descriptor_count()!=3||clone.open_description_count()!=3{return false}
  let after_clone=resource_stats();
- if after_clone.open_descriptions!=after_create.open_descriptions||after_clone.open_references!=after_create.open_references+3{return false}
+ if after_clone.open_descriptions!=after_create.open_descriptions||after_clone.open_references!=after_create.open_references{return false}
  drop(clone);
  if resource_stats()!=after_create{return false}
  drop(table);
@@ -106,11 +159,13 @@ pub fn release_closed(id:u32){release_inner(id,true)}
 fn release_inner(id:u32,closed:bool){
  let (kind,last)={let mut t=OPEN.lock();match t.get_mut(id as usize).and_then(Option::as_mut){None=>return,Some(f)=>{f.refs-=1;let last=f.refs==0;let k=f.kind;if last{t[id as usize]=None;}(k,last)}}};
  if closed{if let OpenKind::Inode(n)=kind{crate::record_lock::on_close(crate::task::current_pid(),n.ino);}}
- if !last{return}
- crate::flock::release(id);crate::record_lock::release_ofd(id);
- match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
-  OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
-  _=>{}}
+  if !last{return}
+  crate::linux_abi::epoll_remove_id(id);
+  crate::flock::release(id);crate::record_lock::release_ofd(id);
+  match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
+   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
+   OpenKind::Epoll=>crate::linux_abi::epoll_destroy(id as usize),
+   _=>{}}
 }
 pub fn kind(id:u32)->Option<OpenKind>{OPEN.lock()[id as usize].map(|f|f.kind)}
 /* True when any open file description refers to the given inode number.

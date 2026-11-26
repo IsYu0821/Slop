@@ -422,7 +422,7 @@ pub fn spawn_user(loaded:crate::exec_runtime::Loaded)->Result<u32,i64>{
 pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame,child_set_tid:u64)->Result<u32,i64>{
  let c=cpu();
  let child_cr3=child.cr3;
- let (ppid,pgid,sid,fs_base)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid,s.tasks[me].fs_base)}};
+ let (ppid,pgid,sid,fs_base)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0,0)}else{(s.tasks[me].tgid,s.tasks[me].pgid,s.tasks[me].sid,s.tasks[me].fs_base)}};
  let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{child.abandon();return Err(e)}};
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
   FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
@@ -430,7 +430,7 @@ pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFram
  poke_idle(c);Ok(pid)
 }
 pub fn fork_process(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64)->Result<u32,i64>{fork_process_with_tids(frame,flags,0,0)}
-pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3)){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}spawn_fork(child,frame,child_set_tid)}
+pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3,false)){Some(Ok(v))=>v,Some(Err(e))=>{let _=crate::memory::free_frame(child_cr3);return Err(e)},None=>{let _=crate::memory::free_frame(child_cr3);return Err(crate::errno::ESRCH)}};child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}spawn_fork(child,frame,child_set_tid)}
 extern "sysv64" fn user_thread_trampoline()->!{
  let c=cpu();
  let slot=SCHED.lock().cpu_current[c];let loaded=USER_STARTS.lock()[slot].take().unwrap();
@@ -442,15 +442,15 @@ extern "sysv64" fn user_thread_trampoline()->!{
    table, runs on the caller-provided stack with the given TLS base. */
 pub fn spawn_thread(frame:crate::arch::x86_64::syscall::UserFrame,child_stack:u64,tls:u64,ctid:u64,ptid:u64,ns_flags:u64)->Result<u32,i64>{
   const CLONE_PARENT_SETTID:u64=0x100000;const CLONE_CHILD_CLEARTID:u64=0x200000;const CLONE_CHILD_SETTID:u64=0x1000000;
-  let mut child=match with_current_process(|p|p.fork_child(p.cr3)){
+  let mut child=match with_current_process(|p|p.fork_child(p.cr3,true)){
    Some(Ok(child))=>child,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};
    child.pending=0;child.sigframe=0;child.clear_child_tid=if ns_flags&CLONE_CHILD_CLEARTID!=0{ctid}else{0};
   let cr3=child.cr3;
   if let Err(e)=apply_ns_flags(&mut child,ns_flags){return Err(e)}
   let mut frame=frame;frame.rsp=child_stack;
  let c=cpu();
- let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{child.abandon();return Err(e)}};
- let (tgid,ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(pid,0,0,0)}else{let m=&s.tasks[me];(m.tgid,m.pid,m.pgid,m.sid)}};
+ let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{drop(child);return Err(e)}};
+ let (tgid,ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(pid,0,0,0)}else{let m=&s.tasks[me];(m.tgid,m.tgid,m.pgid,m.sid)}};
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
   publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:tls,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:true,user_rsp:child_stack,pinned:PIN_ANY},0);
@@ -760,11 +760,12 @@ pub fn store_sigchld(parent:u32, code:i32, child:u32, uid:u32, status:i32){
 }
 fn wake_parent_for_wait(ppid:u32){
  let c=cpu();
- let w={let mut s=SCHED.lock();
- if let Some(t)=s.tasks.iter_mut().find(|t|t.pid==ppid&&t.state!=State::Unused&&t.state!=State::Zombie){
-  if t.state==State::Sleeping{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);}else if t.state!=State::Stopped{t.wake_pending=true}
-  true
- }else{false}};
+ let w={let mut s=SCHED.lock();let mut woke=false;
+  for t in &mut s.tasks{
+   if t.tgid!=ppid||t.state==State::Unused||t.state==State::Zombie{continue}
+   if t.state==State::Sleeping{t.state=State::Runnable;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);woke=true}else if t.state!=State::Stopped{t.wake_pending=true;woke=true}
+  }
+  woke};
  if w{kick_others();poke_idle(c)}
 }
 /* A stop signal the current task has not acted on yet. SIGSTOP always
@@ -1135,15 +1136,7 @@ fn clear_child_tid_current(){
 pub fn exit(code:i32)->!{
  let is_thread={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{crate::arch::halt()}s.tasks[m].is_thread};
  if is_thread{
-  /* Threads share the address space: clear the child TID and wake any
-     joiner, then leave the image intact. The thread's own file-descriptor
-     references must still be dropped (each table is a private clone holding
-     increfs): otherwise the descriptions -- pipes especially -- stay open
-     after the whole thread group is gone and readers never see EOF. The
-     leader's references keep everything alive while it runs, so this only
-     releases, never prematurely closes. */
-   clear_child_tid_current();
-   with_current_process(|proc|proc.fds.close_all());
+  clear_child_tid_current();
   robust_exit();
   crate::println!("thread {} exited {}",current_pid(),code);
   finish(code,0);
@@ -1369,7 +1362,7 @@ fn encode_status(t:Task)->i32{if t.term_signal!=0{t.term_signal as i32}else{(t.e
 fn encode_stopped(sig:u8)->i32{((sig as i32)<<8)|0x7f}
 pub fn reap_child(pid_sel:i64,nohang:bool)->Result<WaitOutcome,i64>{reap_child_opts(pid_sel,nohang,false,false)}
 pub fn reap_child_opts(pid_sel:i64,nohang:bool,untraced:bool,continued:bool)->Result<WaitOutcome,i64>{
- let me=current_pid();let(pslot,my_pgid)={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return Err(crate::errno::ECHILD)}(m,s.tasks[m].pgid)};
+ let me=current_tgid();let(pslot,my_pgid)={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return Err(crate::errno::ECHILD)}(m,s.tasks[m].pgid)};
  let matches=|t:&Task|t.ppid==me&&(pid_sel==-1||(pid_sel==0&&t.pgid==my_pgid)||(pid_sel>0&&t.pid==pid_sel as u32)||(pid_sel< -1&&t.pgid==(-pid_sel) as u32));
  let mut s=SCHED.lock();
  if let Some(slot)=s.tasks.iter().position(|t|t.state==State::Zombie&&matches(t)){let t=s.tasks[slot];s.tasks[slot]=EMPTY;TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);drop(s);KERNEL_ENTRIES.lock()[slot]=None;USER_STARTS.lock()[slot]=None;FORK_RESUMES.lock()[slot]=None;let(utime,stime)={let mut procs=PROCS.lock();let times=procs[slot].take().map(|p|(p.utime_ns.saturating_add(p.cutime_ns),p.stime_ns.saturating_add(p.cstime_ns))).unwrap_or((0,0));if !t.is_thread{if let Some(pp)=procs[pslot].as_mut(){pp.cutime_ns=pp.cutime_ns.saturating_add(times.0);pp.cstime_ns=pp.cstime_ns.saturating_add(times.1);}}times};return Ok(WaitOutcome::Reaped(t.pid,encode_status(t),utime,stime))}
