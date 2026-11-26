@@ -170,7 +170,7 @@ fn release_inner(id:u32,closed:bool){
   crate::linux_abi::epoll_remove_id(id);
   crate::flock::release(id);crate::record_lock::release_ofd(id);
   match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
-   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
+   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino)&&!any_open_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
    OpenKind::Epoll=>crate::linux_abi::epoll_destroy(id as usize),
    _=>{}}
 }

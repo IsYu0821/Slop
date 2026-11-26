@@ -958,6 +958,9 @@ fn lookup_inum(rel: &str) -> Result<u32, i64> {
     }
     Ok(lookup(rel)?.rdev as u32)
 }
+fn ensure_absent(rel:&str)->Result<(),i64>{
+ match lookup_inum(rel){Ok(_)=>Err(errno::EEXIST),Err(e)if e==errno::ENOENT=>Ok(()),Err(e)=>Err(e)}
+}
 /* Inode allocator: first free bit in an inode bitmap with room. */
 fn alloc_inode(sb: &Super, is_dir: bool) -> Result<u32, i64> {
     let ngroups = groups_count(sb);
@@ -1134,9 +1137,9 @@ fn dir_insert(dir_inum: u32, name: &[u8], child: u32, ftype: u8) -> Result<(), i
     /* Append a new directory block (single spanning entry). */
     let pblk = alloc_block(&sb)?;
     let zero = [0u8; 4096];
-    write_block(pblk, bs, &zero[..bs.min(4096)])?;
+    if write_block(pblk, bs, &zero[..bs.min(4096)]).is_err(){let _=free_block(&sb,pblk);return Err(errno::EIO)}
     let lb = nblocks as u32;
-    extent_append(&sb, &mut dir, lb, pblk)?;
+    if extent_append(&sb, &mut dir, lb, pblk).is_err(){let _=free_block(&sb,pblk);return Err(errno::ENOSPC)}
     dir.i_blocks_lo = dir.i_blocks_lo.saturating_add((bs / 512) as u32);
     let new_size = ((nblocks + 1) * bs) as u64;
     dir.i_size_lo = new_size as u32;
@@ -1232,6 +1235,7 @@ pub fn create_file(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     }
     let (dir_rel, name) = split_parent(path)?;
     let dir_inum = lookup_inum(dir_rel)?;
+    ensure_absent(path)?;
     let sb = superblock()?;
     let inum = alloc_inode(&sb, false)?;
     let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
@@ -1271,10 +1275,12 @@ pub fn create_file(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
    extent-mapped body like regular files. */
 pub fn symlink_path(path:&str,target:&str)->Result<crate::vfs::Inode,i64>{
  if !ready(){return Err(errno::ENODEV)}
- let t=target.as_bytes();
- if t.len()>4095{return Err(errno::ENAMETOOLONG)}
- let (dir_rel,name)=split_parent(path)?;
- let dir_inum=lookup_inum(dir_rel)?;
+    let t=target.as_bytes();
+    if t.is_empty(){return Err(errno::ENOENT)}
+    if t.len()>4095{return Err(errno::ENAMETOOLONG)}
+    let (dir_rel,name)=split_parent(path)?;
+    let dir_inum=lookup_inum(dir_rel)?;
+    ensure_absent(path)?;
  let sb=superblock()?;
  let inum=alloc_inode(&sb,false)?;
  let tm=(crate::time::realtime_ns()/1_000_000_000)as u32;
@@ -1288,7 +1294,7 @@ pub fn symlink_path(path:&str,target:&str)->Result<crate::vfs::Inode,i64>{
  inode.i_links_count=1;inode.i_blocks_lo=0;inode.i_flags=0;
  for w in inode.i_block.iter_mut(){*w=0;}
  let mut slow=false;
- if t.len()<=60{
+  if t.len()<60{
   let raw=unsafe{core::slice::from_raw_parts_mut(inode.i_block.as_mut_ptr() as *mut u8,60)};
   raw[..t.len()].copy_from_slice(t);
   write_inode(&sb,inum,&inode)?;
@@ -1329,6 +1335,7 @@ pub fn link_path(old:&str,new:&str)->Result<crate::vfs::Inode,i64>{    if !ready
     let inum=lookup_inum(old)?;
     let (dir_rel,name)=split_parent(new)?;
     let dir_inum=lookup_inum(dir_rel)?;
+    ensure_absent(new)?;
     let sb=superblock()?;
     let mut inode=read_inode(&sb,inum)?;
     if inode.i_mode&0o170000==0o040000{return Err(errno::EPERM)}
@@ -1405,6 +1412,7 @@ pub fn mkdir_path(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     }
     let (dir_rel, name) = split_parent(path)?;
     let dir_inum = lookup_inum(dir_rel)?;
+    ensure_absent(path)?;
     let sb = superblock()?;
     let bs = block_size(&sb);
     let inum = alloc_inode(&sb, true)?;
@@ -1440,11 +1448,16 @@ pub fn mkdir_path(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
         },
     };
     if extent_append(&sb, &mut inode, 0, pblk).is_err() {
+        let _=free_block(&sb,pblk);
         let _ = free_inode(&superblock()?, inum, true);
         return Err(errno::ENOSPC);
     }
     inode.i_blocks_lo = (bs / 512) as u32;
-    write_inode(&sb, inum, &inode)?;
+    if write_inode(&sb, inum, &inode).is_err(){
+        let _=free_block(&sb,pblk);
+        let _=free_inode(&superblock()?,inum,true);
+        return Err(errno::EIO)
+    }
     let mut block = [0u8; 4096];
     /* "." entry (rec_len sized to leave room for ".."). */
     let dot_len = dir_entry_len(1);
@@ -1460,8 +1473,13 @@ pub fn mkdir_path(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     block[off2 + 6] = 2;
     block[off2 + 7] = 2;
     block[off2 + 8..off2 + 10].copy_from_slice(b"..");
-    write_block(pblk, bs, &block)?;
+    if write_block(pblk, bs, &block).is_err(){
+        let _=free_block(&sb,pblk);
+        let _=free_inode(&superblock()?,inum,true);
+        return Err(errno::EIO)
+    }
     if let Err(e) = dir_insert(dir_inum, name.as_bytes(), inum, 2) {
+        let _=free_block(&sb,pblk);
         let _ = free_inode(&superblock()?, inum, true);
         return Err(e);
     }

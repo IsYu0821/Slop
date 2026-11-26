@@ -31,6 +31,26 @@ int main(void) {
     printf("ext4m: mount\n");
     if (mount("vda", "/mntw", "ext4", 0, NULL) != 0) { printf("ext4m: mount failed\n"); return 1; }
     {
+        char target60[61], target61[62], readback[128];
+        memset(target60, 'a', 60); target60[60] = 0;
+        memset(target61, 'b', 61); target61[61] = 0;
+        if (symlink("", "/mntw/xdiag4/empty-link") != -1 || errno != ENOENT) {
+            printf("ext4m: empty symlink errno=%d\n", errno); return 1;
+        }
+        if (symlink(target60, "/mntw/xdiag4/link60") || symlink(target61, "/mntw/xdiag4/link61") ||
+            readlink("/mntw/xdiag4/link60", readback, sizeof(readback)) != 60 ||
+            memcmp(readback, target60, 60) != 0 ||
+            readlink("/mntw/xdiag4/link61", readback, sizeof(readback)) != 61 ||
+            memcmp(readback, target61, 61) != 0 ||
+            unlink("/mntw/xdiag4/link60") || unlink("/mntw/xdiag4/link61")) {
+            printf("ext4m: symlink boundary failed\n"); return 1;
+        }
+        if (mkdir("/mntw/xdiag4/sub2", 0755) != 0 ||
+            mkdir("/mntw/xdiag4/sub2", 0755) != -1 || errno != EEXIST) {
+            printf("ext4m: duplicate mkdir errno=%d\n", errno); return 1;
+        }
+    }
+    {
         const char *meta = "/mntw/xdiag4/meta.txt";
         struct stat st = {0};
         if (stat(meta, &st) || st.st_uid != 123 || st.st_gid != 456 ||
@@ -151,12 +171,12 @@ int main(void) {
     close(fd);
     if (t != 3000 || memcmp(r, w, 3000)) { printf("ext4m: link read mismatch %d\n", t); return 1; }
     /* mkdir + create inside + rename + unlink */
-    if (mkdir("/mntw/xdiag4/sub2", 0755) != 0) { printf("ext4m: mkdir failed\n"); return 1; }
-    fd = open("/mntw/xdiag4/sub2/inner.txt", O_CREAT|O_RDWR, 0644);
+    if (mkdir("/mntw/xdiag4/rename-sub", 0755) != 0) { printf("ext4m: rename mkdir failed\n"); return 1; }
+    fd = open("/mntw/xdiag4/rename-sub/inner.txt", O_CREAT|O_RDWR, 0644);
     if (fd < 0) { printf("ext4m: create inner failed\n"); return 1; }
     if (write(fd, "inner-data", 10) != 10) { printf("ext4m: write inner failed\n"); close(fd); return 1; }
     close(fd);
-    if (rename("/mntw/xdiag4/sub2/inner.txt", "/mntw/xdiag4/renamed.txt") != 0) { printf("ext4m: rename failed\n"); return 1; }
+    if (rename("/mntw/xdiag4/rename-sub/inner.txt", "/mntw/xdiag4/renamed.txt") != 0) { printf("ext4m: rename failed\n"); return 1; }
     fd = open("/mntw/xdiag4/renamed.txt", O_RDONLY);
     if (fd < 0) { printf("ext4m: open renamed failed\n"); return 1; }
     char rb[16] = {0};
@@ -201,7 +221,34 @@ int main(void) {
     if (fd < 0 || read(fd, r, 100) != 100 || memcmp(r, w, 100)) { printf("ext4m: surviving link data bad\n"); if(fd>=0)close(fd); return 1; }
     close(fd);
     if (unlink("/mntw/xdiag4/newfile.link") != 0) { printf("ext4m: unlink link failed\n"); return 1; }
-    if (rmdir("/mntw/xdiag4/sub2") != 0) { printf("ext4m: rmdir failed\n"); return 1; }
+    {
+        const char *life = "/mntw/xdiag4/lifetime.bin";
+        fd = open(life, O_CREAT|O_RDWR, 0600);
+        if (fd < 0 || write(fd, "before-unlink", 13) != 13) { printf("ext4m: lifetime create failed\n"); return 1; }
+        int alias = open(life, O_RDONLY);
+        if (alias < 0 || unlink(life) || stat(life, &st) == 0) { printf("ext4m: lifetime unlink failed\n"); return 1; }
+        if (lseek(fd, 0, SEEK_SET) || read(fd, rb, 13) != 13 || memcmp(rb, "before-unlink", 13) ||
+            write(fd, "-after", 6) != 6 || lseek(alias, 0, SEEK_SET) || read(alias, rb, 13) != 13 ||
+            memcmp(rb, "before-unlink", 13)) { printf("ext4m: open-unlink io failed\n"); return 1; }
+        close(alias);
+        if (fstat(fd, &st) || st.st_nlink != 0 || st.st_size != 19) { printf("ext4m: orphan fstat bad\n"); return 1; }
+        close(fd);
+    }
+    {
+        pid_t child = fork();
+        if (child == 0) {
+            const char *path = "/mntw/xdiag4/exit-orphan.bin";
+            int fd = open(path, O_CREAT|O_RDWR, 0600);
+            if (fd < 0 || write(fd, "orphan", 6) != 6 || unlink(path)) _exit(2);
+            _exit(0);
+        }
+        int status;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+            printf("ext4m: process-exit orphan failed\n"); return 1;
+        }
+    }
+    if (rmdir("/mntw/xdiag4/rename-sub") != 0) { printf("ext4m: rmdir failed\n"); return 1; }
+    if (rmdir("/mntw/xdiag4/sub2") != 0) { printf("ext4m: duplicate mkdir cleanup failed\n"); return 1; }
     /* verify gone */
     if (open("/mntw/xdiag4/newfile.bin", O_RDONLY) >= 0) { printf("ext4m: newfile still exists\n"); return 1; }
     if (open("/mntw/xdiag4/newfile.link", O_RDONLY) >= 0) { printf("ext4m: link still exists\n"); return 1; }
