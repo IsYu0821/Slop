@@ -315,6 +315,28 @@ int main(int argc, char **argv) {
     close(pt_shared_pipe[0]);
     printf("DIFF_SHARED_FD_OK\n");
 
+    mode_t saved_umask=umask(0027);
+    int mode_fd=openat(AT_FDCWD,"/tmp/diff-mode",O_WRONLY|O_CREAT|O_EXCL,0666);
+    if(mode_fd<0){umask(saved_umask);return fail("openat mode");}
+    if(fstat(mode_fd,&st)!=0||(st.st_mode&0777)!=0640){umask(saved_umask);return fail("openat umask mode");}
+    if(write(mode_fd,"rw",2)!=2){umask(saved_umask);return fail("write fd write");}
+    close(mode_fd);umask(saved_umask);
+    int ro_fd=open("/tmp/diff-mode",O_RDONLY);
+    if(ro_fd<0)return fail("open readonly");
+    errno=0;
+    if(write(ro_fd,"x",1)!=-1||errno!=EBADF)return fail("readonly write EBADF");
+    errno=0;
+    if(pwrite(ro_fd,"x",1,0)!=-1||errno!=EBADF)return fail("readonly pwrite EBADF");
+    if((fcntl(ro_fd,F_GETFL)&O_ACCMODE)!=O_RDONLY)return fail("F_GETFL access");
+    close(ro_fd);
+    int wo_fd=open("/tmp/diff-mode",O_WRONLY);
+    if(wo_fd<0)return fail("open writeonly");
+    errno=0;
+    if(read(wo_fd,buf,1)!=-1||errno!=EBADF)return fail("writeonly read EBADF");
+    close(wo_fd);
+    unlink("/tmp/diff-mode");
+    printf("DIFF_FD_ACCESS_OK\n");
+
     /* Memory APIs. */
     void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return fail("mmap");

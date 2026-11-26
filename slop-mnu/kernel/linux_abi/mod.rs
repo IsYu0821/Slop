@@ -42,7 +42,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::SYMLINK=>sys_symlink(a[0],a[1]), nr::LINK=>sys_link(a[0],a[1]),
     nr::SYMLINKAT=>sys_symlinkat(a[0],a[1] as i64,a[2]), nr::LINKAT=>sys_linkat((a[0] as u32 as i32) as i64,a[1],a[2] as i64,a[3],a[4]),
     nr::FSTAT=>sys_fstat(a[0],a[1]), nr::LSEEK=>sys_lseek(a[0],a[1] as i64,a[2]),
-    nr::OPENAT=>sys_openat((a[0] as u32 as i32) as i64,a[1],a[2]), nr::NEWFSTATAT=>sys_newfstatat((a[0] as u32 as i32) as i64,a[1],a[2],a[3]),
+    nr::OPENAT=>sys_openat((a[0] as u32 as i32) as i64,a[1],a[2],a[3]), nr::NEWFSTATAT=>sys_newfstatat((a[0] as u32 as i32) as i64,a[1],a[2],a[3]),
     nr::MMAP=>{crate::slop_stats::mmap_call();mmap_dispatch(a)},
     nr::MPROTECT=>proc_vm_unit(|p|p.mprotect(a[0] as usize,a[1] as usize,a[2])),
     nr::MUNMAP=>{crate::slop_stats::munmap_call();proc_vm_unit(|p|p.munmap(a[0] as usize,a[1] as usize))}, nr::BRK=>{crate::slop_stats::brk_call();proc_vm_u64(|p|Ok(p.brk(a[0])))},
@@ -531,7 +531,7 @@ fn sys_fcntl(fd:usize,cmd:u64,arg:u64)->i64{
   0=>fd_result(crate::fd::dup_from(fd,arg as usize)), // F_DUPFD
   1=>match crate::task::with_current_process(|p|p.fds.get_close_exec(fd)){Some(Some(v))=>if v{1}else{0},_=>errno::neg(errno::EBADF)}, // F_GETFD
   2=>match crate::task::with_current_process(|p|p.fds.set_close_exec(fd,arg&1!=0)){Some(Ok(()))=>0,Some(Err(e))=>errno::neg(e),None=>errno::neg(errno::EBADF)}, // F_SETFD
-  3=>match fd_id(fd as u64){Some(id)=>i64::from(O_ACCMODE|crate::fd::flags(id)),None=>errno::neg(errno::EBADF)}, // F_GETFL
+  3=>match fd_id(fd as u64){Some(id)=>i64::from(crate::fd::access_mode(id).unwrap_or(0)|crate::fd::flags(id)),None=>errno::neg(errno::EBADF)}, // F_GETFL
   4=>match fd_id(fd as u64){
    Some(id)=>{
     let a=(arg as u32)&(crate::fd::O_APPEND|crate::fd::O_NONBLOCK);
@@ -553,11 +553,11 @@ fn sys_fcntl(fd:usize,cmd:u64,arg:u64)->i64{
  }
 }
 fn copy_path<'a>(ptr:u64,out:&'a mut[u8])->Result<&'a str,i64>{for i in 0..out.len(){crate::usercopy::copy_from_user(&mut out[i..i+1],ptr as usize+i)?;if out[i]==0{return core::str::from_utf8(&out[..i]).map_err(|_|errno::EINVAL)}}Err(errno::ENAMETOOLONG)}
-fn sys_openat(dirfd:i64,path:u64,flags:u64)->i64{
+fn sys_openat(dirfd:i64,path:u64,flags:u64,mode:u64)->i64{
  const AT_FDCWD:i64=-100; if flags&!0o37777777!=0{return errno::neg(errno::EINVAL)}
  let (out,n)=match at_resolve(dirfd,path,true){Ok(v)=>v,Err(e)=>return e};
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
- open_common(p,flags,0o644)
+  open_common(p,flags,mode)
 }
 fn sys_newfstatat(dirfd:i64,path:u64,ptr:u64,flags:u64)->i64{
  const AT_FDCWD:i64=-100;const AT_EMPTY_PATH:u64=0x1000;const AT_SYMLINK_NOFOLLOW:u64=0x100;const AT_NO_AUTOMOUNT:u64=0x800;
@@ -1972,10 +1972,14 @@ fn open_common(p:&str,flags:u64,mode:u64)->i64{
  let mut status=0u32;
  if flags&O_APPEND!=0{status|=crate::fd::O_APPEND}
  if flags&O_NONBLOCK!=0{status|=crate::fd::O_NONBLOCK}
- let opened=if flags&O_CREAT!=0{crate::fd::create_open_flags(p,if mode==0{0o644}else{mode as u32},status)}else{crate::fd::open_flags(p,status)};
- match opened{
-  Ok(fd)=>{
-   if flags&0o1000!=0{let _=crate::vfs::truncate_path(p,0);}
+  let access=(flags&0o3)as u32;
+  let create_mode={let umask=crate::task::with_current_process(|p|p.umask).unwrap_or(0);(mode as u32&0o7777)&!umask};
+  let opened=if flags&O_CREAT!=0{crate::fd::create_open_flags_access(p,create_mode,status,access)}else{crate::fd::open_flags_access(p,status,access)};
+  match opened{
+   Ok(fd)=>{
+    if flags&O_TRUNC!=0{
+     if let Err(e)=crate::vfs::truncate_path(p,0){let _=crate::fd::close(fd as usize);return errno::neg(e)}
+    }
    if flags&O_CLOEXEC!=0{let _=crate::task::with_current_process(|proc|proc.fds.set_close_exec(fd as usize,true));}
    fd as i64
   }
@@ -1987,7 +1991,7 @@ fn sys_open(path_ptr:u64,flags:u64,mode:u64)->i64{
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  open_common(p,flags,mode)
 }
-fn sys_creat(path_ptr:u64,mode:u64)->i64{sys_open(path_ptr,0o100|0o1,if mode==0{0o644}else{mode})}
+fn sys_creat(path_ptr:u64,mode:u64)->i64{sys_open(path_ptr,0o100|0o1,mode)}
 fn sys_fsync(fd:usize)->i64{
  /* Real fsync (not a no-op): validate the descriptor, then flush volatile
     device caches to stable storage. All filesystem writes in this kernel

@@ -9,9 +9,13 @@ pub struct ResourceStats{pub descriptors:usize,pub open_descriptions:usize,pub o
 #[derive(Clone,Copy)]pub enum OpenKind{Console,Inode(vfs::Inode),PipeRead(u8),PipeWrite(u8),Socket(u8),EventFd(u64,u8),Epoll,TimerFd(u64,u64),CharDevice(u64),BlockDevice(u64),Inotify,SignalFd(u64),Netlink,IoUring,PidFd(u32)}
 pub const O_APPEND:u32=0o2000;
 pub const O_NONBLOCK:u32=0o4000;
+pub const O_RDONLY:u32=0;
+pub const O_WRONLY:u32=1;
+pub const O_RDWR:u32=2;
+pub const O_ACCMODE:u32=3;
 const STATUS_MASK:u32=O_APPEND|O_NONBLOCK;
 const FD_CLOEXEC:u8=1;
-#[derive(Clone,Copy)]struct OpenFile{refs:u32,offset:u64,flags:u32,kind:OpenKind}
+#[derive(Clone,Copy)]struct OpenFile{refs:u32,offset:u64,flags:u32,access:u32,kind:OpenKind}
 static OPEN:SpinLock<[Option<OpenFile>;MAX_OPEN]>=SpinLock::new([const{None};MAX_OPEN]);
 static mut IOURING_SQ_RING:[u64;MAX_OPEN]=[0;MAX_OPEN];
 static mut IOURING_CQ_RING:[u64;MAX_OPEN]=[0;MAX_OPEN];
@@ -145,12 +149,15 @@ pub fn resource_self_test()->bool{
 }
 
 pub fn alloc_file(kind:OpenKind)->Result<u32,i64>{alloc_file_flags(kind,0)}
-pub fn alloc_file_flags(kind:OpenKind,flags:u32)->Result<u32,i64>{
+fn default_access(kind:OpenKind)->u32{match kind{OpenKind::PipeRead(_)|OpenKind::SignalFd(_)|OpenKind::TimerFd(_,_)|OpenKind::PidFd(_)|OpenKind::Epoll|OpenKind::Inotify=>O_RDONLY,OpenKind::PipeWrite(_)=>O_WRONLY,_=>O_RDWR}}
+pub fn alloc_file_flags(kind:OpenKind,flags:u32)->Result<u32,i64>{alloc_file_access(kind,flags,default_access(kind))}
+pub fn alloc_file_access(kind:OpenKind,flags:u32,access:u32)->Result<u32,i64>{
  let mut t=OPEN.lock();let id=t.iter().enumerate().position(|(i,s)|s.is_none()&&!unsafe{IOURING_CLOSING[i]}).ok_or(errno::EMFILE)?;
- t[id]=Some(OpenFile{refs:1,offset:0,flags:flags&STATUS_MASK,kind});drop(t);
+ t[id]=Some(OpenFile{refs:1,offset:0,flags:flags&STATUS_MASK,access:access&O_ACCMODE,kind});drop(t);
  match kind{OpenKind::PipeRead(p)=>crate::pipe::add_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::add_writer(p),_=>{}}
  Ok(id as u32)
 }
+pub fn access_mode(id:u32)->Option<u32>{OPEN.lock()[id as usize].map(|f|f.access)}
 pub fn incref(id:u32){if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.refs+=1}}
 pub fn release(id:u32){release_inner(id,false)}
 /* A real close(2): drops the process's POSIX record locks on the inode even
@@ -259,6 +266,7 @@ pub fn offset_get(id:u32)->u64{OPEN.lock()[id as usize].map(|f|f.offset).unwrap_
 /* Positional variants used by pread64/pwrite64; they ignore the file offset. */
 pub fn read_at(id:u32,off:u64,dst:&mut[u8])->Result<usize,i64>{
  let f=OPEN.lock()[id as usize].ok_or(errno::EBADF)?;
+ if f.access==O_WRONLY{return Err(errno::EBADF)}
  match f.kind{
   OpenKind::Inode(n)=>vfs::read_off(n,off,dst),
   OpenKind::PipeRead(p)=>crate::pipe::read(p,dst,f.flags&O_NONBLOCK!=0),
@@ -268,6 +276,7 @@ pub fn read_at(id:u32,off:u64,dst:&mut[u8])->Result<usize,i64>{
 }
 pub fn write_at(id:u32,off:u64,src:&[u8])->Result<usize,i64>{
  let f=OPEN.lock()[id as usize].ok_or(errno::EBADF)?;
+ if f.access==O_RDONLY{return Err(errno::EBADF)}
  match f.kind{
   OpenKind::Inode(n)=>vfs::write_off(n,off,src),
   OpenKind::PipeWrite(p)=>crate::pipe::write(p,src,f.flags&O_NONBLOCK!=0),
@@ -277,11 +286,13 @@ pub fn write_at(id:u32,off:u64,src:&[u8])->Result<usize,i64>{
 }
 pub fn offset_set(id:u32,v:u64){if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset=v}}
 
-pub fn open(path:&str)->Result<i32,i64>{open_flags(path,0)}
-pub fn open_flags(path:&str,status:u32)->Result<i32,i64>{let inode=vfs::lookup(path)?;let kind=if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)};let id=alloc_file_flags(kind,status)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
+pub fn open(path:&str)->Result<i32,i64>{open_flags_access(path,0,O_RDWR)}
+pub fn open_flags(path:&str,status:u32)->Result<i32,i64>{open_flags_access(path,status,O_RDWR)}
+pub fn open_flags_access(path:&str,status:u32,access:u32)->Result<i32,i64>{let inode=vfs::lookup(path)?;let kind=if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)};let id=alloc_file_access(kind,status,access)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
 /* O_CREAT path: creates the node when missing, then opens it. */
-pub fn create_open(path:&str,mode:u32)->Result<i32,i64>{create_open_flags(path,mode,0)}
-pub fn create_open_flags(path:&str,mode:u32,status:u32)->Result<i32,i64>{let inode=match vfs::lookup(path){Ok(n)=>n,Err(_)=>vfs::create(path,mode)?};let id=alloc_file_flags(if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)},status)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
+pub fn create_open(path:&str,mode:u32)->Result<i32,i64>{create_open_flags_access(path,mode,0,O_WRONLY)}
+pub fn create_open_flags(path:&str,mode:u32,status:u32)->Result<i32,i64>{create_open_flags_access(path,mode,status,O_WRONLY)}
+pub fn create_open_flags_access(path:&str,mode:u32,status:u32,access:u32)->Result<i32,i64>{let inode=match vfs::lookup(path){Ok(n)=>n,Err(_)=>vfs::create(path,mode)?};let id=alloc_file_access(if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)},status,access)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
 pub fn close(fd:usize)->Result<(),i64>{
  /* The descriptor-table close drops one reference; the socket itself is
     freed only when its last reference goes away (via the saved kind).
@@ -291,7 +302,8 @@ pub fn close(fd:usize)->Result<(),i64>{
  Ok(())
 }
 pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
- let(kind,offset,flags)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset,f.flags)};
+ let(kind,offset,flags,access)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset,f.flags,f.access)};
+ if access==O_WRONLY{return Err(errno::EBADF)}
  let nonblock=flags&O_NONBLOCK!=0;
  match kind{
   OpenKind::Console=>Ok(0),
@@ -370,7 +382,8 @@ pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
  }
 }
 pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
- let(kind,offset,flags)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset,f.flags)};
+ let(kind,offset,flags,access)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset,f.flags,f.access)};
+ if access==O_RDONLY{return Err(errno::EBADF)}
  let nonblock=flags&O_NONBLOCK!=0;
  match kind{
   OpenKind::Console=>{crate::console::write_bytes(src);Ok(src.len())},
@@ -426,8 +439,8 @@ pub fn pipe2(flags:u64)->Result<(i32,i32),i64>{
  if flags&!(O_CLOEXEC|O_NONBLOCK)!=0{return Err(errno::EINVAL)}
  let status=if flags&O_NONBLOCK!=0{self::O_NONBLOCK}else{0};
  let p=crate::pipe::alloc()?;
- let r=alloc_file_flags(OpenKind::PipeRead(p),status)?;
- let w=match alloc_file_flags(OpenKind::PipeWrite(p),status){Ok(v)=>v,Err(e)=>{release(r);return Err(e)}};
+ let r=alloc_file_access(OpenKind::PipeRead(p),status,O_RDONLY)?;
+ let w=match alloc_file_access(OpenKind::PipeWrite(p),status,O_WRONLY){Ok(v)=>v,Err(e)=>{release(r);return Err(e)}};
  let installed=crate::task::with_current_process(|proc|{let pair=proc.fds.install_pair(r,w)?;if flags&O_CLOEXEC!=0{let _=proc.fds.set_close_exec(pair.0 as usize,true);let _=proc.fds.set_close_exec(pair.1 as usize,true);}Ok(pair)});
  match installed{Some(Ok(pair))=>Ok(pair),Some(Err(e))=>{release(r);release(w);Err(e)},None=>{release(r);release(w);Err(errno::ESRCH)}}
 }
