@@ -714,9 +714,6 @@ fn write_inode(sb: &Super, inum: u32, inode: &Inode) -> Result<(), i64> {
     Ok(())
 }
 
-/* Overwrites bytes within the current EOF and extends the file (block
-   allocation + inline extent growth; depth-0 trees with <=4 extents only,
-   no holes — gaps are zero-filled real blocks). Returns bytes written. */
 pub fn write_file(inum: u32, off: u64, src: &[u8]) -> Result<usize, i64> {
     if !ready() {
         return Err(errno::ENODEV);
@@ -738,65 +735,58 @@ pub fn write_file(inum: u32, off: u64, src: &[u8]) -> Result<usize, i64> {
     let size = inode_len(&inode);
     let end = off.checked_add(src.len() as u64).ok_or(errno::EINVAL)?;
     let bs = block_size(&sb);
-    /* Extend: allocate + zero every new block, grow the extent tree. */
-    if end > size {
-        /* Zero the tail of the last partial block so newly exposed bytes
-           read as zeros (Linux semantics, no stale-data leak). */
-        if size % bs as u64 != 0 {
-            let last_lb = (size as usize) / bs;
-            if let Ok(blk) = read_file_block(&sb, &inode, last_lb as u32) {
-                if blk != 0 {
-                    let mut block = [0u8; 4096];
-                    if read_block(blk, bs, &mut block).is_ok() {
-                        let zoff = (size as usize) % bs;
-                        for b in block[zoff..bs].iter_mut() { *b = 0; }
-                        let _ = write_block(blk, bs, &block);
-                    }
-                }
+    if end > size && size % bs as u64 != 0 {
+        let last_lb = (size as usize) / bs;
+        if let Ok(blk) = read_file_block(&sb, &inode, last_lb as u32) {
+            if blk != 0 {
+                let mut block = [0u8; 4096];
+                read_block(blk, bs, &mut block)?;
+                let zoff = (size as usize) % bs;
+                for b in block[zoff..bs].iter_mut() { *b = 0; }
+                write_block(blk, bs, &block)?;
             }
         }
-        let first_new_lb = (size as usize + bs - 1) / bs;
-        let last_lb = (end as usize - 1) / bs;
-        let zero = [0u8; 4096];
-        for lb in first_new_lb..=last_lb {
+    }
+    let mut done = 0usize;
+    while done < src.len() {
+        let poff = off as usize + done;
+        let lb = (poff / bs) as u32;
+        let po = poff % bs;
+        let n = core::cmp::min(src.len() - done, bs - po);
+        let blk = read_file_block(&sb, &inode, lb)?;
+        if blk == 0 {
             let pblk = match alloc_block(&sb) {
                 Ok(b) => b,
                 Err(_) => {
-                    /* Persist the partial extension (zero-filled) and fail.
-                       No corruption: allocated blocks are attached + sized. */
-                    let covered = (lb as u64) * bs as u64;
-                    let new_size = core::cmp::max(size, core::cmp::min(end, covered));
+                    let new_size = core::cmp::max(size, off + done as u64);
                     inode.i_size_lo = new_size as u32;
                     inode.i_size_high = (new_size >> 32) as u32;
                     let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
                     inode.i_mtime = t;
                     inode.i_ctime = t;
                     let _ = write_inode(&sb, inum, &inode);
-                    return Err(errno::ENOSPC);
+                    return if done == 0 { Err(errno::ENOSPC) } else { Ok(done) };
                 }
             };
-            if write_block(pblk, bs, &zero[..bs.min(4096)]).is_err() {
-                return Err(errno::EIO);
+            if po == 0 && n == bs {
+                if write_block(pblk, bs, &src[done..done + n]).is_err() {
+                    let _ = free_block(&sb, pblk);
+                    return Err(errno::EIO);
+                }
+            } else {
+                let mut block = [0u8; 4096];
+                block[po..po + n].copy_from_slice(&src[done..done + n]);
+                if write_block(pblk, bs, &block[..bs.min(4096)]).is_err() {
+                    let _ = free_block(&sb, pblk);
+                    return Err(errno::EIO);
+                }
             }
-            if extent_append(&sb, &mut inode, lb as u32, pblk).is_err() {
+            if extent_insert_block(&sb, &mut inode, lb, pblk).is_err() {
+                let _ = free_block(&sb, pblk);
                 return Err(errno::ENOSPC);
             }
             inode.i_blocks_lo = inode.i_blocks_lo.saturating_add((bs / 512) as u32);
-        }
-        let new_size = core::cmp::max(size, end);
-        inode.i_size_lo = new_size as u32;
-        inode.i_size_high = (new_size >> 32) as u32;
-    }
-    let mut done = 0usize;
-    while done < src.len() {
-        let poff = off as usize + done;
-        let blk = read_file_block(&sb, &inode, (poff / bs) as u32)?;
-        if blk == 0 {
-            return Err(errno::EROFS);
-        }
-        let po = poff % bs;
-        let n = core::cmp::min(src.len() - done, bs - po);
-        if n < bs || po != 0 {
+        } else if n < bs || po != 0 {
             let mut block = [0u8; 4096];
             read_block(blk, bs, &mut block)?;
             block[po..po + n].copy_from_slice(&src[done..done + n]);
@@ -806,6 +796,9 @@ pub fn write_file(inum: u32, off: u64, src: &[u8]) -> Result<usize, i64> {
         }
         done += n;
     }
+    let new_size = core::cmp::max(size, end);
+    inode.i_size_lo = new_size as u32;
+    inode.i_size_high = (new_size >> 32) as u32;
     let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
     inode.i_mtime = t;
     inode.i_ctime = t;
@@ -887,48 +880,46 @@ fn alloc_block(sb: &Super) -> Result<u64, i64> {
 /* Appends one physical block to the file's extent tree at logical block lb
    (depth-0 inline only: grows the last extent if contiguous, else adds a
    new one; fails ENOSPC when the 4 inline slots are exhausted). */
-fn extent_append(sb: &Super, inode: &mut Inode, lb: u32, pblk: u64) -> Result<(), i64> {
-    if pblk > u32::MAX as u64 {
-        return Err(errno::ENOSPC);
+fn extent_insert_block(sb:&Super,inode:&mut Inode,lb:u32,pblk:u64)->Result<(),i64>{
+ if pblk>u32::MAX as u64{return Err(errno::ENOSPC)}
+ let raw=unsafe{core::slice::from_raw_parts_mut(inode.i_block.as_mut_ptr() as *mut u8,60)};
+ let mut h=read_header(&raw[..12])?;
+ if h.eh_depth!=0||h.eh_entries>4{return Err(if h.eh_depth!=0{errno::ENOSPC}else{errno::EINVAL})}
+ let count=h.eh_entries as usize;
+ let mut pos=count;
+ for i in 0..count{
+  let off=12+i*12;let e:Extent=unsafe{core::ptr::read(raw[off..].as_ptr() as *const Extent)};
+  let len=(e.ee_len&0x7fff)as u32;if len==0{continue}
+  if lb<e.ee_block{pos=i;break}
+ }
+ if pos>0{
+  let off=12+(pos-1)*12;let prev:Extent=unsafe{core::ptr::read(raw[off..].as_ptr() as *const Extent)};
+  let plen=(prev.ee_len&0x7fff)as u32;let pstart=((prev.ee_start_hi as u64)<<32)|prev.ee_start_lo as u64;
+  if prev.ee_block+plen==lb&&pstart+plen as u64==pblk{
+   let next=if pos<count{let no=12+pos*12;Some(unsafe{core::ptr::read(raw[no..].as_ptr() as *const Extent)})}else{None};
+   if let Some(n)=next{let nlen=(n.ee_len&0x7fff)as u32;let nstart=((n.ee_start_hi as u64)<<32)|n.ee_start_lo as u64;
+    if lb+1==n.ee_block&&pblk+1==nstart{
+     let merged=plen+1+nlen;let dst=unsafe{&mut *(raw[off..].as_mut_ptr() as *mut Extent)};dst.ee_len=merged as u16;
+     for j in pos..count-1{let src=12+(j+1)*12;let dst=12+j*12;let e:Extent=unsafe{core::ptr::read(raw[src..].as_ptr() as *const Extent)};unsafe{core::ptr::write(raw[dst..].as_mut_ptr() as *mut Extent,e)}}
+     h.eh_entries-=1;raw[2..4].copy_from_slice(&h.eh_entries.to_ne_bytes());return Ok(())
     }
-    let iblk = unsafe {
-        core::slice::from_raw_parts_mut(
-            inode.i_block.as_mut_ptr() as *mut u8,
-            core::mem::size_of::<u32>() * 15,
-        )
-    };
-    let mut h = read_header(&iblk[..12])?;
-    if h.eh_depth != 0 {
-        return Err(errno::ENOSPC);
-    }
-    if h.eh_entries > 4 {
-        return Err(errno::EINVAL);
-    }
-    /* Grow last extent if this block continues it. */
-    if h.eh_entries > 0 {
-        let last_off = 12 + (h.eh_entries as usize - 1) * 12;
-        let e = unsafe { &mut *(iblk[last_off..].as_mut_ptr() as *mut Extent) };
-        let e_len = (e.ee_len & 0x7fff) as u64;
-        let e_start = ((e.ee_start_hi as u64) << 32) | e.ee_start_lo as u64;
-        if e.ee_block + e_len as u32 == lb && e_start + e_len == pblk && e_len < 0x7fff {
-            e.ee_len += 1;
-            return Ok(());
-        }
-    }
-    if h.eh_entries >= h.eh_max || h.eh_entries >= 4 {
-        return Err(errno::ENOSPC);
-    }
-    let off = 12 + h.eh_entries as usize * 12;
-    let e = unsafe { &mut *(iblk[off..].as_mut_ptr() as *mut Extent) };
-    e.ee_block = lb;
-    e.ee_len = 1;
-    e.ee_start_hi = (pblk >> 32) as u16;
-    e.ee_start_lo = pblk as u32;
-    h.eh_entries += 1;
-    iblk[2..4].copy_from_slice(&h.eh_entries.to_ne_bytes());
-    Ok(())
+   }
+   let dst=unsafe{&mut *(raw[off..].as_mut_ptr() as *mut Extent)};dst.ee_len=(plen+1)as u16;return Ok(())
+  }
+ }
+ if pos<count{
+  let off=12+pos*12;let next:Extent=unsafe{core::ptr::read(raw[off..].as_ptr() as *const Extent)};
+  let nlen=(next.ee_len&0x7fff)as u32;let nstart=((next.ee_start_hi as u64)<<32)|next.ee_start_lo as u64;
+  if lb+1==next.ee_block&&pblk+1==nstart{let dst=unsafe{&mut *(raw[off..].as_mut_ptr() as *mut Extent)};dst.ee_block=lb;dst.ee_start_hi=(pblk>>32)as u16;dst.ee_start_lo=pblk as u32;dst.ee_len=(nlen+1)as u16;return Ok(())}
+ }
+ if count>=h.eh_max as usize||count>=4{return Err(errno::ENOSPC)}
+ for i in (pos..count).rev(){let src=12+i*12;let dst=src+12;let e:Extent=unsafe{core::ptr::read(raw[src..].as_ptr() as *const Extent)};unsafe{core::ptr::write(raw[dst..].as_mut_ptr() as *mut Extent,e)}}
+ let off=12+pos*12;let e=Extent{ee_block:lb,ee_len:1,ee_start_hi:(pblk>>32)as u16,ee_start_lo:pblk as u32};unsafe{core::ptr::write(raw[off..].as_mut_ptr() as *mut Extent,e)}
+ h.eh_entries+=1;raw[2..4].copy_from_slice(&h.eh_entries.to_ne_bytes());Ok(())
 }
-
+fn extent_append(sb: &Super, inode: &mut Inode, lb: u32, pblk: u64) -> Result<(), i64> {
+    extent_insert_block(sb,inode,lb,pblk)
+}
 /* ================= Stage B1b: create/unlink/mkdir/rename/truncate ====== */
 /* Path helpers (parent dir + basename, ext4 lookup for inums). */
 fn split_parent(path: &str) -> Result<(&str, &str), i64> {
