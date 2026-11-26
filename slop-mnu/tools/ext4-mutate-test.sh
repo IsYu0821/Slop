@@ -28,6 +28,9 @@ rm -rf "$SEED"
 mkdir -p "$SEED/xdiag4/sub"
 printf 'Hello from ext4.\nSecond line here.\n' > "$SEED/xdiag4/hello.txt"
 printf 'nested content 0123456789\n' > "$SEED/xdiag4/sub/nested.txt"
+printf 'metadata\n' > "$SEED/xdiag4/meta.txt"
+chmod 0640 "$SEED/xdiag4/meta.txt"
+chown 123:456 "$SEED/xdiag4/meta.txt"
 ln -sf hello.txt "$SEED/xdiag4/a-sym" 2>/dev/null || true
 python3 - "$SEED" <<'PY'
 import os, sys
@@ -103,13 +106,19 @@ mkdir -p /tmp/opencode/ext4m-mnt
 if mount -o loop,ro build/ext4-mutate-test.img /tmp/opencode/ext4m-mnt 2>/dev/null; then
   cmp "$SEED/xdiag4/hello.txt" /tmp/opencode/ext4m-mnt/xdiag4/hello.txt
   cmp "$SEED/xdiag4/sub/nested.txt" /tmp/opencode/ext4m-mnt/xdiag4/sub/nested.txt
+  test "$(stat -c '%u:%g:%a' /tmp/opencode/ext4m-mnt/xdiag4/meta.txt)" = "123:456:640"
+  cmp "$SEED/xdiag4/meta.txt" /tmp/opencode/ext4m-mnt/xdiag4/meta.txt
   umount /tmp/opencode/ext4m-mnt || true
 else
   echo "(loop mount unavailable, checking via debugfs)"
   debugfs -R "cat xdiag4/hello.txt" build/ext4-mutate-test.img 2>/dev/null > "$BACKUP_DIR/actual-hello.txt"
   debugfs -R "cat xdiag4/sub/nested.txt" build/ext4-mutate-test.img 2>/dev/null > "$BACKUP_DIR/actual-nested.txt"
-  cmp "$SEED/xdiag4/hello.txt" "$BACKUP_DIR/actual-hello.txt"
   cmp "$SEED/xdiag4/sub/nested.txt" "$BACKUP_DIR/actual-nested.txt"
+  debugfs -R "cat xdiag4/meta.txt" build/ext4-mutate-test.img 2>/dev/null > "$BACKUP_DIR/actual-meta.txt"
+  cmp "$SEED/xdiag4/meta.txt" "$BACKUP_DIR/actual-meta.txt"
+  debugfs -R "stat xdiag4/meta.txt" build/ext4-mutate-test.img 2>/dev/null > "$BACKUP_DIR/meta-stat.txt"
+  grep -Eq 'Mode:[[:space:]]+0640' "$BACKUP_DIR/meta-stat.txt"
+  grep -Eq 'User:[[:space:]]+123[[:space:]]+Group:[[:space:]]+456' "$BACKUP_DIR/meta-stat.txt"
 fi
 echo "--- e2fsck ---"
 if ! e2fsck -n -f build/ext4-mutate-test.img > "$BACKUP_DIR/e2fsck.log" 2>&1; then

@@ -171,7 +171,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::SELECT=>sys_select(a[0] as i32,a[1],a[2],a[3],a[4]),
     nr::PSELECT6=>sys_pselect6(a[0] as i32,a[1],a[2],a[3],a[4],a[5]),
     nr::UTIMENSAT=>sys_utimensat((a[0] as u32 as i32) as i64,a[1],a[2],a[3]),
-    nr::CHOWN=>0, nr::FCHOWN=>0, nr::LCHOWN=>0, nr::FCHOWNAT=>sys_fchownat((a[0] as u32 as i32) as i64,a[1],a[2] as u32,a[3] as u32,a[4]),
+    nr::CHOWN=>sys_chown(a[0],a[1]as u32,a[2]as u32), nr::FCHOWN=>sys_fchown(a[0]as usize,a[1]as u32,a[2]as u32), nr::LCHOWN=>sys_lchown(a[0],a[1]as u32,a[2]as u32), nr::FCHOWNAT=>sys_fchownat((a[0] as u32 as i32) as i64,a[1],a[2] as u32,a[3] as u32,a[4]),
     nr::UTIME=>sys_utime(a[0],a[1]),
     nr::IOCTL=>sys_ioctl(a[0] as usize,a[1],a[2]),
     nr::IO_URING_SETUP=>sys_io_uring_setup(a[0] as u32,a[1]), nr::IO_URING_ENTER=>sys_io_uring_enter(a[0] as usize,a[1] as u32,a[2] as u32,a[3] as u32,a[4],a[5]),
@@ -277,9 +277,16 @@ fn sys_write(fd:u64,ptr:u64,len:u64)->i64 {
   done+=n;} done as i64
 }
 fn sys_close(fd:u64)->i64{unit(crate::fd::close(fd as usize))}
+fn set_stat_node(st:&mut Stat,node:&crate::vfs::Inode){
+ st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev)as u64;
+ st.st_uid=node.uid;st.st_gid=node.gid;st.st_size=node.size as i64;
+ st.st_rdev=crate::vfs::inode_rdev(node);st.st_blksize=4096;
+ st.st_blocks=crate::vfs::inode_allocated_blocks(node.ino,node.rdev).unwrap_or((node.size+511)/512)as i64;
+ set_stat_times(st,node);
+}
 fn sys_fstat(fd:u64,ptr:u64)->i64 {let id=match fd_id(fd){Some(id)=>id,None=>return errno::neg(errno::EBADF)};let mut st=Stat::default();
  match crate::fd::kind(id){
-   Some(crate::fd::OpenKind::Inode(n))=>{let live=crate::vfs::inode_size(n.ino).unwrap_or(n.size);st.st_ino=n.ino;st.st_mode=n.mode;st.st_nlink=fd_nlink(n.ino,n.rdev) as u64;st.st_size=live as i64;st.st_blocks=((live+511)/512)as i64;let live_node=crate::vfs::inode_by_ino(n.ino).unwrap_or(n);set_stat_times(&mut st,&live_node);},
+   Some(crate::fd::OpenKind::Inode(n))=>{let live_node=crate::vfs::inode_by_ino(n.ino).unwrap_or(n);set_stat_node(&mut st,&live_node);},
   Some(crate::fd::OpenKind::Console)=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;},
   Some(crate::fd::OpenKind::PipeRead(_))|Some(crate::fd::OpenKind::PipeWrite(_))=>{st.st_mode=S_IFIFO|0o600;st.st_nlink=1;},
   Some(crate::fd::OpenKind::Socket(_))=>{st.st_mode=0o140000|0o600;st.st_nlink=1;},
@@ -572,12 +579,12 @@ fn sys_newfstatat(dirfd:i64,path:u64,ptr:u64,flags:u64)->i64{
    let n=if cwdlen==0{1}else{cwdlen};
    let p=core::str::from_utf8(&cwd[..n.min(128)]).unwrap_or("/");
    let node=match crate::vfs::lookup(p){Ok(n)=>n,Err(e)=>return errno::neg(e)};
-   let mut st=Stat::default();st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev) as u64;st.st_size=node.size as i64;st.st_rdev=node.rdev;st.st_blksize=4096;st.st_blocks=((node.size+511)/512)as i64;set_stat_times(&mut st,&node);return copy_obj(ptr,&st);
-  }
+    let mut st=Stat::default();set_stat_node(&mut st,&node);return copy_obj(ptr,&st);
+   }
   return sys_fstat(dirfd as u64,ptr);
  }
  let (out,n)=match at_resolve(dirfd,path,follow){Ok(v)=>v,Err(e)=>return e};
-  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};let node=match crate::vfs::lookup(p){Ok(n)=>n,Err(e)=>return errno::neg(e)};let mut st=Stat::default();st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev) as u64;st.st_size=node.size as i64;st.st_rdev=node.rdev;st.st_blksize=4096;st.st_blocks=((node.size+511)/512)as i64;set_stat_times(&mut st,&node);copy_obj(ptr,&st)}
+  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};let node=match crate::vfs::lookup(p){Ok(n)=>n,Err(e)=>return errno::neg(e)};let mut st=Stat::default();set_stat_node(&mut st,&node);copy_obj(ptr,&st)}
 fn field(s:&str)->[u8;65]{let mut x=[0;65];let b=s.as_bytes();let n=core::cmp::min(64,b.len());x[..n].copy_from_slice(&b[..n]);x}
 fn sys_uname(ptr:u64)->i64{let ns=crate::task::with_current_process(|p|p.ns_uts).unwrap_or(1);let hn=crate::task::uts_hostname(ns);let nodename=core::str::from_utf8(&hn).unwrap_or("slop").trim_end_matches('\0');let u=UtsName{sysname:field("Linux"),nodename:field(nodename),release:field("6.6.0-mnu"),version:field("Slop/MNU 0.51.0"),machine:field("x86_64"),domainname:field("localdomain")};copy_obj(ptr,&u)}
 fn sys_arch_prctl(code:u64,addr:u64)->i64 {const SET_FS:u64=0x1002;const GET_FS:u64=0x1003;match code{SET_FS=>if crate::process::set_fs_base(addr){0}else{errno::neg(errno::EPERM)},GET_FS=>copy_obj(addr,&crate::task::fs_base()),_=>errno::neg(errno::EINVAL)}}
@@ -858,7 +865,7 @@ fn sys_statx(dirfd:i64,path:u64,flags:u64,mask:u64,buf:u64)->i64{
     let p=core::str::from_utf8(&cwd[..n.min(128)]).unwrap_or("/");
     match crate::vfs::lookup(p){Ok(n)=>n,Err(e)=>return errno::neg(e)}
    }else{
-    match fd_id(dirfd as u64){Some(id)=>match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>return errno::neg(errno::EBADF)},None=>return errno::neg(errno::EBADF)}
+     match fd_id(dirfd as u64){Some(id)=>match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>crate::vfs::inode_by_ino(n.ino).unwrap_or(n),_=>return errno::neg(errno::EBADF)},None=>return errno::neg(errno::EBADF)}
    }
   }else{
    let (out,nr)=match at_resolve(dirfd,path,follow){Ok(v)=>v,Err(e)=>return e};
@@ -875,11 +882,12 @@ fn sys_statx(dirfd:i64,path:u64,flags:u64,mask:u64,buf:u64)->i64{
   st.stx_mode=inode.mode as u16;
   st.stx_nlink=fd_nlink(inode.ino,inode.rdev);
   st.stx_size=inode.size;
-  st.stx_blksize=4096;
-  st.stx_blocks=((inode.size+511)/512)as u64;
+ st.stx_blksize=4096;
+ st.stx_blocks=crate::vfs::inode_allocated_blocks(inode.ino,inode.rdev).unwrap_or((inode.size+511)/512);
   st.atime=statx_ts(inode.atime_ns);st.mtime=statx_ts(inode.mtime_ns);st.ctime=statx_ts(inode.ctime_ns);
- st.stx_uid=0;st.stx_gid=0;
- st.stx_rdev_major=((inode.rdev>>8)&0xfff)as u32;st.stx_rdev_minor=((inode.rdev&0xff)|((inode.rdev>>12)&0xfffff00))as u32;
+ st.stx_uid=inode.uid;st.stx_gid=inode.gid;
+ let rdev=crate::vfs::inode_rdev(&inode);
+ st.stx_rdev_major=((rdev>>8)&0xfff)as u32;st.stx_rdev_minor=((rdev&0xff)|((rdev>>12)&0xfffff00))as u32;
  st.stx_mask=0x1|0x2|0x4|0x8|0x10|0x20|0x40|0x80|0x100|0x200|0x400;
  copy_obj(buf,&st)
 }
@@ -1629,18 +1637,16 @@ fn sys_fchmod(fd:usize,mode:u32)->i64{
  }
 }
 fn sys_fchmodat(dirfd:i64,path_ptr:u64,mode:u32,flags:u64)->i64{
- const AT_SYMLINK_NOFOLLOW:u64=0x100;const AT_EMPTY_PATH:u64=0x1000;
- if flags&!(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)!=0{return errno::neg(errno::EINVAL)}
- let follow=flags&AT_SYMLINK_NOFOLLOW==0;
- let (out,n)=match (||->Result<([u8;128],usize),i64>{
+  const AT_SYMLINK_NOFOLLOW:u64=0x100;const AT_EMPTY_PATH:u64=0x1000;
+  if flags&!(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)!=0{return errno::neg(errno::EINVAL)}
+  let follow=flags&AT_SYMLINK_NOFOLLOW==0;
   let mut b=[0u8;128];
-  let raw=copy_path(path_ptr,&mut b)?;
-  if flags&AT_EMPTY_PATH!=0&&raw.is_empty(){return fd_abs_path(dirfd as usize);}
-  at_resolve(dirfd,path_ptr,follow)
- })(){Ok(v)=>v,Err(e)=>return e};
- let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
- match crate::vfs::chmod_path(path,mode){Ok(())=>0,Err(e)=>errno::neg(e)}
-}
+  let raw=match copy_path(path_ptr,&mut b){Ok(v)=>v,Err(e)=>return e};
+  if flags&AT_EMPTY_PATH!=0&&raw.is_empty(){return sys_fchmod(dirfd as usize,mode)}
+  let (out,n)=match at_resolve(dirfd,path_ptr,follow){Ok(v)=>v,Err(e)=>return e};
+  let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
+  match crate::vfs::chmod_path(path,mode){Ok(())=>0,Err(e)=>errno::neg(e)}
+ }
 fn sys_truncate(path_ptr:u64,len:u64)->i64{
  let (out,n)=match resolve_path_ptr(path_ptr){Ok(v)=>v,Err(e)=>return e};
  let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
@@ -1648,25 +1654,42 @@ fn sys_truncate(path_ptr:u64,len:u64)->i64{
 }
 fn sys_ftruncate(fd:usize,len:u64)->i64{
  let id=match fd_id(fd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ if crate::fd::access_mode(id)==Some(crate::fd::O_RDONLY){return errno::neg(errno::EINVAL)}
  match crate::fd::kind(id){
   Some(crate::fd::OpenKind::Inode(n))=>match crate::vfs::truncate_ino(n.ino,len){Ok(())=>0,Err(e)=>errno::neg(e)},
   _=>errno::neg(errno::EBADF)
  }
 }
 fn sys_dup(fd:usize)->i64{fd_result(crate::fd::dup_from(fd,0))}
-fn sys_fchownat(dirfd:i64,path_ptr:u64,_uid:u32,_gid:u32,flags:u64)->i64{
- const AT_SYMLINK_NOFOLLOW:u64=0x100;const AT_EMPTY_PATH:u64=0x1000;
- if flags&!(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)!=0{return errno::neg(errno::EINVAL)}
- let follow=flags&AT_SYMLINK_NOFOLLOW==0;
- let (out,n)=match (||->Result<([u8;128],usize),i64>{
-  let mut b=[0u8;128];
-  let raw=copy_path(path_ptr,&mut b)?;
-  if flags&AT_EMPTY_PATH!=0&&raw.is_empty(){return fd_abs_path(dirfd as usize);}
-  at_resolve(dirfd,path_ptr,follow)
- })(){Ok(v)=>v,Err(e)=>return e};
- let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
- match crate::vfs::lookup(p){Ok(_)=>0,Err(e)=>errno::neg(e)}
+fn owner_arg(v:u32)->Option<u32>{if v==u32::MAX{None}else{Some(v)}}
+fn sys_chown(path_ptr:u64,uid:u32,gid:u32)->i64{
+ let (out,n)=match resolve_path_ptr(path_ptr){Ok(v)=>v,Err(e)=>return e};
+ let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
+ match crate::vfs::chown_path(path,owner_arg(uid),owner_arg(gid)){Ok(())=>0,Err(e)=>errno::neg(e)}
 }
+fn sys_lchown(path_ptr:u64,uid:u32,gid:u32)->i64{
+ let (out,n)=match resolve_path_ptr_nofollow(path_ptr){Ok(v)=>v,Err(e)=>return e};
+ let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
+ match crate::vfs::chown_path(path,owner_arg(uid),owner_arg(gid)){Ok(())=>0,Err(e)=>errno::neg(e)}
+}
+fn sys_fchown(fd:usize,uid:u32,gid:u32)->i64{
+ let id=match fd_id(fd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ match crate::fd::kind(id){
+  Some(crate::fd::OpenKind::Inode(n))=>match crate::vfs::chown_ino(n.ino,owner_arg(uid),owner_arg(gid)){Ok(())=>0,Err(e)=>errno::neg(e)},
+  _=>errno::neg(errno::EBADF)
+ }
+}
+fn sys_fchownat(dirfd:i64,path_ptr:u64,uid:u32,gid:u32,flags:u64)->i64{
+  const AT_SYMLINK_NOFOLLOW:u64=0x100;const AT_EMPTY_PATH:u64=0x1000;
+  if flags&!(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)!=0{return errno::neg(errno::EINVAL)}
+  let follow=flags&AT_SYMLINK_NOFOLLOW==0;
+  let mut b=[0u8;128];
+  let raw=match copy_path(path_ptr,&mut b){Ok(v)=>v,Err(e)=>return e};
+  if flags&AT_EMPTY_PATH!=0&&raw.is_empty(){return sys_fchown(dirfd as usize,uid,gid)}
+  let (out,n)=match at_resolve(dirfd,path_ptr,follow){Ok(v)=>v,Err(e)=>return e};
+  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
+  match crate::vfs::chown_path(p,owner_arg(uid),owner_arg(gid)){Ok(())=>0,Err(e)=>errno::neg(e)}
+ }
 fn sys_gettimeofday(tv:u64,tz:u64)->i64{
  let ns=crate::time::realtime_ns();
  #[repr(C)] struct Timeval{tv_sec:i64,tv_usec:i64}
@@ -1890,7 +1913,7 @@ fn sys_stat(path_ptr:u64,ptr:u64)->i64{
  let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  let node=match crate::vfs::lookup(path){Ok(n)=>n,Err(e)=>return errno::neg(e)};
  let mut st=Stat::default();
-  st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev) as u64;st.st_size=node.size as i64;st.st_rdev=node.rdev;st.st_blksize=4096;st.st_blocks=((node.size+511)/512)as i64;set_stat_times(&mut st,&node);
+  set_stat_node(&mut st,&node);
  copy_obj(ptr,&st)
 }
 fn sys_lstat(path_ptr:u64,ptr:u64)->i64{
@@ -1898,7 +1921,7 @@ fn sys_lstat(path_ptr:u64,ptr:u64)->i64{
  let path=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  let node=match crate::vfs::lookup(path){Ok(n)=>n,Err(e)=>return errno::neg(e)};
  let mut st=Stat::default();
-  st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev) as u64;st.st_size=node.size as i64;st.st_rdev=node.rdev;st.st_blksize=4096;st.st_blocks=((node.size+511)/512)as i64;set_stat_times(&mut st,&node);
+  set_stat_node(&mut st,&node);
  copy_obj(ptr,&st)
 }
 fn sys_unlink(path_ptr:u64)->i64{

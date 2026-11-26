@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* ext4 mutation test: create/write/read/hard-link/unlink/mkdir/rename/truncate
    on the virtio-blk ext4 image. Host checks e2fsck + content/free counts. */
 #include <stdio.h>
@@ -7,6 +8,21 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <stdint.h>
+#include <time.h>
+struct slop_statx_ts { int64_t tv_sec; uint32_t tv_nsec; uint32_t __reserved; };
+struct slop_statx {
+    uint32_t stx_mask, stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink, stx_uid, stx_gid;
+    uint16_t stx_mode; uint16_t __spare0;
+    uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+    struct slop_statx_ts stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t __spare2[14];
+};
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("ext4m: start\n");
@@ -14,6 +30,98 @@ int main(void) {
     if (mkdir("/mntw", 0755) != 0) { printf("ext4m: mkdir mntw failed\n"); return 1; }
     printf("ext4m: mount\n");
     if (mount("vda", "/mntw", "ext4", 0, NULL) != 0) { printf("ext4m: mount failed\n"); return 1; }
+    {
+        const char *meta = "/mntw/xdiag4/meta.txt";
+        struct stat st = {0};
+        if (stat(meta, &st) || st.st_uid != 123 || st.st_gid != 456 ||
+            (st.st_mode & 07777) != 0640 || st.st_rdev != 0 || st.st_blocks == 0) {
+            printf("ext4m: seed metadata bad uid=%u gid=%u mode=%o rdev=%llu blocks=%lld\n",
+                   (unsigned)st.st_uid, (unsigned)st.st_gid, st.st_mode & 07777,
+                   (unsigned long long)st.st_rdev, (long long)st.st_blocks); return 1;
+        }
+        int fd = open(meta, O_RDONLY);
+        if (fd < 0 || fstat(fd, &st) || st.st_uid != 123 || st.st_gid != 456) {
+            printf("ext4m: fstat seed metadata failed\n"); return 1;
+        }
+        struct slop_statx sx;
+        memset(&sx, 0, sizeof(sx));
+        if (syscall(SYS_statx, AT_FDCWD, meta, 0, 0xFFFu, &sx) ||
+            sx.stx_uid != 123 || sx.stx_gid != 456 || sx.stx_blocks != (uint64_t)st.st_blocks ||
+            sx.stx_rdev_major || sx.stx_rdev_minor) {
+            printf("ext4m: statx seed metadata bad\n"); return 1;
+        }
+        errno = 0;
+        int direct_chmod_rc = fchmod(fd, 0600);
+        int direct_chmod_errno = errno;
+        if (direct_chmod_rc || fstat(fd, &st) || (st.st_mode & 07777) != 0600) {
+            printf("ext4m: direct fchmod failed rc=%d errno=%d mode=%o\n",
+                   direct_chmod_rc, direct_chmod_errno, st.st_mode & 07777); return 1;
+        }
+        errno = 0;
+        int chmod_rc = (int)syscall(SYS_fchmodat, fd, "", 0640, AT_EMPTY_PATH);
+        int chmod_errno = errno;
+        int chmod_stat_rc = chmod_rc == 0 ? fstat(fd, &st) : -1;
+        if (chmod_rc || chmod_stat_rc || (st.st_mode & 07777) != 0640) {
+            printf("ext4m: fchmodat empty failed rc=%d errno=%d stat=%d mode=%o\n",
+                   chmod_rc, chmod_errno, chmod_stat_rc, st.st_mode & 07777); return 1;
+        }
+        int chown_rc = (int)syscall(SYS_fchownat, fd, "", 321, 654, AT_EMPTY_PATH);
+        int chown_errno = errno;
+        int chown_stat_rc = chown_rc == 0 ? fstat(fd, &st) : -1;
+        if (chown_rc || chown_stat_rc || st.st_uid != 321 || st.st_gid != 654) {
+            printf("ext4m: fchownat empty failed rc=%d errno=%d stat=%d uid=%u gid=%u\n",
+                   chown_rc, chown_errno, chown_stat_rc, (unsigned)st.st_uid, (unsigned)st.st_gid); return 1;
+        }
+        if (fchown(fd, 320, 653) || fstat(fd, &st) || st.st_uid != 320 || st.st_gid != 653) {
+            printf("ext4m: fchown failed\n"); return 1;
+        }
+        if (chmod(meta, 0644) || chown(meta, 322, 655) || stat(meta, &st) ||
+            (st.st_mode & 07777) != 0644 || st.st_uid != 322 || st.st_gid != 655) {
+            printf("ext4m: path metadata failed\n"); return 1;
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            if (setuid(999) || chmod(meta, 0777) != -1 || errno != EPERM ||
+                chown(meta, 999, 999) != -1 || errno != EPERM) _exit(1);
+            _exit(0);
+        }
+        int status;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+            printf("ext4m: metadata permission check failed\n"); return 1;
+        }
+        if (symlink("meta.txt", "/mntw/xdiag4/meta-link") ||
+            lchown("/mntw/xdiag4/meta-link", 111, 222) ||
+            lstat("/mntw/xdiag4/meta-link", &st) || st.st_uid != 111 || st.st_gid != 222 ||
+            stat(meta, &st) || st.st_uid != 322 || st.st_gid != 655 ||
+            unlink("/mntw/xdiag4/meta-link")) {
+            printf("ext4m: symlink metadata failed\n"); return 1;
+        }
+        struct timespec times[2] = {{1000000000, 0}, {1000000123, 0}};
+        if (utimensat(AT_FDCWD, meta, times, 0) || stat(meta, &st) ||
+            st.st_atim.tv_sec != 1000000000 || st.st_mtim.tv_sec != 1000000123) {
+            printf("ext4m: metadata timestamps failed\n"); return 1;
+        }
+        errno = 0;
+        if (ftruncate(fd, 1) != -1 || errno != EINVAL) {
+            printf("ext4m: readonly ftruncate errno=%d\n", errno); return 1;
+        }
+        close(fd);
+        fd = open(meta, O_RDWR);
+        if (fd < 0 || ftruncate(fd, 8192) || fstat(fd, &st) || st.st_size != 8192) {
+            printf("ext4m: ftruncate grow failed\n"); return 1;
+        }
+        char zero;
+        if (pread(fd, &zero, 1, 4095) != 1 || zero != 0) {
+            printf("ext4m: ftruncate hole nonzero\n"); return 1;
+        }
+        if (ftruncate(fd, 9) || fstat(fd, &st) || st.st_size != 9) {
+            printf("ext4m: ftruncate shrink failed\n"); return 1;
+        }
+        close(fd);
+        if (chmod(meta, 0640) || chown(meta, 123, 456)) {
+            printf("ext4m: metadata restore failed\n"); return 1;
+        }
+    }
     /* create + write + read */
     printf("ext4m: create\n");
     int fd = open("/mntw/xdiag4/newfile.bin", O_CREAT|O_RDWR, 0644);

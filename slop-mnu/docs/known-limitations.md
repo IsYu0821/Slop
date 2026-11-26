@@ -17,9 +17,10 @@ listed here as limited is expected to work per the Stable lists.
 ## Storage and filesystems
 
 - **ext4 is Experimental**: normal ops, create/write/extend/truncate,
-  mkdir/rmdir/unlink/rename and fsync work on scratch images, but there
-  is **no JBD2, no journal replay and no crash recovery**. Do not use
-  for important data. ext2 + tmpfs + initramfs root are Stable.
+  mkdir/rmdir/unlink/rename, chmod/chown, stat metadata and fsync work on
+  scratch images, but there is **no JBD2, no journal replay and no crash
+  recovery**. Do not use for important data. ext2 + tmpfs + initramfs root
+  are Stable.
 - **No crash-consistency testing**: power-loss/replay scenarios are
   not covered; only clean-mount e2fsck + byte-platter verification.
 

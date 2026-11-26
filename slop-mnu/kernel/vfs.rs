@@ -18,9 +18,9 @@ pub const DIRECT_PAGES:usize=8;
 const IND_ENTRIES:usize=512;
 pub const MAX_FILE_PAGES:usize=8+512+512*512;
 pub const MAX_FILE_SIZE:u64=(MAX_FILE_PAGES as u64)*4096;
-#[derive(Clone,Copy)]pub struct Inode{pub ino:u64,pub mode:u32,pub size:u64,pub capacity:u64,pub data:*mut u8,pub rdev:u64,pub pages:[u64;8],pub indirect:u64,pub dindirect:u64,pub npages:u32,pub name:[u8;NAME_MAX+1],pub name_len:usize,pub atime_ns:i64,pub mtime_ns:i64,pub ctime_ns:i64}
+#[derive(Clone,Copy)]pub struct Inode{pub ino:u64,pub mode:u32,pub uid:u32,pub gid:u32,pub size:u64,pub capacity:u64,pub data:*mut u8,pub rdev:u64,pub pages:[u64;8],pub indirect:u64,pub dindirect:u64,pub npages:u32,pub name:[u8;NAME_MAX+1],pub name_len:usize,pub atime_ns:i64,pub mtime_ns:i64,pub ctime_ns:i64}
 unsafe impl Send for Inode{} unsafe impl Sync for Inode{}
-const EMPTY:Inode=Inode{ino:0,mode:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name:[0;NAME_MAX+1],name_len:0,atime_ns:0,mtime_ns:0,ctime_ns:0};
+const EMPTY:Inode=Inode{ino:0,mode:0,uid:0,gid:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name:[0;NAME_MAX+1],name_len:0,atime_ns:0,mtime_ns:0,ctime_ns:0};
 struct Mount{nodes:[Inode;MAX_NODES],len:usize,mounted:bool}
 static ROOT:SpinLock<Mount>=SpinLock::new(Mount{nodes:[EMPTY;MAX_NODES],len:0,mounted:false});
 /* Byte range of the initramfs image inside the kernel image: files carried in
@@ -216,7 +216,7 @@ fn visible_inode(mut inode:Inode,path:&str)->Result<Inode>{if path.len()>NAME_MA
 fn tmpfs_root(fs_id:usize,path:&str)->Result<Inode>{
   let mut name=[0u8;NAME_MAX+1];if path.len()>NAME_MAX{return Err(errno::ENAMETOOLONG)}name[..path.len()].copy_from_slice(path.as_bytes());
   let now=now_realtime_ns();
-  Ok(Inode{ino:tmpfs_ino(fs_id,0),mode:S_IFDIR|0o755,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:path.len(),atime_ns:now,mtime_ns:now,ctime_ns:now})
+  Ok(Inode{ino:tmpfs_ino(fs_id,0),mode:S_IFDIR|0o755,uid:0,gid:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:path.len(),atime_ns:now,mtime_ns:now,ctime_ns:now})
 }
 fn ind_read(table_virt:u64,idx:usize)->u64{
  if table_virt==0||idx>=IND_ENTRIES{return 0}
@@ -424,6 +424,7 @@ fn tmpfs_parent_exists(store:&TmpfsStore,path:&str)->bool{
  if parent=="/"{return true}
  store.nodes[..store.len].iter().enumerate().any(|(i,n)|store.linked[i]&&n.ino!=0&&&n.name[..n.name_len]==parent.as_bytes()&&n.mode&0o170000==S_IFDIR)
 }
+fn current_fsids()->(u32,u32){crate::task::with_current_process(|p|(p.fsuid,p.fsgid)).unwrap_or((0,0))}
 fn tmpfs_add_node(fs_id:usize,relative:&str,visible:&str,mode:u32,rdev:u64,data:Option<&[u8]>)->Result<Inode>{
  if !relative.starts_with('/')||relative=="/"||relative.as_bytes().contains(&0){return Err(errno::EINVAL)}
  if relative.len()>NAME_MAX{return Err(errno::ENAMETOOLONG)}
@@ -441,7 +442,8 @@ fn tmpfs_add_node(fs_id:usize,relative:&str,visible:&str,mode:u32,rdev:u64,data:
  }
  let idx=store.len;let mut name=[0u8;NAME_MAX+1];name[..relative.len()].copy_from_slice(relative.as_bytes());
   let now=now_realtime_ns();
-  let node=Inode{ino:tmpfs_ino(fs_id,idx+1),mode,size,capacity,data:pointer,rdev,pages,indirect:0,dindirect:0,npages,name,name_len:relative.len(),atime_ns:now,mtime_ns:now,ctime_ns:now};
+  let (uid,gid)=current_fsids();
+  let node=Inode{ino:tmpfs_ino(fs_id,idx+1),mode,uid,gid,size,capacity,data:pointer,rdev,pages,indirect:0,dindirect:0,npages,name,name_len:relative.len(),atime_ns:now,mtime_ns:now,ctime_ns:now};
  store.nodes[idx]=node;store.linked[idx]=true;store.len+=1;
  drop(registry);crate::inotify::notify(visible,crate::inotify::IN_CREATE|if mode&0o170000==S_IFDIR{crate::inotify::IN_ISDIR}else{0});
  visible_inode(node,visible)
@@ -521,7 +523,7 @@ fn tmpfs_write_inode(node:&mut Inode,off:u64,src:&[u8])->Result<usize>{
 fn u16le(b:&[u8],o:usize)->Result<u16>{let x=b.get(o..o+2).ok_or(errno::EINVAL)?;Ok(u16::from_le_bytes([x[0],x[1]]))}
 fn u32le(b:&[u8],o:usize)->Result<u32>{let x=b.get(o..o+4).ok_or(errno::EINVAL)?;Ok(u32::from_le_bytes([x[0],x[1],x[2],x[3]]))}
 fn align8(v:usize)->Result<usize>{v.checked_add(7).map(|x|x&!7).ok_or(errno::EINVAL)}
-pub fn mount_initramfs(image:&'static [u8])->Result<usize>{if image.get(..8)!=Some(b"NSAR0001"){return Err(errno::EINVAL)}let count=u32le(image,8)? as usize;if count>MAX_NODES{return Err(errno::ENOMEM)}let mut m=ROOT.lock();m.len=0;let mut p=12usize;for i in 0..count{let nl=u16le(image,p)? as usize;let raw=u16le(image,p+2)? as u32;let size=u32le(image,p+4)? as usize;p+=8;let mode=if raw&0o170000!=0{raw}else{S_IFREG|raw&0o777};if nl==0||nl>NAME_MAX{return Err(errno::EINVAL)}let n=image.get(p..p+nl).ok_or(errno::EINVAL)?;if n[0]!=b'/'||n.contains(&0){return Err(errno::EINVAL)}let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(n);p=align8(p+nl)?;let data=image.get(p..p+size).ok_or(errno::EINVAL)?;m.nodes[i]=Inode{ino:(i+2)as u64,mode,size:size as u64,capacity:size as u64,data:data.as_ptr()as*mut u8,rdev:0,pages:[data.as_ptr()as u64,0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len:nl,atime_ns:0,mtime_ns:0,ctime_ns:0};p=align8(p+size)?;}*INITRAMFS_SPAN.lock()=(image.as_ptr()as u64,image.as_ptr()as u64+image.len()as u64);m.len=count;m.mounted=true;Ok(count)}
+pub fn mount_initramfs(image:&'static [u8])->Result<usize>{if image.get(..8)!=Some(b"NSAR0001"){return Err(errno::EINVAL)}let count=u32le(image,8)? as usize;if count>MAX_NODES{return Err(errno::ENOMEM)}let mut m=ROOT.lock();m.len=0;let mut p=12usize;for i in 0..count{let nl=u16le(image,p)? as usize;let raw=u16le(image,p+2)? as u32;let size=u32le(image,p+4)? as usize;p+=8;let mode=if raw&0o170000!=0{raw}else{S_IFREG|raw&0o777};if nl==0||nl>NAME_MAX{return Err(errno::EINVAL)}let n=image.get(p..p+nl).ok_or(errno::EINVAL)?;if n[0]!=b'/'||n.contains(&0){return Err(errno::EINVAL)}let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(n);p=align8(p+nl)?;let data=image.get(p..p+size).ok_or(errno::EINVAL)?;m.nodes[i]=Inode{ino:(i+2)as u64,mode,uid:0,gid:0,size:size as u64,capacity:size as u64,data:data.as_ptr()as*mut u8,rdev:0,pages:[data.as_ptr()as u64,0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len:nl,atime_ns:0,mtime_ns:0,ctime_ns:0};p=align8(p+size)?;}*INITRAMFS_SPAN.lock()=(image.as_ptr()as u64,image.as_ptr()as u64+image.len()as u64);m.len=count;m.mounted=true;Ok(count)}
 pub fn read(inode:Inode,off:u64,dst:&mut[u8])->Result<usize>{
   read_off(inode,off,dst)
 }
@@ -572,7 +574,8 @@ pub fn create(path:&str,mode:u32)->Result<Inode>{
    let frame=match crate::memory::alloc_frame(){Some(f)=>f,None=>return Err(errno::ENOMEM)};
    unsafe{Identity.table(frame).fill(0)}
    let now=now_realtime_ns();
-   let node=Inode{ino,mode:S_IFREG|mode&0o777,size:0,capacity:4096,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len,atime_ns:now,mtime_ns:now,ctime_ns:now};
+   let (uid,gid)=current_fsids();
+   let node=Inode{ino,mode:S_IFREG|mode&0o777,uid,gid,size:0,capacity:4096,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len,atime_ns:now,mtime_ns:now,ctime_ns:now};
   let idx=m.len; m.nodes[idx]=node;
   m.len+=1;
   crate::inotify::notify(path,crate::inotify::IN_CREATE);
@@ -605,7 +608,8 @@ pub fn mkdir(path:&str,mode:u32)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1];name[..name_len].copy_from_slice(path.as_bytes());
   let now=now_realtime_ns();
-  let node=Inode{ino,mode:S_IFDIR|mode&0o777,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len,atime_ns:now,mtime_ns:now,ctime_ns:now};
+  let (uid,gid)=current_fsids();
+  let node=Inode{ino,mode:S_IFDIR|mode&0o777,uid,gid,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len,atime_ns:now,mtime_ns:now,ctime_ns:now};
  let idx=m.len; m.nodes[idx]=node;
  m.len+=1;
  crate::inotify::notify(path,crate::inotify::IN_CREATE|crate::inotify::IN_ISDIR);
@@ -796,23 +800,89 @@ pub fn rename(old:&str,new:&str)->Result<()>{
  crate::inotify::notify(new,crate::inotify::IN_MOVED_TO);
  Ok(())
 }
+pub fn inode_allocated_blocks(ino:u64,rdev:u64)->Option<u64>{
+ if crate::ext4::is_ext4_ino(ino){return crate::ext4::allocated_blocks(rdev as u32)}
+ None
+}
+pub fn inode_rdev(node:&Inode)->u64{
+ if node.mode&0o170000==0o020000||node.mode&0o170000==S_IFBLK{node.rdev}else{0}
+}
+fn current_has_cap(cap:u32)->bool{
+ crate::task::with_current_process(|p|p.cap_eff&(1u64<<cap)!=0).unwrap_or(false)
+}
+fn can_chmod(node:&Inode)->bool{
+ current_has_cap(3)||crate::task::with_current_process(|p|p.fsuid==node.uid).unwrap_or(false)
+}
+fn can_chown(node:&Inode,uid:Option<u32>,gid:Option<u32>)->bool{
+ if current_has_cap(0){return true}
+ crate::task::with_current_process(|p|{
+  p.fsuid==node.uid
+   &&uid.map_or(true,|v|v==node.uid)
+   &&gid.map_or(true,|v|v==node.gid||p.groups[..p.ngroups].contains(&v))
+ }).unwrap_or(false)
+}
 pub fn chmod_path(path:&str,mode:u32)->Result<()>{
+ let node=lookup(path)?;
+ if !can_chmod(&node){return Err(errno::EPERM)}
   let route=route_path(path,current_mount_ns());
   if route.ro{return Err(errno::EROFS)}
-  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(route.fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().enumerate().find(|(i,n)|store.linked[*i]&&n.ino!=0&&&n.name[..n.name_len]==rel.as_bytes()).map(|(_,n)|n).ok_or(errno::ENOENT)?;let ty=node.mode&0o170000;node.mode=ty|(mode&0o7777);return Ok(())},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let ino=crate::ext2::lookup(rel)?.rdev;return crate::ext2::chmod(ino as u32,mode&0o7777)},Some(MountKind::Ext4)=>return Err(errno::EROFS),None=>{}}
+  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(route.fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().enumerate().find(|(i,n)|store.linked[*i]&&n.ino!=0&&&n.name[..n.name_len]==rel.as_bytes()).map(|(_,n)|n).ok_or(errno::ENOENT)?;let ty=node.mode&0o170000;node.mode=ty|(mode&0o7777);node.ctime_ns=now_realtime_ns();return Ok(())},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let ino=crate::ext2::lookup(rel)?.rdev;return crate::ext2::chmod(ino as u32,mode&0o7777)},Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let ino=crate::ext4::lookup(rel)?.rdev;return crate::ext4::chmod(ino as u32,mode&0o7777)},None=>{}}
   let mut m=ROOT.lock();
  let idx=m.nodes[..m.len].iter().position(|n|&n.name[..n.name_len]==path.as_bytes()).ok_or(errno::ENOENT)?;
  let ty=m.nodes[idx].mode&0o170000;
  m.nodes[idx].mode=ty|(mode&0o7777);
+ m.nodes[idx].ctime_ns=now_realtime_ns();
+ let updated=m.nodes[idx];sync_root_aliases(&mut m,updated.ino,updated);
  Ok(())
 }
 pub fn chmod_ino(ino:u64,mode:u32)->Result<()>{
-  if let Some(fs_id)=tmpfs_fs_id(ino){let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==ino).ok_or(errno::ENOENT)?;let ty=node.mode&0o170000;node.mode=ty|(mode&0o7777);return Ok(())}
+ let node=inode_by_ino(ino).ok_or(errno::ENOENT)?;
+ if !can_chmod(&node){return Err(errno::EPERM)}
+ if crate::ext4::is_ext4_ino(ino){return crate::ext4::chmod((ino-crate::ext4::INO_BASE)as u32,mode&0o7777)}
+ if is_ext2_ino(ino){return crate::ext2::chmod((ino-0x100000)as u32,mode&0o7777)}
+  if let Some(fs_id)=tmpfs_fs_id(ino){let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==ino).ok_or(errno::ENOENT)?;let ty=node.mode&0o170000;node.mode=ty|(mode&0o7777);node.ctime_ns=now_realtime_ns();return Ok(())}
   let mut m=ROOT.lock();
  let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino).ok_or(errno::ENOENT)?;
  let ty=m.nodes[idx].mode&0o170000;
  m.nodes[idx].mode=ty|(mode&0o7777);
+ m.nodes[idx].ctime_ns=now_realtime_ns();
+ let updated=m.nodes[idx];sync_root_aliases(&mut m,updated.ino,updated);
  Ok(())
+}
+pub fn chown_path(path:&str,uid:Option<u32>,gid:Option<u32>)->Result<()>{
+ let node=lookup(path)?;
+ if !can_chown(&node,uid,gid){return Err(errno::EPERM)}
+ let route=route_path(path,current_mount_ns());
+ if route.ro{return Err(errno::EROFS)}
+ match route.kind{
+  Some(MountKind::Tmpfs)=>{
+   let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;
+   let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(route.fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;
+   let node=store.nodes[..store.len].iter_mut().enumerate().find(|(i,n)|store.linked[*i]&&n.ino!=0&&&n.name[..n.name_len]==rel.as_bytes()).map(|(_,n)|n).ok_or(errno::ENOENT)?;
+   if let Some(v)=uid{node.uid=v}if let Some(v)=gid{node.gid=v}node.ctime_ns=now_realtime_ns();return Ok(())
+  },
+  Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let ino=crate::ext2::lookup(rel)?.rdev;return crate::ext2::chown(ino as u32,uid,gid)},
+  Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let ino=crate::ext4::lookup(rel)?.rdev;return crate::ext4::chown(ino as u32,uid,gid)},
+  None=>{},
+ }
+ let mut m=ROOT.lock();
+ let idx=m.nodes[..m.len].iter().position(|n|&n.name[..n.name_len]==path.as_bytes()).ok_or(errno::ENOENT)?;
+ if let Some(v)=uid{m.nodes[idx].uid=v}if let Some(v)=gid{m.nodes[idx].gid=v}
+ m.nodes[idx].ctime_ns=now_realtime_ns();let updated=m.nodes[idx];sync_root_aliases(&mut m,updated.ino,updated);Ok(())
+}
+pub fn chown_ino(ino:u64,uid:Option<u32>,gid:Option<u32>)->Result<()>{
+ let node=inode_by_ino(ino).ok_or(errno::ENOENT)?;
+ if !can_chown(&node,uid,gid){return Err(errno::EPERM)}
+ if crate::ext4::is_ext4_ino(ino){return crate::ext4::chown((ino-crate::ext4::INO_BASE)as u32,uid,gid)}
+ if is_ext2_ino(ino){return crate::ext2::chown((ino-0x100000)as u32,uid,gid)}
+ if let Some(fs_id)=tmpfs_fs_id(ino){
+  let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;
+  let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==ino).ok_or(errno::ENOENT)?;
+  if let Some(v)=uid{node.uid=v}if let Some(v)=gid{node.gid=v}node.ctime_ns=now_realtime_ns();return Ok(())
+ }
+ let mut m=ROOT.lock();let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino).ok_or(errno::ENOENT)?;
+ if let Some(v)=uid{m.nodes[idx].uid=v}if let Some(v)=gid{m.nodes[idx].gid=v}
+ m.nodes[idx].ctime_ns=now_realtime_ns();let updated=m.nodes[idx];sync_root_aliases(&mut m,updated.ino,updated);Ok(())
 }
 pub fn truncate_path(path:&str,size:u64)->Result<()>{
   let route=route_path(path,current_mount_ns());
@@ -834,8 +904,8 @@ fn is_ext2_inode(n:&Inode)->bool{
  (n.mode&0o170000==S_IFREG||n.mode&0o170000==S_IFDIR)&&n.npages==0&&n.data.is_null()&&n.rdev!=0&&tmpfs_fs_id(n.ino).is_none()&&is_ext2_ino(n.ino)&&!crate::ext4::is_ext4_ino(n.ino)
 }
 pub fn truncate_ino(ino:u64,size:u64)->Result<()>{
+ if crate::ext4::is_ext4_ino(ino){return crate::ext4::truncate_file((ino-crate::ext4::INO_BASE)as u32,size)}
   if is_ext2_ino(ino){return crate::ext2::truncate((ino-0x100000) as u32,size)}
- if crate::ext4::is_ext4_ino(ino){return Err(errno::EROFS)}
    if let Some(fs_id)=tmpfs_fs_id(ino){let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==ino).ok_or(errno::ENOENT)?;if node.mode&0o170000==S_IFDIR{return Err(errno::EISDIR)}let keep=((size as usize+4095)/4096) as usize;if size<node.size&&!crate::fd::any_open_ino(ino){free_beyond(node,keep)}node.size=size;let now=now_realtime_ns();node.mtime_ns=now;node.ctime_ns=now;return Ok(())}
   let mut m=ROOT.lock();
   let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino).ok_or(errno::ENOENT)?;
@@ -901,7 +971,7 @@ fn subject_pid(subject:ProcSubject)->u32{match subject{ProcSubject::SelfProc=>cr
 fn proc_file_name(name:&str)->bool{matches!(name,"cmdline"|"environ"|"status"|"stat"|"statm"|"maps")}
 fn proc_sys_name(name:&str)->bool{matches!(name,"cpuinfo"|"meminfo"|"uptime"|"version"|"loadavg"|"mounts"|"slop-stats")}
 fn num_str<'a>(v:u32,buf:&'a mut[u8;12])->&'a str{let mut i=buf.len();let mut x=v;loop{i-=1;buf[i]=b'0'+(x%10)as u8;x/=10;if x==0{break}}core::str::from_utf8(&buf[i..]).unwrap_or("0")}
-fn proc_dir_inode(path:&str,ino:u64)->Inode{let mut name=[0u8;NAME_MAX+1];let b=path.as_bytes();let n=core::cmp::min(b.len(),NAME_MAX);name[..n].copy_from_slice(&b[..n]);Inode{ino,mode:S_IFDIR|0o555,name,name_len:n,indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0}}
+fn proc_dir_inode(path:&str,ino:u64)->Inode{let mut name=[0u8;NAME_MAX+1];let b=path.as_bytes();let n=core::cmp::min(b.len(),NAME_MAX);name[..n].copy_from_slice(&b[..n]);Inode{ino,mode:S_IFDIR|0o555,uid:0,gid:0,name,name_len:n,indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0}}
 fn put_bytes(out:&mut[u8],off:&mut usize,s:&[u8]){let n=core::cmp::min(s.len(),out.len().saturating_sub(*off));out[*off..*off+n].copy_from_slice(&s[..n]);*off+=n;}
 fn comm_of(p:&crate::process::Process,out:&mut[u8;64])->usize{let path=&p.exe_path[..p.exe_len];let base=path.iter().rposition(|&b|b==b'/').map(|i|&path[i+1..]).unwrap_or(path);let n=core::cmp::min(base.len(),15);out[..n].copy_from_slice(&base[..n]);n}
 fn fd_link_target(fd:usize)->Option<([u8;128],usize)>{
@@ -1089,7 +1159,8 @@ pub fn symlink(target:&str,path:&str)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1]; let nl=path.len(); name[..nl].copy_from_slice(path.as_bytes());
   let now=now_realtime_ns();
-  let node=Inode{ino,mode:S_IFLNK|0o777,size:tb.len() as u64,capacity:tb.len() as u64,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now};
+  let (uid,gid)=current_fsids();
+  let node=Inode{ino,mode:S_IFLNK|0o777,uid,gid,size:tb.len() as u64,capacity:tb.len() as u64,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now};
  let idx=m.len; m.nodes[idx]=node; m.len+=1;
  Ok(node)
 }
@@ -1268,7 +1339,7 @@ pub fn lookup_in_namespace(path:&str,ns:u64)->Result<Inode>{
     Some(MountKind::Ext4)=>{crate::slop_stats::path_cache_miss();let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;let node=visible_inode(crate::ext4::lookup(rel)?,path)?;path_cache_put(path,ns,path_generation,node);return Ok(node)},
    None=>{}
   }
-   if path=="/"{let mut name=[0u8;NAME_MAX+1];name[0]=b'/';return Ok(Inode{ino:1,mode:S_IFDIR|0o755,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:1,atime_ns:0,mtime_ns:0,ctime_ns:0})}
+   if path=="/"{let mut name=[0u8;NAME_MAX+1];name[0]=b'/';return Ok(Inode{ino:1,mode:S_IFDIR|0o755,uid:0,gid:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:1,atime_ns:0,mtime_ns:0,ctime_ns:0})}
  if path=="/proc"||path.starts_with("/proc/"){
   return proc_lookup(path)
  }
@@ -1276,7 +1347,7 @@ pub fn lookup_in_namespace(path:&str,ns:u64)->Result<Inode>{
   return sys_lookup(path)
  }
  if path=="/mnt"{
-   let mut name=[0u8;NAME_MAX+1]; name[..4].copy_from_slice(b"/mnt"); return Ok(Inode{ino:0xb000,mode:S_IFDIR|0o755,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:4,atime_ns:0,mtime_ns:0,ctime_ns:0})
+   let mut name=[0u8;NAME_MAX+1]; name[..4].copy_from_slice(b"/mnt"); return Ok(Inode{ino:0xb000,mode:S_IFDIR|0o755,uid:0,gid:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:4,atime_ns:0,mtime_ns:0,ctime_ns:0})
  }
   let m=ROOT.lock();
  if !m.mounted{return Err(errno::ENOENT)}
@@ -1399,7 +1470,8 @@ pub fn mknod(path:&str,mode:u32,rdev:u64)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(path.as_bytes());
    let now=now_realtime_ns();
-  let node=Inode{ino,mode,size:0,capacity:0,data:core::ptr::null_mut(),rdev,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now};
+   let (uid,gid)=current_fsids();
+  let node=Inode{ino,mode,uid,gid,size:0,capacity:0,data:core::ptr::null_mut(),rdev,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now};
  let idx=m.len; m.nodes[idx]=node; m.len+=1;
  Ok(node)
 }
@@ -1425,17 +1497,17 @@ fn sys_fill(path:&str)->usize{
 fn sys_lookup(path:&str)->Result<Inode>{
  if path=="/sys"||path=="/sys/class"||path=="/sys/class/net"||path=="/sys/block"||path=="/sys/devices"||path=="/sys/kernel"||path=="/sys/fs"{
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
-   return Ok(Inode{ino:0xa000+path.len() as u64,mode:S_IFDIR|0o555,name,name_len:b.len(),indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
+   return Ok(Inode{ino:0xa000+path.len() as u64,mode:S_IFDIR|0o555,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
  }
  if path=="/sys/class/net/eth0"||path=="/sys/block/vda"{
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
-   return Ok(Inode{ino:0xa200+path.len() as u64,mode:S_IFDIR|0o555,name,name_len:b.len(),indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
+   return Ok(Inode{ino:0xa200+path.len() as u64,mode:S_IFDIR|0o555,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
  }
  if is_sys_file(path){
   let size=sys_fill(path);
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
   let ino=0xa100+path.len() as u64;
-   return Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
+   return Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
  }
  Err(errno::ENOENT)
 }
@@ -1444,7 +1516,7 @@ fn proc_file_inode(path:&str,subject:ProcSubject,file:&str)->Result<Inode>{
  let size=proc_fill(subject,file);
  let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); let n=core::cmp::min(b.len(),NAME_MAX); name[..n].copy_from_slice(&b[..n]);
  let ino=0x90000 + ((path.len() as u64)&0xfff);
-  Ok(Inode{ino,mode:S_IFREG|0o444,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
+  Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0})
 }
 
 fn proc_symlink(path:&str,target:&[u8])->Result<Inode>{
@@ -1454,5 +1526,5 @@ fn proc_symlink(path:&str,target:&[u8])->Result<Inode>{
  unsafe{core::slice::from_raw_parts_mut(phys_to_virt(frame)as*mut u8,target.len()).copy_from_slice(target)}
  let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
  let ino=0x93000 + path.len() as u64;
-  Ok(Inode{ino,mode:S_IFLNK|0o777,name,name_len:b.len(),indirect:0,dindirect:0,size:target.len() as u64,capacity:target.len() as u64,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],npages:1,atime_ns:0,mtime_ns:0,ctime_ns:0})
+  Ok(Inode{ino,mode:S_IFLNK|0o777,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:target.len() as u64,capacity:target.len() as u64,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],npages:1,atime_ns:0,mtime_ns:0,ctime_ns:0})
 }

@@ -240,6 +240,46 @@ fn read_inode_uncached(sb: &Super, inum: u32) -> Result<Inode, i64> {
 fn inode_len(inode: &Inode) -> u64 {
     (inode.i_size_lo as u64) | ((inode.i_size_high as u64) << 32)
 }
+fn inode_uid(inode:&Inode)->u32{
+ let hi=u16::from_le_bytes([inode.i_osd2[4],inode.i_osd2[5]]) as u32;
+ (inode.i_uid as u32)|(hi<<16)
+}
+fn inode_gid(inode:&Inode)->u32{
+ let hi=u16::from_le_bytes([inode.i_osd2[6],inode.i_osd2[7]]) as u32;
+ (inode.i_gid as u32)|(hi<<16)
+}
+fn set_inode_owner(inode:&mut Inode,uid:Option<u32>,gid:Option<u32>){
+ if let Some(v)=uid{
+  inode.i_uid=v as u16;
+  inode.i_osd2[4..6].copy_from_slice(&((v>>16)as u16).to_le_bytes());
+ }
+ if let Some(v)=gid{
+  inode.i_gid=v as u16;
+  inode.i_osd2[6..8].copy_from_slice(&((v>>16)as u16).to_le_bytes());
+ }
+}
+pub fn allocated_blocks(inum:u32)->Option<u64>{
+ let sb=superblock().ok()?;let inode=read_inode(&sb,inum).ok()?;
+ let hi=u16::from_le_bytes([inode.i_osd2[0],inode.i_osd2[1]]) as u64;
+ Some((inode.i_blocks_lo as u64)|(hi<<32))
+}
+pub fn chmod(inum:u32,mode:u32)->Result<(),i64>{
+ if !ready(){return Err(errno::ENODEV)}
+ let sb=superblock()?;let mut inode=read_inode(&sb,inum)?;
+ let ft=inode.i_mode&0o170000;
+ if ft!=0o100000&&ft!=0o040000{return Err(errno::EINVAL)}
+ inode.i_mode=ft|(mode&0o7777)as u16;
+ inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ write_inode(&sb,inum,&inode)
+}
+pub fn chown(inum:u32,uid:Option<u32>,gid:Option<u32>)->Result<(),i64>{
+ if !ready(){return Err(errno::ENODEV)}
+ if uid.is_none()&&gid.is_none(){return Ok(())}
+ let sb=superblock()?;let mut inode=read_inode(&sb,inum)?;
+ set_inode_owner(&mut inode,uid,gid);
+ inode.i_ctime=(crate::time::realtime_ns()/1_000_000_000)as u32;
+ write_inode(&sb,inum,&inode)
+}
 fn is_extents(inode: &Inode) -> bool {
     (inode.i_flags & EXTENTS_FL) != 0
 }
@@ -364,6 +404,8 @@ fn make_vfs_inode(path: &str, inum: u32, inode: &Inode, sb: &Super) -> vfs::Inod
         } else {
             mode
         },
+        uid: inode_uid(inode),
+        gid: inode_gid(inode),
         size,
         capacity: size,
         indirect: 0,
@@ -1195,8 +1237,10 @@ pub fn create_file(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
     let mut inode = read_inode(&sb, inum)?;
     inode.i_mode = 0o100000 | (mode & 0o7777) as u16;
+    let (uid,gid)=crate::task::with_current_process(|p|(p.fsuid,p.fsgid)).unwrap_or((0,0));
     inode.i_uid = 0;
     inode.i_gid = 0;
+    set_inode_owner(&mut inode,Some(uid),Some(gid));
     inode.i_size_lo = 0;
     inode.i_size_high = 0;
     inode.i_atime = t;
@@ -1235,8 +1279,10 @@ pub fn symlink_path(path:&str,target:&str)->Result<crate::vfs::Inode,i64>{
  let inum=alloc_inode(&sb,false)?;
  let tm=(crate::time::realtime_ns()/1_000_000_000)as u32;
  let mut inode=read_inode(&sb,inum)?;
- inode.i_mode=0o120000|0o777;
- inode.i_uid=0;inode.i_gid=0;
+  inode.i_mode=0o120000|0o777;
+  let (uid,gid)=crate::task::with_current_process(|p|(p.fsuid,p.fsgid)).unwrap_or((0,0));
+  inode.i_uid=0;inode.i_gid=0;
+  set_inode_owner(&mut inode,Some(uid),Some(gid));
  inode.i_size_lo=t.len() as u32;inode.i_size_high=0;
  inode.i_atime=tm;inode.i_ctime=tm;inode.i_mtime=tm;inode.i_dtime=0;
  inode.i_links_count=1;inode.i_blocks_lo=0;inode.i_flags=0;
@@ -1365,8 +1411,10 @@ pub fn mkdir_path(path: &str, mode: u32) -> Result<crate::vfs::Inode, i64> {
     let t = (crate::time::realtime_ns() / 1_000_000_000) as u32;
     let mut inode = read_inode(&sb, inum)?;
     inode.i_mode = 0o040000 | (mode & 0o7777) as u16;
+    let (uid,gid)=crate::task::with_current_process(|p|(p.fsuid,p.fsgid)).unwrap_or((0,0));
     inode.i_uid = 0;
     inode.i_gid = 0;
+    set_inode_owner(&mut inode,Some(uid),Some(gid));
     inode.i_size_lo = bs as u32;
     inode.i_size_high = 0;
     inode.i_atime = t;

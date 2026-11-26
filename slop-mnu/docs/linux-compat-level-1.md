@@ -68,9 +68,10 @@ or hangs, Linux-compatible errno/blocking/lifetime on the covered paths.
   complete slowly (tens of seconds) or stall; 1-4 threads are Stable.
   Repro saved in test logs; do not use for latency-sensitive work.
 - **ext4** (normal ops, create/write/extend/truncate, mkdir/rmdir/unlink/
-  rename, fsync): functional batteries pass on scratch images, but
-  **no JBD2, no journal replay, no crash recovery** — not for important
-  data. See `docs/linux-driver-status.md` and `docs/known-limitations.md`.
+  rename, chmod/chown, stat metadata, fsync): functional batteries pass on
+  scratch images, but **no JBD2, no journal replay, no crash recovery** —
+  not for important data. See `docs/linux-driver-status.md` and
+  `docs/known-limitations.md`.
 - **8 vCPU**: boots and runs core tests; scheduling/latency limits
   documented per-test; not part of the Stable gate.
 - **TCG (no KVM)**: smoke-tested only; timing-sensitive tests may be slow.

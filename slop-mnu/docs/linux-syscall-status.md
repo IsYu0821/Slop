@@ -25,7 +25,8 @@ send/recv/sendto/recvfrom/sendmsg/recvmsg/sendmmsg, getsockopt/
 setsockopt (SO_TYPE/SO_REUSEADDR/SO_PASSCRED/SO_PEERCRED/SO_RCVTIMEO),
 SCM_RIGHTS/SCM_CREDENTIALS incl. MSG_CMSG_CLOEXEC, getpeername/
 getsockname, symlink/readlink, mkdir/rmdir/unlink/link/rename/mknod/mknodat,
-truncate/ftruncate/fallocate, chmod/fchmod/fchown, utimens, fsync/
+truncate/ftruncate/fallocate, chmod/fchmod/fchmodat/chown/fchown/lchown/
+fchownat, utimens, fsync/
 fdatasync/sync, getdents, chdir/getcwd, mount/umount (test harness),
 statfs/fstatfs, sysinfo, getrlimit/setrlimit, getrusage, uname,
 sched_getaffinity (report-only subset), getcpu, eventfd2, signalfd4,
