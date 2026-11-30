@@ -201,6 +201,13 @@ fn mmap_dispatch(a:[u64;6])->i64{
  let anon=fl & MAP_ANON != 0;
  let writable=a[2] & 0x2 != 0;
  let shared=fl & MAP_SHARED != 0;
+ if !anon {
+  if let Some(id)=crate::task::with_current_process(|p|p.fds.get(fd as usize)).flatten(){
+   if let Some(crate::fd::OpenKind::Drm(d))=crate::fd::kind(id){
+    return match crate::drm::mmap_dumb(d,a[0] as usize,a[1] as usize,a[2],fl,a[5]){Ok(v)=>v as i64,Err(e)=>errno::neg(e)};
+   }
+  }
+ }
  let is_anon_file=crate::task::with_current_process(|p|{
   p.fds.get(fd as usize).and_then(|id|crate::fd::kind(id)).map_or(false,|k|matches!(k,crate::fd::OpenKind::IoUring))
  }).unwrap_or(false);
@@ -286,6 +293,7 @@ fn sys_fstat(fd:u64,ptr:u64)->i64 {let id=match fd_id(fd){Some(id)=>id,None=>ret
   Some(crate::fd::OpenKind::CharDevice(dev))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=dev;},
   Some(crate::fd::OpenKind::BlockDevice(dev))=>{st.st_mode=crate::vfs::S_IFBLK|0o666;st.st_nlink=1;st.st_rdev=dev;st.st_size=crate::driver::virtio_blk::capacity() as i64*512;},
   Some(crate::fd::OpenKind::Inotify)|Some(crate::fd::OpenKind::SignalFd(_))|Some(crate::fd::OpenKind::Netlink)|Some(crate::fd::OpenKind::IoUring)|Some(crate::fd::OpenKind::PidFd(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;},
+  Some(crate::fd::OpenKind::Drm(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=(226u64<<8)|0;},
   None=>return errno::neg(errno::EBADF),
  }
  st.st_blksize=4096;copy_obj(ptr,&st)}
@@ -755,6 +763,7 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
    errno::neg(errno::ENOTTY)
   }
   Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg),
+  Some(crate::fd::OpenKind::Drm(d))=>crate::drm::ioctl(d,cmd,arg),
   _=>errno::neg(errno::ENOTTY)
  }
 }
@@ -1013,6 +1022,7 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),
        Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),
        Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),
+       Some(crate::fd::OpenKind::Drm(d))=>crate::drm::has_event(d),
        _=>false,
       };
       let writable=match crate::fd::kind(id){
@@ -2714,6 +2724,7 @@ fn epoll_revents(events:u32,id:u32)->u32{
   crate::fd::OpenKind::SignalFd(mask)=>crate::fd::signalfd_readable(mask),
   crate::fd::OpenKind::TimerFd(_,_)=>true,
   crate::fd::OpenKind::PidFd(pid)=>crate::task::pid_exited(pid),
+  crate::fd::OpenKind::Drm(d)=>crate::drm::has_event(d),
   _=>false,
  };
  let writable=match kind{

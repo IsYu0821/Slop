@@ -159,6 +159,23 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn available() -> bool { ENABLED.load(Ordering::Relaxed) }
 
+/// Live GOP scanout geometry: (base_va, byte_len, width, height,
+/// stride_pixels, format) with format 0 = XRGB8888, 1 = XBGR8888.
+pub fn geometry() -> Option<(u64, u64, u32, u32, u32, u32)> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let f = FB.lock();
+    if f.base == 0 || f.width == 0 || f.height == 0 || f.stride == 0 {
+        return None;
+    }
+    let len = (f.stride as u64).saturating_mul(f.height as u64).saturating_mul(4);
+    if len == 0 {
+        return None;
+    }
+    Some((f.base, len, f.width, f.height, f.stride, if f.bgr { 1 } else { 0 }))
+}
+
 /// Map and clear the console. `format`: 0 = RGBR8, 1 = BGRR8.
 pub fn init(base_pa: u64, size: u64, width: u32, height: u32, stride: u32, format: u32) -> bool {
     if base_pa == 0 || width == 0 || width > 4096 || height == 0 || height > 4096 {

@@ -24,6 +24,7 @@ pub mod task;
 pub mod time;
 pub mod vfs;
 pub mod device;
+pub mod drm;
 pub mod ext2;
 pub mod ext4;
 pub mod inotify;

@@ -79,9 +79,19 @@ or hangs, Linux-compatible errno/blocking/lifetime on the covered paths.
   documented per-test; not part of the Stable gate.
 - **TCG (no KVM)**: smoke-tested only; timing-sensitive tests may be slow.
 
+- **DRM/KMS UAPI subset** (`/dev/dri/card0`, one virtual connector/
+  encoder/CRTC/primary plane): VERSION, GETRESOURCES, GETCONNECTOR,
+  GETENCODER, GETCRTC, SETCRTC, GETPLANERESOURCES, GETPLANE, CREATE/
+  MAP/DESTROY_DUMB, ADDFB/ADDFB2 (+GETFB/GETFB2), RMFB, PAGE_FLIP with
+  completion events, GETCAP/SET_CLIENT_CAP, SET/DROP_MASTER. Page flip
+  copies the framebuffer to the GOP scanout synchronously, then queues
+  the event; there is no vsync, so tearing is possible. Verified by
+  `tools/drm-test.sh` (raw-ioctl client, modeset, double-buffer flips
+  with events, repeated open/close, no leaks; SMP1/SMP4 KVM + SMP1 TCG).
+
 ## Unsupported (explicitly refused, never faked)
 
-- DRM/KMS, Wayland, X11/Xwayland, OpenSSH client/server, D-Bus: ENOSYS.
+- Wayland, X11/Xwayland, OpenSSH client/server, D-Bus: ENOSYS.
 - `.ko` beyond the documented EDU vertical (see `docs/linux-driver-status.md`).
 - systemd units, containers/namespaces beyond UTS/pid basics, auditors,
   32-bit ELFs.

@@ -75,6 +75,8 @@ pub fn ioctl(major:u32,minor:u32,cmd:u64,arg:u64)->i64{
 pub fn init_devtmpfs(){
  let _=crate::vfs::mkdir("/dev",0o755);
  let _=crate::vfs::mkdir("/dev/input",0o755);
+ let _=crate::vfs::mkdir("/dev/dri",0o755);
+ let _=crate::vfs::mknod("/dev/dri/card0",0o020000|0o666,((crate::drm::DRM_MAJOR as u64)<<8)|0);
  let nodes=[
   ("/dev/null",0o20666,NULL_MAJOR,NULL_MINOR),
   ("/dev/zero",0o20666,ZERO_MAJOR,ZERO_MINOR),

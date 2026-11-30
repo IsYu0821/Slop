@@ -33,9 +33,12 @@ listed here as limited is expected to work per the Stable lists.
   external inaccessibility is not a Slop failure.
 - **Drivers**: only the EDU vertical + in-tree virtio-blk/net, e1000,
   AHCI, NVMe, xHCI are verified. Arbitrary `.ko` are refused unless
-  they match the published profile. No DRM/KMS, GPU, sound, Wi-Fi,
+  they match the published profile. No GPU, sound, Wi-Fi,
   USB function drivers. QEMU/KVM only; no bare-metal verification.
-- **GUI**: none (no DRM/KMS, Wayland, X11). No systemd, no containers.
+- **GUI**: DRM/KMS UAPI subset only (`/dev/dri/card0`, dumb buffers,
+  modeset, page-flip events; software copy to the GOP scanout, no
+  vsync/tearing protection); no Wayland, no X11. No systemd,
+  no containers.
 
 ## Software scope
 
