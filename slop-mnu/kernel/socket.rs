@@ -172,7 +172,14 @@ pub fn connect_bytes(id:u8,raw:&[u8])->Result<(),i64>{
   if slot.0.is_none(){*slot=(Some(id),Some(server));drop(q);SOCKS[listener as usize].lock().acceptq.wake_all();return Ok(())}
  }
  drop(q);
- let _=server;
+ /* Pending queue full: undo the pairing and release the server endpoint
+    so a refused connect does not leak a socket. The client socket stays
+    open but unconnected, like Linux after a failed connect. */
+ {
+  let mut c=SOCKS[id as usize].lock();
+  c.peer=None;c.state=SockState::Unbound;
+ }
+ SOCKS[server as usize].lock().free();
  Err(errno::ECONNREFUSED)
 }
 pub const SOCK_NONBLOCK:u32=0o4000;
