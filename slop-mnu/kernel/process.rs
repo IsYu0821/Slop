@@ -117,8 +117,9 @@ impl Process{
  let iouring=!anon && self.fds.get(fd as usize).map(|id|matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::IoUring))).unwrap_or(false);
  if anon&&(fd!=-1){return Err(crate::errno::EINVAL)}
  if !anon && !iouring &&(fd<0||offset%4096!=0){return Err(crate::errno::EINVAL)}
- if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
- if !anon && !iouring &&(flags&MAP_SHARED!=0){return Err(crate::errno::ENODEV)}
+  if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
+  let shared_memfd=!anon&&!iouring&&(flags&MAP_SHARED!=0)&&fd>=0&&self.fds.get(fd as usize).and_then(|id|match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>Some(crate::vfs::inode_is_memfd_shared(n.ino)),_=>None}).unwrap_or(false);
+  if !anon && !iouring &&(flags&MAP_SHARED!=0)&&!shared_memfd{return Err(crate::errno::ENODEV)}
   let size=Self::up(len as u64)?;
   let mut vf=Self::vm_flags(prot)?;
   if !iouring&&flags&MAP_SHARED!=0{vf.0|=VmFlags::SHARED.0;}
@@ -129,8 +130,8 @@ impl Process{
   (VmKind::Anon,false)
  }else{
   let id=self.fds.get(fd as usize).ok_or(crate::errno::EBADF)?;
-  let inode=match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>{return Err(crate::errno::ENODEV)}};
-  if prot&2!=0{return Err(crate::errno::ENODEV)}
+   let inode=match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>{return Err(crate::errno::ENODEV)}};
+   if prot&2!=0&&!shared_memfd{return Err(crate::errno::ENODEV)}
   (VmKind::File{ino:inode.ino,offset}, flags&MAP_PRIVATE!=0)
  };
  let start=if flags&MAP_FIXED!=0{if addr&4095!=0{return Err(crate::errno::EINVAL)}
@@ -252,8 +253,17 @@ impl Process{
   crate::slop_stats::demand_fault();
   match vma.kind {
    VmKind::File{ino,offset}=>{
-    crate::slop_stats::file_fault();
-    let frame=crate::memory::alloc_frame().ok_or(())?;
+     crate::slop_stats::file_fault();
+     if vma.flags.contains(VmFlags::SHARED)&&crate::vfs::inode_is_memfd_shared(ino){
+      let file_off=offset + (page as u64 - vma.start as u64);
+      let pi=(file_off/4096)as usize;
+      if let Some(frame)=crate::vfs::memfd_shared_frame(ino,pi){
+       root.map_page(&phys,page as u64,frame,pf).map_err(|_|{let _=crate::memory::release_frame(frame);})?;
+       return Ok(())
+      }
+      return Err(())
+     }
+     let frame=crate::memory::alloc_frame().ok_or(())?;
     unsafe{phys.table(frame).fill(0);}
     let file_off=offset + (page as u64 - vma.start as u64);
     let mut buf=[0u8;4096];

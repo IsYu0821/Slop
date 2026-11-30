@@ -1411,6 +1411,28 @@ pub fn inode_by_ino(ino:u64)->Option<Inode>{
   let node=m.nodes[..m.len].iter().find(|n|n.ino==ino)?;
    Some(*node)
   }
+pub fn inode_is_memfd_shared(ino:u64)->bool{
+ let m=ROOT.lock();
+ match m.nodes[..m.len].iter().find(|n|n.ino==ino){
+  Some(n)=>n.name_len>7&&n.name[..7]==*b"/memfd:",
+  None=>false,
+ }
+}
+pub fn memfd_shared_frame(ino:u64,pi:usize)->Option<u64>{
+ let mut m=ROOT.lock();
+ let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino)?;
+ if m.nodes[idx].name_len<=7||m.nodes[idx].name[..7]!=*b"/memfd:"{return None}
+ let mut node=m.nodes[idx];
+ if (pi as u64)*4096>=node.size{return None}
+ let virt=ensure_page_of(&mut node,pi).ok()?;
+ m.nodes[idx]=node;
+ let base=crate::arch::x86_64::phys::PHYS_BASE;
+ let kimage=crate::arch::x86_64::phys::KIMAGE_BASE;
+ if virt<base||virt>=kimage||virt&4095!=0{return None}
+ let pa=virt-base;
+ crate::memory::refcount_inc(pa);
+ Some(pa)
+}
 pub fn root_nlink(ino:u64)->u32{let m=ROOT.lock();m.nodes[..m.len].iter().find(|n|n.ino==ino).map(|n|n.nlink).unwrap_or(1)}
 fn sync_root_aliases(m:&mut Mount,ino:u64,updated:Inode){
  for n in &mut m.nodes[..m.len]{if n.ino==ino{let name=n.name;let name_len=n.name_len;*n=updated;n.name=name;n.name_len=name_len;}}

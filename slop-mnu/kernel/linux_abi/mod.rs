@@ -2305,11 +2305,13 @@ fn sys_get_robust_list(pid:u32,headptr:u64,lenptr:u64)->i64{
 }
 
 fn sys_timerfd_create(clock:i32,flags:u64)->i64{
+ const TFD_NONBLOCK:u64=0x800;const TFD_CLOEXEC:u64=0x80000;
  if clock!=0 && clock!=1{return errno::neg(errno::EINVAL)}
- if flags&!3!=0{return errno::neg(errno::EINVAL)}
+ if flags&!(TFD_NONBLOCK|TFD_CLOEXEC)!=0{return errno::neg(errno::EINVAL)}
  let first=crate::arch::x86_64::apic::ticks().saturating_add(crate::time::ns_to_ticks_ceil(1_000_000_000));
- let id=match crate::fd::alloc_file(crate::fd::OpenKind::TimerFd(first,0)){Ok(v)=>v,Err(e)=>return errno::neg(e)};
- match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>fd as i64,Some(Err(e))=>{crate::fd::release(id);errno::neg(e)},None=>{crate::fd::release(id);errno::neg(errno::ESRCH)}}
+ let status=if flags&TFD_NONBLOCK!=0{crate::fd::O_NONBLOCK}else{0};
+ let id=match crate::fd::alloc_file_flags(crate::fd::OpenKind::TimerFd(first,0),status){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>{if flags&TFD_CLOEXEC!=0{let _=crate::task::with_current_process(|q|q.fds.set_close_exec(fd as usize,true));}fd as i64},Some(Err(e))=>{crate::fd::release(id);errno::neg(e)},None=>{crate::fd::release(id);errno::neg(errno::ESRCH)}}
 }
 fn sys_eventfd2(init:u64,flags:u64)->i64{
  const EFD_SEMAPHORE:u64=1;const EFD_NONBLOCK:u64=0x800;const EFD_CLOEXEC:u64=0x80000;
