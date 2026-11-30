@@ -189,7 +189,7 @@ fn make_vfs_inode(path:&str,inum:u32,inode:&Inode,sb:&Super)->vfs::Inode{
  let gid_hi=u16::from_le_bytes([inode.i_osd2[6],inode.i_osd2[7]])as u32;
  let mut name=[0u8;127+1];
  let b=path.as_bytes(); let nl=b.len().min(127); name[..nl].copy_from_slice(&b[..nl]);
-  vfs::Inode{ino: (inum as u64)+0x100000, mode: if mode & 0o170000==0 {vfs::S_IFREG| (mode&0o777)} else {mode}, uid:(inode.i_uid as u32)|(uid_hi<<16),gid:(inode.i_gid as u32)|(gid_hi<<16), size, capacity:size, indirect:0, dindirect:0, data:core::ptr::null_mut(), rdev:inum as u64, pages:[0;8], npages:0, name, name_len:nl,atime_ns:(inode.i_atime as i64)*1_000_000_000,mtime_ns:(inode.i_mtime as i64)*1_000_000_000,ctime_ns:(inode.i_ctime as i64)*1_000_000_000}
+  vfs::Inode{ino: (inum as u64)+0x100000, mode: if mode & 0o170000==0 {vfs::S_IFREG| (mode&0o777)} else {mode}, uid:(inode.i_uid as u32)|(uid_hi<<16),gid:(inode.i_gid as u32)|(gid_hi<<16), size, capacity:size, indirect:0, dindirect:0, data:core::ptr::null_mut(), rdev:inum as u64, pages:[0;8], npages:0, name, name_len:nl,atime_ns:(inode.i_atime as i64)*1_000_000_000,mtime_ns:(inode.i_mtime as i64)*1_000_000_000,ctime_ns:(inode.i_ctime as i64)*1_000_000_000,nlink:inode.i_links_count as u32}
 }
 /* Resolve an already-open file by on-disk inode number (for page faults and
    other ino-keyed paths that cannot re-walk a pathname). No name attached. */

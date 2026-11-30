@@ -17,8 +17,11 @@ listed here as limited is expected to work per the Stable lists.
 ## Storage and filesystems
 
 - **ext4 is Experimental**: normal ops, create/write/extend/sparse/
-  large-file/truncate, mkdir/rmdir/unlink/rename, chmod/chown, stat metadata
-  and fsync work on scratch images, but there is **no JBD2, no journal
+  large-file/fragmented/truncate, mkdir/rmdir/unlink/rename, chmod/chown,
+  stat metadata and fsync work on scratch images. Writes support depth-0
+  and depth-1 extent trees; deeper-tree mutation, unwritten-extent
+  conversion, external xattrs, flex_bg, metadata checksums, 64BIT and
+  other unsupported features are refused. There is **no JBD2, no journal
   replay and no crash recovery**. Do not use for important data. ext2 +
   tmpfs + initramfs root are Stable.
 - **No crash-consistency testing**: power-loss/replay scenarios are

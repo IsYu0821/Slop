@@ -52,6 +52,7 @@ run_gate ext2 sh tools/ext4-test.sh
 run_gate ext4-battery sh tools/ext4-test.sh
 run_gate ext4-sparse sh tools/ext4-sparse-test.sh
 run_gate ext4-large sh tools/ext4-large-test.sh
+run_gate ext4-fragmented sh tools/ext4-fragmented-test.sh
 run_gate fsync sh tools/glibc-fsync-test.sh
 run_gate nvme sh tools/nvme-test.sh
 run_gate ahci sh tools/ahci-test.sh

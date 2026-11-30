@@ -181,17 +181,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::EXIT=>crate::task::exit(a[0] as i32), nr::EXIT_GROUP=>crate::task::exit_group(a[0] as i32), _=>errno::neg(errno::ENOSYS),
 }}
 fn fd_id(fd:u64)->Option<u32>{let r=crate::task::with_current_process(|p|p.fds.get(fd as usize)).flatten();r}
-fn fd_nlink(ino:u64,rdev:u64)->u32{
- if crate::vfs::is_ext2_ino(ino)&&rdev!=0&&rdev<=u32::MAX as u64{
-  crate::ext2::nlink(rdev as u32)
- }else if crate::ext4::is_ext4_ino(ino){
-  crate::ext4::nlink(rdev as u32)
-  }else if let Some(fs_id)=crate::vfs::tmpfs_fs_id(ino){
-   crate::vfs::tmpfs_nlink(fs_id,ino)
-  }else if ino>=crate::vfs::ROOT_INO_BASE{
-   crate::vfs::root_nlink(ino)
-  }else{1}
- }
+
 fn set_stat_times(st:&mut Stat,node:&crate::vfs::Inode){
  let (as_,an)=(node.atime_ns.div_euclid(1_000_000_000),node.atime_ns.rem_euclid(1_000_000_000));
  let (ms,mn)=(node.mtime_ns.div_euclid(1_000_000_000),node.mtime_ns.rem_euclid(1_000_000_000));
@@ -278,7 +268,7 @@ fn sys_write(fd:u64,ptr:u64,len:u64)->i64 {
 }
 fn sys_close(fd:u64)->i64{unit(crate::fd::close(fd as usize))}
 fn set_stat_node(st:&mut Stat,node:&crate::vfs::Inode){
- st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=fd_nlink(node.ino,node.rdev)as u64;
+ st.st_ino=node.ino;st.st_mode=node.mode;st.st_nlink=node.nlink as u64;
  st.st_uid=node.uid;st.st_gid=node.gid;st.st_size=node.size as i64;
  st.st_rdev=crate::vfs::inode_rdev(node);st.st_blksize=4096;
  st.st_blocks=crate::vfs::inode_allocated_blocks(node.ino,node.rdev).unwrap_or((node.size+511)/512)as i64;
@@ -561,8 +551,9 @@ fn sys_fcntl(fd:usize,cmd:u64,arg:u64)->i64{
 }
 fn copy_path<'a>(ptr:u64,out:&'a mut[u8])->Result<&'a str,i64>{for i in 0..out.len(){crate::usercopy::copy_from_user(&mut out[i..i+1],ptr as usize+i)?;if out[i]==0{return core::str::from_utf8(&out[..i]).map_err(|_|errno::EINVAL)}}Err(errno::ENAMETOOLONG)}
 fn sys_openat(dirfd:i64,path:u64,flags:u64,mode:u64)->i64{
- const AT_FDCWD:i64=-100; if flags&!0o37777777!=0{return errno::neg(errno::EINVAL)}
- let (out,n)=match at_resolve(dirfd,path,true){Ok(v)=>v,Err(e)=>return e};
+ const AT_FDCWD:i64=-100;const O_CREAT:u64=0o100;const O_EXCL:u64=0o200; if flags&!0o37777777!=0{return errno::neg(errno::EINVAL)}
+ let follow=flags&(O_CREAT|O_EXCL)!=(O_CREAT|O_EXCL);
+ let (out,n)=match at_resolve(dirfd,path,follow){Ok(v)=>v,Err(e)=>return e};
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
   open_common(p,flags,mode)
 }
@@ -813,14 +804,14 @@ fn sys_writev(fd:u64,ptr:u64,count:i32)->i64{
 fn sys_getdents64(fd:u64,ptr:u64,count:i32)->i64{
  if count<=0{return errno::neg(errno::EINVAL)}
  let id=match fd_id(fd){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
- let inode=match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>return errno::neg(errno::ENOTDIR)};
- let path=match core::str::from_utf8(&inode.name[..inode.name_len]){Ok(p)=>p,Err(_)=>return errno::neg(errno::EINVAL)};
- let start=crate::fd::offset_get(id);
+  let inode=match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>n,_=>return errno::neg(errno::ENOTDIR)};
+  if inode.mode&0o170000!=crate::vfs::S_IFDIR{return errno::neg(errno::ENOTDIR)}
+  let start=crate::fd::offset_get(id);
  let mut buf=[0u8;1024];
  let mut off=0usize;
  let cap=core::cmp::min(count as usize,buf.len());
  let mut saw_entry=false;
- let (emitted,next)=match crate::vfs::readdir_from(path,start,|ino,mode,name,next_cookie|{
+  let (emitted,next)=match crate::vfs::readdir_from_ino(inode.ino,start,|ino,mode,name,next_cookie|{
   saw_entry=true;
   let b=name.as_bytes();let nl=core::cmp::min(b.len(),63);let reclen=(19+nl+1+7)&!7;
   if off+reclen>cap{return false}
@@ -880,7 +871,7 @@ fn sys_statx(dirfd:i64,path:u64,flags:u64,mask:u64,buf:u64)->i64{
  let mut st=Statx::zeroed();
  st.stx_ino=inode.ino;
   st.stx_mode=inode.mode as u16;
-  st.stx_nlink=fd_nlink(inode.ino,inode.rdev);
+    st.stx_nlink=inode.nlink;
   st.stx_size=inode.size;
  st.stx_blksize=4096;
  st.stx_blocks=crate::vfs::inode_allocated_blocks(inode.ino,inode.rdev).unwrap_or((inode.size+511)/512);
@@ -1984,33 +1975,27 @@ fn open_common(p:&str,flags:u64,mode:u64)->i64{
  const O_TRUNC:u64=0o1000;const O_EXCL:u64=0o200;
  /* Read-only mounts reject write-intent opens, like Linux (EROFS at
     open, not just at write). Access mode, CREAT and TRUNC all count. */
- if (flags&0o3==0o1||flags&0o3==0o2||flags&O_CREAT!=0||flags&O_TRUNC!=0)&&crate::vfs::path_readonly(p){
-  return errno::neg(errno::EROFS);
- }
- /* O_CREAT|O_EXCL must fail when the path already exists (lock files,
-    git index.lock, etc.). */
- if flags&(O_CREAT|O_EXCL)==(O_CREAT|O_EXCL)&&crate::vfs::lookup(p).is_ok(){
-  return errno::neg(errno::EEXIST);
- }
+  if (flags&0o3==0o1||flags&0o3==0o2||flags&O_CREAT!=0||flags&O_TRUNC!=0)&&crate::vfs::path_readonly_in_namespace(p,crate::task::with_current_process(|p|p.ns_mnt).unwrap_or(1)){
+   return errno::neg(errno::EROFS);
+  }
  let mut status=0u32;
  if flags&O_APPEND!=0{status|=crate::fd::O_APPEND}
  if flags&O_NONBLOCK!=0{status|=crate::fd::O_NONBLOCK}
   let access=(flags&0o3)as u32;
   let create_mode={let umask=crate::task::with_current_process(|p|p.umask).unwrap_or(0);(mode as u32&0o7777)&!umask};
-  let opened=if flags&O_CREAT!=0{crate::fd::create_open_flags_access(p,create_mode,status,access)}else{crate::fd::open_flags_access(p,status,access)};
-  match opened{
-   Ok(fd)=>{
-    if flags&O_TRUNC!=0{
-     if let Err(e)=crate::vfs::truncate_path(p,0){let _=crate::fd::close(fd as usize);return errno::neg(e)}
-    }
-   if flags&O_CLOEXEC!=0{let _=crate::task::with_current_process(|proc|proc.fds.set_close_exec(fd as usize,true));}
-   fd as i64
+   let truncate=flags&O_TRUNC!=0;
+   let opened=if flags&O_CREAT!=0{
+    if flags&O_EXCL!=0{crate::fd::create_open_exclusive_flags_access_truncate(p,create_mode,status,access,truncate)}else{crate::fd::create_open_flags_access_truncate(p,create_mode,status,access,truncate)}
+   }else{crate::fd::open_flags_access_truncate(p,status,access,truncate)};
+   match opened{
+    Ok(fd)=>{if flags&O_CLOEXEC!=0{let _=crate::task::with_current_process(|proc|proc.fds.set_close_exec(fd as usize,true));}fd as i64}
+    Err(e)=>errno::neg(e),
   }
-  Err(e)=>errno::neg(e),
  }
-}
 fn sys_open(path_ptr:u64,flags:u64,mode:u64)->i64{
- let (out,n)=match resolve_path_ptr(path_ptr){Ok(v)=>v,Err(e)=>return e};
+ const O_CREAT:u64=0o100;const O_EXCL:u64=0o200;
+ let resolved=if flags&(O_CREAT|O_EXCL)==(O_CREAT|O_EXCL){resolve_path_ptr_nofollow(path_ptr)}else{resolve_path_ptr(path_ptr)};
+ let (out,n)=match resolved{Ok(v)=>v,Err(e)=>return e};
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  open_common(p,flags,mode)
 }
@@ -2414,10 +2399,10 @@ fn sys_readlink(path_ptr:u64,buf:u64,bufsiz:u64)->i64{
 fn sys_close_range(first:usize,last:usize,flags:u64)->i64{
  if flags!=0{return errno::neg(errno::EINVAL)}
  let mut fd=first;
- while fd<=last && fd<32{
-  let _=crate::task::with_current_process(|p|p.fds.close(fd));
-  fd+=1;
- }
+  while fd<=last && fd<32{
+   let _=crate::fd::close(fd);
+   fd+=1;
+  }
  0
 }
 fn sys_getcpu(cpu:u64,node:u64)->i64{
@@ -2933,11 +2918,12 @@ fn sys_unshare(flags:u64)->i64{
  const CLONE_NEWUTS:u64=0x04000000; const CLONE_NEWIPC:u64=0x08000000; const CLONE_NEWUSER:u64=0x10000000; const CLONE_NEWPID:u64=0x20000000; const CLONE_NEWNET:u64=0x40000000; const CLONE_NEWCGROUP:u64=0x02000000; const CLONE_NEWTIME:u64=0x00000080; const CLONE_NEWNS:u64=0x00020000;
  if flags & !(CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET|CLONE_NEWCGROUP|CLONE_NEWTIME|CLONE_NEWNS)!=0{return errno::neg(errno::EINVAL)}
  let privileged_flags=CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWPID|CLONE_NEWNET|CLONE_NEWCGROUP|CLONE_NEWTIME|CLONE_NEWNS;
- if flags&privileged_flags!=0&&flags&CLONE_NEWUSER==0&&!current_has_cap(CAP_SYS_ADMIN){return errno::neg(errno::EPERM)}
- let r=crate::task::with_current_process(|p|{
-  if flags&CLONE_NEWUTS!=0{p.ns_uts=crate::task::alloc_ns();}
-  if flags&CLONE_NEWIPC!=0{p.ns_ipc=crate::task::alloc_ns();}
-   if flags&CLONE_NEWNS!=0{let ns=crate::task::alloc_ns();crate::vfs::clone_mount_namespace(p.ns_mnt,ns)?;p.ns_mnt=ns;}
+  if flags&privileged_flags!=0&&flags&CLONE_NEWUSER==0&&!current_has_cap(CAP_SYS_ADMIN){return errno::neg(errno::EPERM)}
+  let cloned_ns=if flags&CLONE_NEWNS!=0{let source=crate::task::with_current_process(|p|p.ns_mnt).unwrap_or(1);let ns=crate::task::alloc_ns();if let Err(e)=crate::vfs::clone_mount_namespace(source,ns){return errno::neg(e)}Some(ns)}else{None};
+  let r=crate::task::with_current_process(|p|{
+   if flags&CLONE_NEWUTS!=0{p.ns_uts=crate::task::alloc_ns();}
+   if flags&CLONE_NEWIPC!=0{p.ns_ipc=crate::task::alloc_ns();}
+    if let Some(ns)=cloned_ns{p.ns_mnt=ns;}
   if flags&CLONE_NEWPID!=0{p.ns_pid=crate::task::alloc_ns();}
   if flags&CLONE_NEWNET!=0{p.ns_net=crate::task::alloc_ns();}
   if flags&CLONE_NEWUSER!=0{p.ns_user=crate::task::alloc_ns();p.uid=0;p.gid=0;p.euid=0;p.egid=0;p.suid=0;p.sgid=0;p.cap_eff=u64::MAX;p.cap_prm=u64::MAX;}
@@ -3364,7 +3350,7 @@ fn recv_build_cmsg(msg:u64,anc:crate::socket::AncData,anc_trunc:bool,cloexec:boo
   match fd{
    Some(Ok(f))=>{newfds[i]=f;},
    _=>{
-    for j in 0..i{let _=crate::task::with_current_process(|pr|{let _=pr.fds.close(newfds[j] as usize);});}
+    for j in 0..i{let _=crate::fd::close(newfds[j] as usize);}
     for j in i..anc.nfds{crate::fd::release(anc.fds[j]);}
     return Err(errno::EMFILE);
    },
@@ -3386,13 +3372,13 @@ fn recv_build_cmsg(msg:u64,anc:crate::socket::AncData,anc_trunc:bool,cloexec:boo
    let total=cmsg_align(need);
    for b in cmsg.iter_mut().take(total).skip(need){*b=0;}
    if crate::usercopy::copy_to_user(ctl as usize+off,&cmsg[..total]).is_err(){
-    for j in 0..anc.nfds{let _=crate::task::with_current_process(|pr|{let _=pr.fds.close(newfds[j] as usize);});}
+    for j in 0..anc.nfds{let _=crate::fd::close(newfds[j] as usize);}
     return Err(errno::EFAULT);
    }
    off+=total;
   }else{
    /* No room: close ALL received fds (Linux drops undescribed ones). */
-   for j in 0..anc.nfds{let _=crate::task::with_current_process(|pr|{let _=pr.fds.close(newfds[j] as usize);});}
+   for j in 0..anc.nfds{let _=crate::fd::close(newfds[j] as usize);}
    truncated=true;
   }
  }

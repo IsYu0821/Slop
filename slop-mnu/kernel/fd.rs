@@ -27,6 +27,7 @@ static mut IOURING_MAP_REFS:[u32;MAX_OPEN]=[0;MAX_OPEN];
 static mut IOURING_CLOSING:[bool;MAX_OPEN]=[false;MAX_OPEN];
 
 const FREE_FD:i32=-1;
+const RESERVED_FD:i32=-2;
 const CLOSE_WORDS:usize=MAX_FDS/64;
 const MAX_FD_TABLES:usize=64;
 const INVALID_FD_TABLE:u16=u16::MAX;
@@ -51,33 +52,36 @@ impl FdTable{
   for fd in 0..3{state.slots[fd]=ids[fd]as i32;}
   Ok(table)
  }
- pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let s=tables[self.id as usize].slots[fd];if s<0{None}else{Some(s as u32)}}
+  pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let s=tables[self.id as usize].slots[fd];if s<0{None}else{Some(s as u32)}}
+  pub fn reserve(&self)->Result<usize,i64>{let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let fd=(0..MAX_FDS).find(|&i|state.slots[i]==FREE_FD).ok_or(errno::EMFILE)?;state.slots[fd]=RESERVED_FD;Self::clear_close(state,fd);Ok(fd)}
+  pub fn install_reserved(&mut self,fd:usize,id:u32)->Result<i32,i64>{if fd>=MAX_FDS{return Err(errno::EBADF)}let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];if state.slots[fd]!=RESERVED_FD{return Err(errno::EBADF)}state.slots[fd]=id as i32;Self::clear_close(state,fd);Ok(fd as i32)}
+  pub fn cancel_reserved(&mut self,fd:usize){if fd>=MAX_FDS{return}let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];if state.slots[fd]==RESERVED_FD{state.slots[fd]=FREE_FD;Self::clear_close(state,fd);}}
  fn clear_close(state:&mut FdState,fd:usize){state.close_exec[fd/64]&=!(1u64<<(fd%64));}
  fn set_close_bit(state:&mut FdState,fd:usize){state.close_exec[fd/64]|=1u64<<(fd%64);}
  fn close_bit(state:&FdState,fd:usize)->bool{state.close_exec[fd/64]&(1u64<<(fd%64))!=0}
  pub fn install(&mut self,id:u32)->Result<i32,i64>{self.install_from(0,id)}
  pub fn install_from(&mut self,min:usize,id:u32)->Result<i32,i64>{
   let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
-  let fd=(min..MAX_FDS).find(|&i|state.slots[i]<0).ok_or(errno::EMFILE)?;
+   let fd=(min..MAX_FDS).find(|&i|state.slots[i]==FREE_FD).ok_or(errno::EMFILE)?;
   state.slots[fd]=id as i32;Self::clear_close(state,fd);Ok(fd as i32)
  }
  pub fn install_pair(&mut self,first:u32,second:u32)->Result<(i32,i32),i64>{
   let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];
-  let a=(0..MAX_FDS).find(|&i|state.slots[i]<0).ok_or(errno::EMFILE)?;
-  let b=match (a+1..MAX_FDS).find(|&i|state.slots[i]<0){Some(v)=>v,None=>return Err(errno::EMFILE)};
+   let a=(0..MAX_FDS).find(|&i|state.slots[i]==FREE_FD).ok_or(errno::EMFILE)?;
+   let b=match (a+1..MAX_FDS).find(|&i|state.slots[i]==FREE_FD){Some(v)=>v,None=>return Err(errno::EMFILE)};
   state.slots[a]=first as i32;state.slots[b]=second as i32;Self::clear_close(state,a);Self::clear_close(state,b);Ok((a as i32,b as i32))
  }
- pub fn replace(&mut self,fd:usize,id:u32)->Result<(),i64>{
-  if fd>=MAX_FDS{return Err(errno::EBADF)}
-  let old={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];state.slots[fd]=id as i32;Self::clear_close(state,fd);old};
+  pub fn replace(&mut self,fd:usize,id:u32)->Result<(),i64>{
+   if fd>=MAX_FDS{return Err(errno::EBADF)}
+   let old={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];if old==RESERVED_FD{return Err(errno::EBUSY)}state.slots[fd]=id as i32;Self::clear_close(state,fd);old};
   if old>=0{let old=old as u32;release_closed(old);}
   Ok(())
  }
- pub fn close(&mut self,fd:usize)->Result<(),i64>{
-  if fd>=MAX_FDS{return Err(errno::EBADF)}
-  let old={let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];if old<0{return Err(errno::EBADF)}state.slots[fd]=FREE_FD;Self::clear_close(state,fd);old as u32};
-  release_closed(old);Ok(())
- }
+  pub fn detach(&mut self,fd:usize)->Result<u32,i64>{
+   if fd>=MAX_FDS{return Err(errno::EBADF)}
+   let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let old=state.slots[fd];if old<0{return Err(errno::EBADF)}state.slots[fd]=FREE_FD;Self::clear_close(state,fd);Ok(old as u32)
+  }
+  pub fn close(&mut self,fd:usize)->Result<(),i64>{let old=self.detach(fd)?;release_closed(old);Ok(())}
  pub fn get_close_exec(&self,fd:usize)->Option<bool>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let state=&tables[self.id as usize];if state.slots[fd]<0{None}else{Some(Self::close_bit(state,fd))}}
  pub fn set_close_exec(&mut self,fd:usize,v:bool)->Result<(),i64>{
   if fd>=MAX_FDS{return Err(errno::EBADF)}
@@ -95,7 +99,7 @@ impl FdTable{
   let out=Self::alloc_empty()?;let mut ids=[0u32;MAX_FDS];let mut count=0;
   {let mut tables=FD_TABLES.lock();let src=&tables[self.id as usize];let slots=src.slots;let close_exec=src.close_exec;
    for &slot in &slots{if slot>=0{ids[count]=slot as u32;count+=1;}}
-   let dst=&mut tables[out.id as usize];dst.slots=slots;dst.close_exec=close_exec;}
+    let dst=&mut tables[out.id as usize];dst.slots=slots;dst.close_exec=close_exec;for slot in &mut dst.slots{if *slot==RESERVED_FD{*slot=FREE_FD;}}}
   for &id in &ids[..count]{incref(id);}
   Ok(out)
  }
@@ -149,6 +153,13 @@ pub fn resource_self_test()->bool{
 }
 
 pub fn alloc_file(kind:OpenKind)->Result<u32,i64>{alloc_file_flags(kind,0)}
+fn alloc_file_reservation()->Result<u32,i64>{
+ let mut t=OPEN.lock();let id=t.iter().enumerate().position(|(i,s)|s.is_none()&&!unsafe{IOURING_CLOSING[i]}).ok_or(errno::EMFILE)?;
+ t[id]=Some(OpenFile{refs:1,offset:0,flags:0,access:O_RDONLY,kind:OpenKind::Console});Ok(id as u32)
+}
+fn configure_file_reservation(id:u32,kind:OpenKind,flags:u32,access:u32)->Result<(),i64>{
+ let mut t=OPEN.lock();let f=t.get_mut(id as usize).and_then(Option::as_mut).ok_or(errno::EBADF)?;f.kind=kind;f.flags=flags&STATUS_MASK;f.access=access&O_ACCMODE;Ok(())
+}
 fn default_access(kind:OpenKind)->u32{match kind{OpenKind::PipeRead(_)|OpenKind::SignalFd(_)|OpenKind::TimerFd(_,_)|OpenKind::PidFd(_)|OpenKind::Epoll|OpenKind::Inotify=>O_RDONLY,OpenKind::PipeWrite(_)=>O_WRONLY,_=>O_RDWR}}
 pub fn alloc_file_flags(kind:OpenKind,flags:u32)->Result<u32,i64>{alloc_file_access(kind,flags,default_access(kind))}
 pub fn alloc_file_access(kind:OpenKind,flags:u32,access:u32)->Result<u32,i64>{
@@ -164,27 +175,37 @@ pub fn release(id:u32){release_inner(id,false)}
    while other descriptors keep the description alive (Linux semantics). */
 pub fn release_closed(id:u32){release_inner(id,true)}
 fn release_inner(id:u32,closed:bool){
- let (kind,last)={let mut t=OPEN.lock();match t.get_mut(id as usize).and_then(Option::as_mut){None=>return,Some(f)=>{f.refs-=1;let last=f.refs==0;let k=f.kind;if last{t[id as usize]=None;}(k,last)}}};
+ let (kind,last)={let mut t=OPEN.lock();match t.get_mut(id as usize).and_then(Option::as_mut){None=>return,Some(f)=>{if f.refs==0{return}f.refs-=1;(f.kind,f.refs==0)}}};
  if closed{if let OpenKind::Inode(n)=kind{crate::record_lock::on_close(crate::task::current_pid(),n.ino);}}
   if !last{return}
   crate::linux_abi::epoll_remove_id(id);
   crate::flock::release(id);crate::record_lock::release_ofd(id);
   match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
-   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino)&&!any_open_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32);}},
+   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32,id);}},
    OpenKind::Epoll=>crate::linux_abi::epoll_destroy(id as usize),
    _=>{}}
+  let mut t=OPEN.lock();if let Some(f)=t.get_mut(id as usize).and_then(Option::as_mut){if f.refs==0{t[id as usize]=None;}}
 }
-pub fn kind(id:u32)->Option<OpenKind>{OPEN.lock()[id as usize].map(|f|f.kind)}
+ pub fn kind(id:u32)->Option<OpenKind>{OPEN.lock()[id as usize].filter(|f|f.refs!=0).map(|f|f.kind)}
 /* True when any open file description refers to the given inode number.
    Unlinking such a file must not recycle its frames: the open
    descriptions keep working on them, like Linux anonymous inodes. */
 pub fn any_open_ino(ino:u64)->bool{
+  let t=OPEN.lock();
+  for slot in t.iter().flatten(){
+   if let OpenKind::Inode(n)=slot.kind{if n.ino==ino{return true}}
+  }
+  false
+}
+pub fn any_other_open_ino(ino:u64,exclude:u32)->bool{
  let t=OPEN.lock();
- for slot in t.iter().flatten(){
-  if let OpenKind::Inode(n)=slot.kind{if n.ino==ino{return true}}
+ for (i,slot) in t.iter().enumerate(){
+  if i as u32==exclude{continue}
+  if let Some(f)=slot{if let OpenKind::Inode(n)=f.kind{if n.ino==ino{return true}}}
  }
  false
 }
+pub fn inode_is_open(ino:u64)->bool{any_open_ino(ino)}
 /* Reprograms a signalfd mask (signalfd(fd, mask) with a valid fd). */
 pub fn signalfd_set_mask(id:u32,mask:u64){if let Some(f)=OPEN.lock()[id as usize].as_mut(){if let OpenKind::SignalFd(m)=&mut f.kind{*m=mask;}}}
 /* Readiness for poll/select/epoll: a signalfd is readable when any masked
@@ -265,41 +286,73 @@ fn signalfd_read(mask:u64,dst:&mut[u8],id:u32)->Result<usize,i64>{
 pub fn offset_get(id:u32)->u64{OPEN.lock()[id as usize].map(|f|f.offset).unwrap_or(0)}
 /* Positional variants used by pread64/pwrite64; they ignore the file offset. */
 pub fn read_at(id:u32,off:u64,dst:&mut[u8])->Result<usize,i64>{
- let f=OPEN.lock()[id as usize].ok_or(errno::EBADF)?;
- if f.access==O_WRONLY{return Err(errno::EBADF)}
- match f.kind{
-  OpenKind::Inode(n)=>vfs::read_off(n,off,dst),
-  OpenKind::PipeRead(p)=>crate::pipe::read(p,dst,f.flags&O_NONBLOCK!=0),
-  OpenKind::Socket(s)=>crate::socket::recv(s,dst,f.flags&O_NONBLOCK!=0),
-  _=>Err(errno::EBADF),
- }
+  let f={OPEN.lock()[id as usize].ok_or(errno::EBADF)?};
+  if f.access==O_WRONLY{return Err(errno::EBADF)}
+  match f.kind{
+   OpenKind::Inode(n)=>vfs::read_off(n,off,dst),
+   OpenKind::PipeRead(p)=>crate::pipe::read(p,dst,f.flags&O_NONBLOCK!=0),
+   OpenKind::Socket(s)=>crate::socket::recv(s,dst,f.flags&O_NONBLOCK!=0),
+   _=>Err(errno::EBADF),
+  }
 }
 pub fn write_at(id:u32,off:u64,src:&[u8])->Result<usize,i64>{
- let f=OPEN.lock()[id as usize].ok_or(errno::EBADF)?;
- if f.access==O_RDONLY{return Err(errno::EBADF)}
- match f.kind{
-  OpenKind::Inode(n)=>vfs::write_off(n,off,src),
-  OpenKind::PipeWrite(p)=>crate::pipe::write(p,src,f.flags&O_NONBLOCK!=0),
-  OpenKind::Socket(s)=>{crate::socket::send(s,src,f.flags&O_NONBLOCK!=0)},
-  _=>Err(errno::EBADF),
- }
+  let f={OPEN.lock()[id as usize].ok_or(errno::EBADF)?};
+  if f.access==O_RDONLY{return Err(errno::EBADF)}
+  match f.kind{
+   OpenKind::Inode(n)=>vfs::write_off(n,off,src),
+   OpenKind::PipeWrite(p)=>crate::pipe::write(p,src,f.flags&O_NONBLOCK!=0),
+   OpenKind::Socket(s)=>{crate::socket::send(s,src,f.flags&O_NONBLOCK!=0)},
+   _=>Err(errno::EBADF),
+  }
 }
 pub fn offset_set(id:u32,v:u64){if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset=v}}
 
+struct OpenContext{fds:FdTable,ns:u64,uid:u32,gid:u32}
+struct OpenReservation{id:u32,fds:FdTable,fd:usize,committed:bool}
+impl OpenReservation{
+ fn new(mut fds:FdTable)->Result<Self,i64>{let fd=fds.reserve()?;let id=match alloc_file_reservation(){Ok(id)=>id,Err(e)=>{fds.cancel_reserved(fd);return Err(e)}};Ok(Self{id,fds,fd,committed:false})}
+ fn configure(&self,kind:OpenKind,flags:u32,access:u32)->Result<(),i64>{configure_file_reservation(self.id,kind,flags,access)}
+ fn commit(mut self)->Result<i32,i64>{let fd=self.fds.install_reserved(self.fd,self.id)?;self.committed=true;Ok(fd)}
+}
+impl Drop for OpenReservation{fn drop(&mut self){if !self.committed{release(self.id);self.fds.cancel_reserved(self.fd);}}}
+fn open_context()->Result<OpenContext,i64>{
+ crate::task::with_current_process(|p|OpenContext{fds:p.fds.clone_incref(),ns:p.ns_mnt,uid:p.fsuid,gid:p.fsgid}).ok_or(errno::ESRCH)
+}
+fn inode_kind(inode:vfs::Inode)->OpenKind{if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)}}
 pub fn open(path:&str)->Result<i32,i64>{open_flags_access(path,0,O_RDWR)}
 pub fn open_flags(path:&str,status:u32)->Result<i32,i64>{open_flags_access(path,status,O_RDWR)}
-pub fn open_flags_access(path:&str,status:u32,access:u32)->Result<i32,i64>{let inode=vfs::lookup(path)?;let kind=if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)};let id=alloc_file_access(kind,status,access)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
+pub fn open_flags_access(path:&str,status:u32,access:u32)->Result<i32,i64>{open_flags_access_truncate(path,status,access,false)}
+pub fn open_flags_access_truncate(path:&str,status:u32,access:u32,truncate:bool)->Result<i32,i64>{
+ let context=open_context()?;
+ let reservation=OpenReservation::new(context.fds)?;
+ {let _topology=vfs::topology_guard();if (access==O_WRONLY||access==O_RDWR||truncate)&&vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let inode=vfs::lookup_in_namespace(path,context.ns)?;reservation.configure(inode_kind(inode),status,access)?;if truncate{if let OpenKind::Inode(n)=inode_kind(inode){vfs::truncate_ino_locked(n.ino,0)?;}}}
+ reservation.commit()
+}
 /* O_CREAT path: creates the node when missing, then opens it. */
 pub fn create_open(path:&str,mode:u32)->Result<i32,i64>{create_open_flags_access(path,mode,0,O_WRONLY)}
 pub fn create_open_flags(path:&str,mode:u32,status:u32)->Result<i32,i64>{create_open_flags_access(path,mode,status,O_WRONLY)}
-pub fn create_open_flags_access(path:&str,mode:u32,status:u32,access:u32)->Result<i32,i64>{let inode=match vfs::lookup(path){Ok(n)=>n,Err(_)=>vfs::create(path,mode)?};let id=alloc_file_access(if inode.mode&0o170000==0o020000{OpenKind::CharDevice(inode.rdev)}else if inode.mode&0o170000==0o060000{OpenKind::BlockDevice(inode.rdev)}else{OpenKind::Inode(inode)},status,access)?;match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>Ok(fd),Some(Err(e))=>{release(id);Err(e)},None=>{release(id);Err(errno::ESRCH)}}}
+pub fn create_open_flags_access(path:&str,mode:u32,status:u32,access:u32)->Result<i32,i64>{create_open_flags_access_truncate(path,mode,status,access,false)}
+pub fn create_open_flags_access_truncate(path:&str,mode:u32,status:u32,access:u32,truncate:bool)->Result<i32,i64>{create_open_flags_access_inner(path,mode,status,access,false,truncate)}
+pub fn create_open_exclusive_flags_access(path:&str,mode:u32,status:u32,access:u32)->Result<i32,i64>{create_open_flags_access_inner(path,mode,status,access,true,false)}
+pub fn create_open_exclusive_flags_access_truncate(path:&str,mode:u32,status:u32,access:u32,truncate:bool)->Result<i32,i64>{create_open_flags_access_inner(path,mode,status,access,true,truncate)}
+fn create_open_flags_access_inner(path:&str,mode:u32,status:u32,access:u32,exclusive:bool,truncate:bool)->Result<i32,i64>{
+ let context=open_context()?;
+ let reservation=OpenReservation::new(context.fds)?;
+ {let _topology=vfs::topology_guard();if vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let current=match vfs::lookup_in_namespace(path,context.ns){
+  Ok(n)if exclusive=>return Err(errno::EEXIST),
+  Ok(n)=>n,
+  Err(e)if e==errno::ENOENT=>vfs::create_locked_in_namespace(path,mode,context.ns,context.uid,context.gid)?,
+  Err(e)=>return Err(e)
+ };reservation.configure(inode_kind(current),status,access)?;if truncate{if let OpenKind::Inode(n)=inode_kind(current){vfs::truncate_ino_locked(n.ino,0)?;}}}
+ reservation.commit()
+}
 pub fn close(fd:usize)->Result<(),i64>{
  /* The descriptor-table close drops one reference; the socket itself is
     freed only when its last reference goes away (via the saved kind).
     Closing it unconditionally here would break processes that still
     share the description after fork (EPIPE/EOF on live peers). */
- crate::task::with_current_process(|p|p.fds.close(fd)).unwrap_or(Err(errno::ESRCH))?;
- Ok(())
+ let id=match crate::task::with_current_process(|p|p.fds.detach(fd)){Some(Ok(id))=>id,Some(Err(e))=>return Err(e),None=>return Err(errno::ESRCH)};
+ release_closed(id);Ok(())
 }
 pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
  let(kind,offset,flags,access)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset,f.flags,f.access)};

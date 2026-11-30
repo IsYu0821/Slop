@@ -10,6 +10,7 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <stdint.h>
 #include <time.h>
 struct slop_statx_ts { int64_t tv_sec; uint32_t tv_nsec; uint32_t __reserved; };
@@ -38,6 +39,15 @@ int main(void) {
         memset(target61, 'b', 61); target61[61] = 0;
         if (symlink("", "/mntw/xdiag4/empty-link") != -1 || errno != ENOENT) {
             printf("ext4m: empty symlink errno=%d\n", errno); return 1;
+        }
+        if (symlink("missing-exclusive-target", "/mntw/xdiag4/dangling-exclusive") ||
+            open("/mntw/xdiag4/dangling-exclusive", O_CREAT|O_EXCL|O_RDWR, 0600) != -1 || errno != EEXIST ||
+            lstat("/mntw/xdiag4/dangling-exclusive", &st) || !S_ISLNK(st.st_mode) ||
+            readlink("/mntw/xdiag4/dangling-exclusive", readback, sizeof(readback)) != 24 ||
+            memcmp(readback, "missing-exclusive-target", 24) ||
+            stat("/mntw/xdiag4/missing-exclusive-target", &st) == 0 ||
+            unlink("/mntw/xdiag4/dangling-exclusive")) {
+            printf("ext4m: exclusive dangling symlink failed errno=%d\n", errno); return 1;
         }
         if (symlink(target60, "/mntw/xdiag4/link60") || symlink(target61, "/mntw/xdiag4/link61") ||
             readlink("/mntw/xdiag4/link60", readback, sizeof(readback)) != 60 ||
@@ -174,6 +184,14 @@ int main(void) {
             printf("ext4m: ftruncate shrink failed\n"); return 1;
         }
         close(fd);
+        fd = open(meta, O_CREAT|O_WRONLY|O_TRUNC, 0644);
+        if (fd < 0 || fstat(fd, &st) || st.st_size != 0) {
+            printf("ext4m: open truncate failed\n"); return 1;
+        }
+        if (write(fd, "metadata\n", 9) != 9) {
+            printf("ext4m: metadata restore write failed\n"); close(fd); return 1;
+        }
+        close(fd);
         if (chmod(meta, 0640) || chown(meta, 123, 456)) {
             printf("ext4m: metadata restore failed\n"); return 1;
         }
@@ -262,12 +280,15 @@ int main(void) {
         fd = open(life, O_CREAT|O_RDWR, 0600);
         if (fd < 0 || write(fd, "before-unlink", 13) != 13) { printf("ext4m: lifetime create failed\n"); return 1; }
         int alias = open(life, O_RDONLY);
-        if (alias < 0 || unlink(life) || stat(life, &st) == 0) { printf("ext4m: lifetime unlink failed\n"); return 1; }
+        if (alias < 0) { printf("ext4m: lifetime alias failed errno=%d\n", errno); return 1; }
+        if (unlink(life)) { printf("ext4m: lifetime unlink failed errno=%d\n", errno); return 1; }
+        if (stat(life, &st) == 0) { printf("ext4m: lifetime path remains\n"); return 1; }
         if (lseek(fd, 0, SEEK_SET) || read(fd, rb, 13) != 13 || memcmp(rb, "before-unlink", 13) ||
             write(fd, "-after", 6) != 6 || lseek(alias, 0, SEEK_SET) || read(alias, rb, 13) != 13 ||
-            memcmp(rb, "before-unlink", 13)) { printf("ext4m: open-unlink io failed\n"); return 1; }
+            memcmp(rb, "before-unlink", 13)) { printf("ext4m: open-unlink io failed errno=%d\n", errno); return 1; }
         close(alias);
-        if (fstat(fd, &st) || st.st_nlink != 0 || st.st_size != 19) { printf("ext4m: orphan fstat bad\n"); return 1; }
+        if (fstat(fd, &st)) { printf("ext4m: orphan fstat failed errno=%d\n", errno); return 1; }
+        if (st.st_nlink != 0 || st.st_size != 19) { printf("ext4m: orphan fstat bad nlink=%llu size=%lld\n", (unsigned long long)st.st_nlink, (long long)st.st_size); return 1; }
         close(fd);
     }
     {
@@ -285,9 +306,58 @@ int main(void) {
     }
     if (rmdir("/mntw/xdiag4/rename-sub") != 0) { printf("ext4m: rmdir failed\n"); return 1; }
     if (rmdir("/mntw/xdiag4/sub2") != 0) { printf("ext4m: duplicate mkdir cleanup failed\n"); return 1; }
+    if (mkdir("/mntw/xdiag4/open-dir", 0755) != 0) { printf("ext4m: open dir setup failed\n"); return 1; }
+    int dirfd = open("/mntw/xdiag4/open-dir", O_RDONLY|O_DIRECTORY);
+    if (dirfd < 0 || rmdir("/mntw/xdiag4/open-dir") != 0) { printf("ext4m: open dir rmdir failed\n"); return 1; }
+    DIR *dir = fdopendir(dup(dirfd));
+    if (!dir) { printf("ext4m: open dir fdopendir failed\n"); return 1; }
+    struct dirent *de;
+    int dots = 0;
+    while ((de = readdir(dir)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) dots++;
+    }
+    closedir(dir);
+    close(dirfd);
+    if (dots != 2) { printf("ext4m: open dir entries bad dots=%d\n", dots); return 1; }
     /* verify gone */
     if (open("/mntw/xdiag4/newfile.bin", O_RDONLY) >= 0) { printf("ext4m: newfile still exists\n"); return 1; }
     if (open("/mntw/xdiag4/newfile.link", O_RDONLY) >= 0) { printf("ext4m: link still exists\n"); return 1; }
+    if (mkdir("/mntw/tmpfs-check", 0755) != 0 || mount("tmpfs", "/mntw/tmpfs-check", "tmpfs", 0, NULL) != 0) {
+        printf("ext4m: tmpfs setup failed errno=%d\n", errno); return 1;
+    }
+    static unsigned char tail[4096];
+    fd = open("/mntw/tmpfs-check/tail.bin", O_CREAT|O_RDWR, 0600);
+    if (fd < 0) { printf("ext4m: tmpfs tail create failed\n"); return 1; }
+    memset(tail, 0x6b, sizeof(tail));
+    if (write(fd, tail, sizeof(tail)) != (ssize_t)sizeof(tail) || ftruncate(fd, 1) || ftruncate(fd, 4096) ||
+        pread(fd, tail, sizeof(tail), 0) != (ssize_t)sizeof(tail) || tail[0] != 0x6b) {
+        printf("ext4m: tmpfs tail truncate failed\n"); return 1;
+    }
+    for (size_t i = 1; i < sizeof(tail); i++) {
+        if (tail[i] != 0) { printf("ext4m: tmpfs stale tail at=%zu\n", i); return 1; }
+    }
+    close(fd);
+    if (unlink("/mntw/tmpfs-check/tail.bin")) { printf("ext4m: tmpfs tail unlink failed\n"); return 1; }
+    if (umount("/mntw/tmpfs-check") || rmdir("/mntw/tmpfs-check")) { printf("ext4m: tmpfs cleanup failed errno=%d\n", errno); return 1; }
+    {
+        const char *limited = "/mntw/xdiag4/emfile-truncate.bin";
+        int seed = open(limited, O_CREAT|O_RDWR, 0600);
+        if (seed < 0 || write(seed, "012345678", 9) != 9) { printf("ext4m: emfile seed failed\n"); return 1; }
+        close(seed);
+        int held[600];
+        int count = 0;
+        while (count < 600) {
+            int h = open(limited, O_RDONLY);
+            if (h < 0) break;
+            held[count++] = h;
+        }
+        if (count == 600 || errno != EMFILE) { printf("ext4m: fd exhaustion setup count=%d errno=%d\n", count, errno); return 1; }
+        if (open(limited, O_WRONLY|O_TRUNC) != -1 || errno != EMFILE || stat(limited, &st) || st.st_size != 9) {
+            printf("ext4m: truncate on EMFILE changed file errno=%d size=%lld\n", errno, (long long)st.st_size); return 1;
+        }
+        while (count > 0) close(held[--count]);
+        if (unlink(limited)) { printf("ext4m: emfile cleanup failed\n"); return 1; }
+    }
     printf("EXT4M_OK\n");
     return 0;
 }
