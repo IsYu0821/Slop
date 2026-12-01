@@ -1055,7 +1055,12 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
   /* A handled signal interrupts the wait, like wait4 and friends. */
   if crate::task::has_deliverable_signal(){return errno::neg(errno::EINTR)}
   if infinite{
-   crate::task::block_current();
+   /* No single waitqueue covers a multi-fd poll set, and block_current()
+      has no wakeup source for socket readiness, so a wakeup arriving
+      between the check above and sleep would be lost forever. Re-check
+      on a bounded tick like the timeout path instead of sleeping
+      indefinitely. */
+   crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000u64));
    continue
   }
   if to_ns==0{return 0}
