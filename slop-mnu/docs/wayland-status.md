@@ -69,6 +69,18 @@
   at xdg i=0 with EPIPE on the client side. Needs deeper
   libwayland-server/Slop interaction investigation; unblocks
   weston-simple-shm and visual composition.
+- Instruction-level identification (guest, verified via runtime
+  address survey): rip maps to `libwayland-server.so.0.22.0`
+  file offset `0xd348` (base `0x410000012000` derived from
+  `wl_display_create` file offset `0xc7e0` vs runtime
+  `0x41000001e7e0`; libc base `0x410000032000` separately).
+  Faulting instruction is `mov (%rbx),%edi` with
+  `rbx=0x7ffffff000` (stack-top page, user read, non-present).
+  Stack growth itself is healthy (1.2MB recursion probe passes
+  guest). Pure fork/waitpid 2000x passes guest, so the trigger
+  needs the SHM+fd+protocol combination, not fork or SHM
+  alone. Next step is a fault-context VMA/PTE dump at crash
+  (bounded ring, not default-on logging).
 - No standalone compositor binary, no desktop shell,
   no window manager, no Xwayland, no X11 clients.
 - DRM page flip is a synchronous GOP copy: no vsync,

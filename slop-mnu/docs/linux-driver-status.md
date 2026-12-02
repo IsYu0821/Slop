@@ -36,3 +36,18 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - QEMU/KVM only; no bare-metal verification.
 - Single published module profile; symbols outside it are refused.
 - No power management, no suspend/resume, no hotplug.
+
+## Next candidate (selected, not yet implemented)
+
+- **QEMU `ivshmem-plain` + minimal in-tree consumer**: PCI match/
+  probe, single BAR map, userspace-visible shared memory doorbell.
+  Chosen because it needs only PCI + BAR mmap (both present),
+  no DMA/IRQ for the basic path, and the result is verifiable
+  from guest userspace via shared-memory writes.
+- Gap to close first (common infra, no driver-specific hacks):
+  none for BAR-only bring-up; MSI doorbell + `poll()` wakeup
+  later need the Track 5 primitives (completion/wait queue).
+- Verification plan (when implemented): load, PCI match, probe,
+  BAR map, userspace write/read roundtrip, remove/unload,
+  reload 100x, leak checks, KVM SMP1/SMP4 + TCG SMP1.
+- Not started: NVMe/xHCI/GPU/Wi-Fi remain out of scope.
