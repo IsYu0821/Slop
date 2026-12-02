@@ -37,10 +37,16 @@ listed here as limited is expected to work per the Stable lists.
   USB function drivers. QEMU/KVM only; no bare-metal verification.
 - **GUI**: DRM/KMS UAPI subset only (`/dev/dri/card0`, dumb buffers,
   modeset, page-flip events; software copy to the GOP scanout, no
-  vsync/tearing protection); no Wayland, no X11 (a raw-protocol
-  Wayland compositor/client handshake exists only as the
-  `tools/wlvert-test.sh` self-vertical, not for unmodified clients).
-  No systemd, no containers.
+  vsync/tearing protection); no Wayland/X11 *servers* in the kernel
+  and no desktop policy anywhere in the kernel (see
+  `docs/kernel-userspace-boundary.md`). Raw Wayland wire coverage
+  exists only as userspace test fixtures (`tools/wlvert-test.sh`)
+  plus an unmodified-libwayland 1.22.0 self-vertical
+  (`tools/libwayland-test.sh`) whose test compositor also
+  covers an xdg-shell minimum (toplevel lifecycle, close,
+  protocol-error enforcement); still no unmodified Wayland
+  clients, no standalone compositor yet
+  (see `docs/wayland-status.md`). No systemd, no containers.
 
 ## Software scope
 
