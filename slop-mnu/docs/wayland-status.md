@@ -38,24 +38,36 @@
   weston-simple-damage are present on the host and are the
   first targets; deps are tiny).
 
-## Known Slop blocker (guest-only server crash)
+## Fixed Slop SHM/fd bugs (via `tools/shmfd-test.sh`)
+
+- VMA merge bug (`kernel/vm.rs`): adjacent same-file mmaps
+  (e.g. two 256KB SHM views of offset 0) were merged into one
+  VMA, corrupting file-offset math on faults (second view
+  resolved past the end → segfault). Fix: never merge File
+  VMAs. Verified by shmfd (crashed at iteration 0 before,
+  runs cleanly after).
+- memfd inode leak: last close never freed anonymous memfd
+  inodes/pages (MAX_NODES=512 exhausted at ~400 memfds).
+  Fix: `vfs::free_memfd_anonymous` on last close
+  (`kernel/fd.rs` + `kernel/vfs.rs`). Verified by shmfd
+  600x lifecycle + 600x abandon (no ENOSPC, fd counts flat).
+
+## Known Slop blocker (guest-only libwayland crash)
 
 - `tools/libwayland-test.sh` xdg phase passes on host
   (LIBWAYLAND_OK, 110/110, no leaks, ASan clean for the
-  test logic) but the guest server segfaults deterministically
-  on the first xdg toplevel cycle (after pool/buffer/attach/
-  commit, when the client tears down; rip=0x41000001f348,
+  test logic) but the guest server still segfaults
+  deterministically on the first xdg toplevel cycle
+  (after pool/buffer/attach/commit; rip=0x41000001f348,
   user read from 0x7ffffff000). Core 100-cycle vertical
-  passes guest SMP1/SMP4 KVM + TCG. Bisection: no SHM pool
-  (NULL commit) passes guest; SHM pool + fd (even without
-  attach, even 256B pool, even without client destroys)
-  crashes. Buffer object verified sane (id/ver/iface) and
-  release send completes before the crash. UAF audit done
-  (xdg_win/srv_surf back-pointers, host + ASan clean).
+  passes guest SMP1/SMP4 KVM + TCG. This is a different bug
+  from the fixed VMA/memfd issues above (shmfd proves SHM/fd
+  passing + mmap + fork all work now). Buffer object verified
+  sane (id/ver/iface) and release send completes before the
+  crash. UAF audit done (xdg_win/srv_surf back-pointers).
   Repro: run `tools/libwayland-test.sh` on KVM; server dies
-  at xdg i=0 with EPIPE on the client side. Kernel-side
-  investigation (AF_UNIX recvmsg	fd-passing + disconnect
-  path) is open future work; unblocking it gates
+  at xdg i=0 with EPIPE on the client side. Needs deeper
+  libwayland-server/Slop interaction investigation; unblocks
   weston-simple-shm and visual composition.
 - No standalone compositor binary, no desktop shell,
   no window manager, no Xwayland, no X11 clients.

@@ -1419,6 +1419,21 @@ pub fn inode_is_memfd_shared(ino:u64)->bool{
   None=>false,
  }
 }
+/* Drop an anonymous memfd inode on last close. memfds are never linked
+   into a visible namespace, so removal is always safe namespace-wise.
+   Pages are freed; any still-mapped VMA faults to fresh zeros via the
+   generic path afterwards (mappings should be unmapped before last
+   close for full fidelity). Returns true if an entry was removed. */
+pub fn free_memfd_anonymous(ino:u64)->bool{
+ let mut m=ROOT.lock();
+ let idx=match m.nodes[..m.len].iter().position(|n|n.ino==ino){Some(i)=>i,None=>return false};
+ if m.nodes[idx].name_len<=7||m.nodes[idx].name[..7]!=*b"/memfd:"{return false}
+ let mut n=m.nodes[idx];
+ free_all_pages(&mut n);
+ for i in idx..m.len-1{m.nodes[i]=m.nodes[i+1];}
+ m.len-=1;
+ true
+}
 pub fn memfd_shared_frame(ino:u64,pi:usize)->Option<u64>{
  let mut m=ROOT.lock();
  let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino)?;

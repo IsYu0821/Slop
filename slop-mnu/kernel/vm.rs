@@ -22,11 +22,17 @@ impl Map{
   if start<crate::usercopy::USER_MIN||end>crate::usercopy::USER_MAX{return Err(crate::errno::ENOMEM)}
   /* Merge with a contiguous neighbor of the same kind/flags/cow instead
      of burning a slot per growth step (the brk path inserts one piece per
-     call, which otherwise exhausts the ledger). */
+     call, which otherwise exhausts the ledger).
+     File mappings are never merged: two adjacent mmaps of the same file
+     range (e.g. two SHM views of offset 0) share kind/flags but cover
+     different virtual ranges over the same file range. Merging them
+     corrupts file-offset math on faults (the second view would resolve
+     to file offsets past the end). */
+  let mergeable=match kind{VmKind::File{..}=>false,_=>true};
   for i in 0..self.len{
    let a=&self.areas[i];
-   let merge_prev=a.end==start&&a.kind==kind&&a.flags==flags&&a.cow==cow;
-   let merge_next=a.start==end&&a.kind==kind&&a.flags==flags&&a.cow==cow;
+   let merge_prev=mergeable&&a.end==start&&a.kind==kind&&a.flags==flags&&a.cow==cow;
+   let merge_next=mergeable&&a.start==end&&a.kind==kind&&a.flags==flags&&a.cow==cow;
    if merge_prev{self.areas[i].end=end;
     /* Absorb a following contiguous area when it matches. */
     if i+1<self.len&&self.areas[i+1].start==end&&self.areas[i+1].kind==kind&&self.areas[i+1].flags==flags&&self.areas[i+1].cow==cow{
