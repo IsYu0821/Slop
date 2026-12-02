@@ -2,7 +2,9 @@
 # Unmodified host libwayland conformance: libwayland-client +
 # libwayland-server + libwayland-cursor ( distro .so bytes, copied
 # unmodified) and wayland-scanner generated protocol code drive a
-# 100-cycle registry/bind/roundtrip vertical in-guest. No Slop patches
+# 100-cycle registry/bind/roundtrip vertical in-guest plus an
+# xdg-shell phase (toplevel lifecycles, server close, protocol-error
+# enforcement) against a userspace test compositor. No Slop patches
 # to the libraries: only canonical-path staging in the initramfs.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -19,15 +21,19 @@ cleanup() {
   rm -f tests/glibc/lib-x86_64/libwayland-server.so.0 tests/glibc/lib-x86_64/libwayland-cursor.so.0
   rm -f tests/glibc/lib-x86_64/libffi.so.8
   rm -rf tests/glibc/icons
-  rm -f build/libwayland-check build/wayland-protocol.c
+  rm -f build/libwayland-check build/wayland-protocol.c build/xdg-shell-protocol.c
   rm -f build/wayland-client-protocol.h build/wayland-server-protocol.h
+  rm -f build/xdg-client-protocol.h build/xdg-server-protocol.h
   rm -rf "$BACKUP_DIR"
 }
 trap cleanup EXIT INT TERM
 wayland-scanner private-code /usr/share/wayland/wayland.xml build/wayland-protocol.c
 wayland-scanner client-header /usr/share/wayland/wayland.xml build/wayland-client-protocol.h
 wayland-scanner server-header /usr/share/wayland/wayland.xml build/wayland-server-protocol.h
-gcc -O1 -Ibuild -o build/libwayland-check tests/libwayland-check.c build/wayland-protocol.c \
+wayland-scanner private-code /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml build/xdg-shell-protocol.c
+wayland-scanner client-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml build/xdg-client-protocol.h
+wayland-scanner server-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml build/xdg-server-protocol.h
+gcc -O1 -Ibuild -o build/libwayland-check tests/libwayland-check.c build/wayland-protocol.c build/xdg-shell-protocol.c \
   -lwayland-client -lwayland-server -lwayland-cursor
 cp build/libwayland-check tests/musl/libwayland-check
 mkdir -p tests/glibc/lib64 tests/glibc/lib-x86_64 tests/glibc/icons/DMZ-White/cursors
