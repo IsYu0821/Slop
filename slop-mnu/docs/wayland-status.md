@@ -77,9 +77,13 @@
   Faulting instruction is `mov (%rbx),%edi` with
   `rbx=0x7ffffff000` (stack-top page, user read, non-present).
   Stack growth itself is healthy (1.2MB recursion probe passes
-  guest). Pure fork/waitpid 2000x passes guest, so the trigger
-  needs the SHM+fd+protocol combination, not fork or SHM
-  alone. Next step is a fault-context VMA/PTE dump at crash
+  guest). Pure fork/waitpid 2000x passes guest; staged pidgen
+  matrix (fork, pipe, AF_UNIX, memfd, mmap, SCM_RIGHTS, shared
+  mappings, 8 phases x 200) passes guest KVM SMP1/SMP4 + TCG.
+  So basic fork/waitpid/SHM/fd-passing all work in isolation;
+  the xdg crash needs the full libwayland protocol
+  combination (not reproduced by raw-syscall equivalents).
+  Next step is a fault-context VMA/PTE dump at crash
   (bounded ring, not default-on logging).
 - No standalone compositor binary, no desktop shell,
   no window manager, no Xwayland, no X11 clients.
