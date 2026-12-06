@@ -1,5 +1,10 @@
 use crate::{boot::MemoryRegion,sync::SpinLock};
-pub const PAGE_SIZE:u64=4096;pub const USABLE:u32=1;const MAX_RANGES:usize=128;const RECYCLED:usize=65_536;const MAX_FRAMES:usize=65_536;
+pub const PAGE_SIZE:u64=4096;pub const USABLE:u32=1;const MAX_RANGES:usize=128;const RECYCLED:usize=65_536;/* Frames are refcounted for correct COW/MAP_SHARED lifetime. Cover
+   the full supported guest RAM range (up to 4 GiB = 1<<20 frames);
+   REFCOUNTS is 2 MiB of BSS. Frames beyond this (unsupported huge
+   RAM) are treated as untracked and never freed by release_frame, so
+   a mapping is never freed while still referenced. */
+const MAX_FRAMES:usize=1<<20;
 #[derive(Clone,Copy)]struct Range{next:u64,end:u64}const EMPTY:Range=Range{next:0,end:0};
 struct State{ranges:[Range;MAX_RANGES],len:usize,cursor:usize,total:u64,free:[u64;RECYCLED],free_len:usize}
 static ALLOC:SpinLock<State>=SpinLock::new(State{ranges:[EMPTY;MAX_RANGES],len:0,cursor:0,total:0,free:[0;RECYCLED],free_len:0});
@@ -59,7 +64,7 @@ pub fn refcount(pa:u64)->u16{let idx=(pa/PAGE_SIZE)as usize;if idx>=MAX_FRAMES{r
 
 pub fn refcount_inc(pa:u64){let idx=(pa/PAGE_SIZE)as usize;if idx<MAX_FRAMES{let mut r=REFCOUNTS.lock();if r[idx]>0{r[idx]=r[idx].saturating_add(1)}}}
 
-pub fn refcount_dec(pa:u64)->bool{let idx=(pa/PAGE_SIZE)as usize;if idx>=MAX_FRAMES{return true}let mut r=REFCOUNTS.lock();if r[idx]==0{return true}r[idx]-=1;r[idx]==0}
+pub fn refcount_dec(pa:u64)->bool{let idx=(pa/PAGE_SIZE)as usize;if idx>=MAX_FRAMES{return false}let mut r=REFCOUNTS.lock();if r[idx]==0{return false}r[idx]-=1;r[idx]==0}
 
 pub fn release_frame(pa:u64)->Result<(),i64>{if pa==0{return Ok(())}if pa&(PAGE_SIZE-1)!=0{return Err(crate::errno::EINVAL)}if refcount_dec(pa){free_frame(pa)}else{Ok(())}}
 
