@@ -51,3 +51,9 @@ limits. Slop does NOT claim general `.ko` compatibility.
   BAR map, userspace write/read roundtrip, remove/unload,
   reload 100x, leak checks, KVM SMP1/SMP4 + TCG SMP1.
 - Not started: NVMe/xHCI/GPU/Wi-Fi remain out of scope.
+- QEMU capability confirmed: `qemu-system-x86_64 -device help`
+  lists both `ivshmem-plain` and `ivshmem-doorbell` on this host,
+  so the planned `ivshmem-plain` vertical (PCI discovery, BAR
+  sizing, BAR map, userspace mmap, read/write visibility, remove/
+  unload, reload stress) is reachable. Implementation not yet
+  started; next session for Track E.

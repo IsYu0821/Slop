@@ -83,8 +83,38 @@
   So basic fork/waitpid/SHM/fd-passing all work in isolation;
   the xdg crash needs the full libwayland protocol
   combination (not reproduced by raw-syscall equivalents).
-  Next step is a fault-context VMA/PTE dump at crash
-  (bounded ring, not default-on logging).
+  Persists identically after the frame-refcount fix below
+  (same rip + cr2), so it is a distinct fault-context issue,
+  not frame reuse. Next step is a fault-context VMA/PTE dump
+  at crash (bounded ring, not default-on logging).
+
+## Fixed: frame refcount across full guest RAM (unified root cause)
+
+- `MAX_FRAMES` was 65536 (256 MiB) while the default guest is
+  512 MiB (~112k usable frames). Frames at/above 256 MiB had
+  no refcount tracking: `refcount_inc` was a no-op and
+  `refcount_dec` reported "freed", so `release_frame` freed
+  frames that were still mapped. Once the allocator crossed
+  256 MiB (~iteration 800 of heavy mmap/fork churn) a live
+  mapping's frame was reused, corrupting the parent's stack and
+  register-resident locals plus the wait4 return value.
+- Confirmed with in-kernel diagnostics: wait4 returned the
+  correct pid (no mismatch) yet userspace saw a stale value;
+  volatile (memory) values stayed correct while register values
+  were garbage; a high-frame release was observed at
+  `pa=0x10000000` (idx 65536) just before the failure.
+- Fix: `MAX_FRAMES = 1<<20` (4 GiB of guest RAM), and
+  `refcount_dec` returns false when already zero so a stray
+  release never double-frees. `tools/share-test.sh`
+  (inherited MAP_SHARED memfd + fork, 1000x across the 256 MiB
+  boundary) fails pre-fix at ~800 (`munmap EINVAL`) and PASSes
+  post-fix on KVM SMP1/SMP4 + TCG SMP1; shmfd at NLOOPS=1200
+  (previously stale-PID at ~827) is now SHMFD_OK on KVM SMP1.
+- SMP4 `shmfd` still shows a separate, early (~iteration 19),
+  ~50%-flaky `mmap` ENODEV: `fd=3 no-fd` - the receiver fd
+  chosen by install (lowest free slot = 3 after `close(sp[0])`)
+  is absent from the fd table at mmap time on SMP4 only. SMP1
+  stable. Distinct fd-table/SMP race, tracked separately.
 - No standalone compositor binary, no desktop shell,
   no window manager, no Xwayland, no X11 clients.
 - DRM page flip is a synchronous GOP copy: no vsync,
