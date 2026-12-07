@@ -87,6 +87,17 @@
   (same rip + cr2), so it is a distinct fault-context issue,
   not frame reuse. Next step is a fault-context VMA/PTE dump
   at crash (bounded ring, not default-on logging).
+- Callee-saved ABI ruled out as the RBX cause: a generic
+  callee-saved stress (`tools/abistress-test.sh`) holds random
+  patterns in RBX/R12-R15 across high-frequency signal delivery,
+  blocking nanosleep, sched_yield, and fork/waitpid, and verifies
+  them unchanged. PASS on KVM SMP1 + TCG SMP1 (single-threaded
+  phase also passes on KVM SMP4). So the xdg `mov (%rbx),%edi`
+  with `rbx=0x7ffffff000` is not a signal/context-switch/syscall
+  clobber of RBX; RBX holds a genuinely bad pointer (object
+  lifetime / dispatch reading a freed or wrong object). SMP4
+  `pthread_create` returns EAGAIN after a heavy fork storm
+  (thread-slot issue), tracked separately.
 
 ## Fixed: frame refcount across full guest RAM (unified root cause)
 
