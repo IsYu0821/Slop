@@ -393,41 +393,75 @@ pub fn send_anc(id:u8,data:&[u8],nonblock:bool,mut anc:AncData)->Result<usize,i6
  if anc.nfds==0&&!anc.cred&&!SOCKS[peer as usize].lock().passcred{
   return send(id,data,nonblock);
  }
- /* Ancillary path: reserve a slot first so the byte write and the stamp are
-    consistent, then write bytes, then publish the item. */
+ /* Ancillary path: the byte write, anc publication, and reader wakeup must be
+    a single critical section. (Previously send() woke the reader before the
+    anc item was queued, so an SMP reader could consume the bytes and return
+    data-only while the anc was still in flight -- orphaning the item and
+    leaving a stale cmsg behind.) */
+ if data.len()>CAPACITY{
+  /* Oversized anc payload: chunked legacy path (race documented; real
+     SCM_RIGHTS uses are a few bytes and always take the atomic path). */
+  loop{
+   let slot_ok={
+    let p=SOCKS[peer as usize].lock();
+    if p.gone{return Err(errno::EPIPE)}
+    p.anc_len<ANC_QUEUE
+   };
+   if slot_ok{break}
+   if nonblock{anc_release(&anc);return Err(errno::EAGAIN)}
+   let registered={SOCKS[peer as usize].lock().writeq.register().is_ok()};
+   if !registered{anc_release(&anc);return Err(errno::EAGAIN)}
+   crate::task::block_current();
+  }
+  let n=match send(id,data,nonblock){Ok(n)=>n,Err(e)=>{anc_release(&anc);return Err(e)}};
+  {
+   let (pid,uid,gid)=crate::task::with_current_process(|pr|(crate::task::current_pid(),pr.euid,pr.egid)).unwrap_or((0,0,0));
+   anc.cred_pid=pid;anc.cred_uid=uid;anc.cred_gid=gid;
+   let mut p=SOCKS[peer as usize].lock();
+   anc.cred=anc.cred||p.passcred;
+   let pos=p.write_total;
+   if p.anc_len<ANC_QUEUE{
+    let idx=(p.anc_head+p.anc_len)%ANC_QUEUE;
+    p.anc_q[idx]=AncItem{pos,data:anc};
+    p.anc_len+=1;
+   }else{
+    anc_release(&anc);
+   }
+   /* Reader may already be awake from send(); re-wake so a waiter that
+      consumed bytes early re-checks for the now-published item. */
+   p.readq.wake_all();
+  }
+  return Ok(n);
+ }
+ /* Atomic path: wait until bytes AND anc slot both fit, then publish under
+    one lock hold with a single trailing wakeup. */
+ let (pid,uid,gid)=crate::task::with_current_process(|pr|(crate::task::current_pid(),pr.euid,pr.egid)).unwrap_or((0,0,0));
+ anc.cred_pid=pid;anc.cred_uid=uid;anc.cred_gid=gid;
  loop{
-  let slot_ok={
-   let p=SOCKS[peer as usize].lock();
-   if p.gone{return Err(errno::EPIPE)}
-   p.anc_len<ANC_QUEUE
-  };
-  if slot_ok{break}
+  {
+   if SOCKS[id as usize].lock().write_closed{anc_release(&anc);return Err(errno::EPIPE)}
+   let mut p=SOCKS[peer as usize].lock();
+   if p.gone{anc_release(&anc);return Err(errno::EPIPE)}
+   if CAPACITY-p.len>=data.len()&&p.anc_len<ANC_QUEUE{
+    let base=p.head+p.len;
+    for i in 0..data.len(){p.buf[(base+i)%CAPACITY]=data[i];}
+    p.len+=data.len();
+    p.write_total+=data.len() as u64;
+    anc.cred=anc.cred||p.passcred;
+    let pos=p.write_total;
+    let idx=(p.anc_head+p.anc_len)%ANC_QUEUE;
+    p.anc_q[idx]=AncItem{pos,data:anc};
+    p.anc_len+=1;
+    p.readq.wake_all();
+    return Ok(data.len());
+   }
+  }
   if nonblock{anc_release(&anc);return Err(errno::EAGAIN)}
+  /* Receiver wakes writeq after consuming bytes and after dequeuing anc. */
   let registered={SOCKS[peer as usize].lock().writeq.register().is_ok()};
   if !registered{anc_release(&anc);return Err(errno::EAGAIN)}
   crate::task::block_current();
  }
- let n=match send(id,data,nonblock){Ok(n)=>n,Err(e)=>{anc_release(&anc);return Err(e)}};
- {
-  /* Kernel-verified sender identity (never the sender's bytes). */
-  let (pid,uid,gid)=crate::task::with_current_process(|pr|(crate::task::current_pid(),pr.euid,pr.egid)).unwrap_or((0,0,0));
-  anc.cred_pid=pid;anc.cred_uid=uid;anc.cred_gid=gid;
-  let mut p=SOCKS[peer as usize].lock();
-  anc.cred=anc.cred||p.passcred;
-  /* Position AFTER the bytes just written; the receiver delivers this item
-     to the first recvmsg whose consumed range reaches it. Zero-byte sends
-     still advance nothing, so they are delivered on the next recvmsg. */
-  let pos=p.write_total;
-  if p.anc_len<ANC_QUEUE{
-   let idx=(p.anc_head+p.anc_len)%ANC_QUEUE;
-   p.anc_q[idx]=AncItem{pos,data:anc};
-   p.anc_len+=1;
-  }else{
-   /* Raced full: drop (fds released, no leak) rather than misdeliver. */
-   anc_release(&anc);
-  }
- }
- Ok(n)
 }
 fn dgram_send_anc_to(from:u8,dest_path:&[u8],data:&[u8],nonblock:bool,anc:AncData)->Result<usize,i64>{
  if !valid(from){anc_release(&anc);return Err(errno::EBADF)}
