@@ -3430,16 +3430,6 @@ fn recv_build_cmsg(msg:u64,anc:crate::socket::AncData,anc_trunc:bool,cloexec:boo
  }
  Ok(())
 }
-/* Sets MSG_CTRUNC on msg_flags when anc merged-overflowed with nothing to describe. */
-fn recv_flag_ctrunc(msg:u64)->Result<(),i64>{
- let mut back=[0u8;16];
- if crate::usercopy::copy_from_user(&mut back,msg as usize+40).is_err(){return Err(errno::EFAULT)}
- let mut flags=u32::from_ne_bytes(back[8..12].try_into().unwrap());
- flags|=MSG_CTRUNC_I32 as u32;
- back[8..12].copy_from_slice(&flags.to_ne_bytes());
- if crate::usercopy::copy_to_user(msg as usize+40,&back).is_err(){return Err(errno::EFAULT)}
- Ok(())
-}
 fn parse_msghdr_iov(msg:u64)->Result<(u64,u64,u64,usize,i32),i64>{
  // returns (msg_name, msg_namelen, iov_base, iov_count, flags)
  if msg==0{return Err(errno::EFAULT)}
@@ -3524,16 +3514,26 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
   if tcp{match crate::net::tcp_recv(sock-crate::socket::INET_TCP_BASE,&mut buf[..n]){Ok(g)=>g,Err(e)=>return errno::neg(e)}}
   else{match crate::net::udp_recv(sock-crate::socket::INET_UDP_BASE,&mut buf[..n]){Ok((g,_,_))=>g,Err(e)=>return errno::neg(e)}}
  }else{
-  let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,&mut buf[..n],nonblock){Ok(v)=>v,Err(e)=>return errno::neg(e)};
-  /* Install received fds and describe them (+creds) in the control buffer. */
-  if anc.nfds>0||anc.cred{
-   let r=recv_build_cmsg(msg,anc,anc_trunc,(flags as u32)&0x40000000!=0);
-   if let Err(e)=r{return errno::neg(e)}
-  } else if anc_trunc {
-   /* Merged-overflow with nothing deliverable: still flag truncation. */
-   let _=recv_flag_ctrunc(msg);
-  }
-  g
+   let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,&mut buf[..n],nonblock){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+   /* Always normalize msg_controllen (Linux updates it even for zero
+      control data): a stale input length makes the peer walk phantom
+      cmsgs in its uninitialized control buffer (observed: libwayland
+      decode_cmsg EOVERFLOW close-walk off the stack top). */
+   if anc.nfds>0||anc.cred||anc_trunc{
+    let r=recv_build_cmsg(msg,anc,anc_trunc,(flags as u32)&0x40000000!=0);
+    if let Err(e)=r{return errno::neg(e)}
+   } else {
+    let mut back=[0u8;16];
+    if crate::usercopy::copy_from_user(&mut back,msg as usize+40).is_err(){
+     crate::socket::anc_release(&anc);return errno::neg(errno::EFAULT);
+    }
+    back[0..8].copy_from_slice(&0u64.to_ne_bytes());
+    if crate::usercopy::copy_to_user(msg as usize+40,&back).is_err(){
+     crate::socket::anc_release(&anc);return errno::neg(errno::EFAULT);
+    }
+    crate::socket::anc_release(&anc);
+   }
+   g
  };
  // write iov
  let mut off=0usize;

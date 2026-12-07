@@ -52,52 +52,49 @@
   (`kernel/fd.rs` + `kernel/vfs.rs`). Verified by shmfd
   600x lifecycle + 600x abandon (no ENOSPC, fd counts flat).
 
-## Known Slop blocker (guest-only libwayland crash)
+## Fixed: guest-only libwayland xdg crash (recvmsg controllen)
 
-- `tools/libwayland-test.sh` xdg phase passes on host
-  (LIBWAYLAND_OK, 110/110, no leaks, ASan clean for the
-  test logic) but the guest server still segfaults
-  deterministically on the first xdg toplevel cycle
-  (after pool/buffer/attach/commit; rip=0x41000001f348,
-  user read from 0x7ffffff000). Core 100-cycle vertical
-  passes guest SMP1/SMP4 KVM + TCG. This is a different bug
-  from the fixed VMA/memfd issues above (shmfd proves SHM/fd
-  passing + mmap + fork all work now). Buffer object verified
-  sane (id/ver/iface) and release send completes before the
-  crash. UAF audit done (xdg_win/srv_surf back-pointers).
-  Repro: run `tools/libwayland-test.sh` on KVM; server dies
-  at xdg i=0 with EPIPE on the client side. Needs deeper
-  libwayland-server/Slop interaction investigation; unblocks
-  weston-simple-shm and visual composition.
+- `tools/libwayland-test.sh` xdg phase now passes guest
+  (LIBWAYLAND_OK, 110/110, fds 9->9, KVM SMP1/SMP4 + TCG SMP1).
+  Root cause was NOT in libwayland: Slop `sys_recvmsg` left the
+  user `msg_controllen` untouched when no ancillary data arrived,
+  keeping the input length (128). libwayland `decode_cmsg` then
+  walked phantom cmsgs in its uninitialized `cmsg[CLEN]` stack
+  buffer; a phantom (SOL_SOCKET, SCM_RIGHTS, huge len) hit the
+  EOVERFLOW path whose close-walk runs off the stack top
+  (rip `libwayland-server.so.0.22.0+0xd348` = `decode_cmsg`
+  overflow close loop inlined into `wl_client_connection_data`;
+  `mov (%rbx),%edi`, rbx=cr2=0x7ffffffff000 stack top).
+  Fix: `sys_recvmsg` always normalizes `msg_controllen` (0 when
+  no control data; `recv_build_cmsg` already handles present /
+  truncated cases). Generic socket/ABI fix, no Wayland-specific
+  code. Verified: libwayland full gate x2 (SMP1/SMP4 KVM, TCG),
+  shmfd SMP4, share, osbase, wlvert, acceptance all PASS.
 - Instruction-level identification (guest, verified via runtime
   address survey): rip maps to `libwayland-server.so.0.22.0`
   file offset `0xd348` (base `0x410000012000` derived from
   `wl_display_create` file offset `0xc7e0` vs runtime
   `0x41000001e7e0`; libc base `0x410000032000` separately).
-  Faulting instruction is `mov (%rbx),%edi` with
-  `rbx=0x7ffffff000` (stack-top page, user read, non-present).
+   Faulting instruction is `mov (%rbx),%edi` with
+  `rbx=cr2=0x7ffffffff000` (stack-top page, user read,
+  non-present). Post-fix understanding: RBX was the walk cursor
+  of the `decode_cmsg` EOVERFLOW close loop over phantom cmsgs,
+  not a corrupted object pointer (object-lifetime/UAF hypotheses
+  disproved by WAYLAND_DEBUG bisection: the server dispatched
+  the full cycle-0 batch cleanly and crashed only on the first
+  teardown `recvmsg`, whose stale controllen exposed the bug).
   Stack growth itself is healthy (1.2MB recursion probe passes
   guest). Pure fork/waitpid 2000x passes guest; staged pidgen
   matrix (fork, pipe, AF_UNIX, memfd, mmap, SCM_RIGHTS, shared
   mappings, 8 phases x 200) passes guest KVM SMP1/SMP4 + TCG.
-  So basic fork/waitpid/SHM/fd-passing all work in isolation;
-  the xdg crash needs the full libwayland protocol
-  combination (not reproduced by raw-syscall equivalents).
-  Persists identically after the frame-refcount fix below
-  (same rip + cr2), so it is a distinct fault-context issue,
-  not frame reuse. Next step is a fault-context VMA/PTE dump
-  at crash (bounded ring, not default-on logging).
 - Callee-saved ABI ruled out as the RBX cause: a generic
   callee-saved stress (`tools/abistress-test.sh`) holds random
   patterns in RBX/R12-R15 across high-frequency signal delivery,
   blocking nanosleep, sched_yield, and fork/waitpid, and verifies
   them unchanged. PASS on KVM SMP1 + TCG SMP1 (single-threaded
-  phase also passes on KVM SMP4). So the xdg `mov (%rbx),%edi`
-  with `rbx=0x7ffffff000` is not a signal/context-switch/syscall
-  clobber of RBX; RBX holds a genuinely bad pointer (object
-  lifetime / dispatch reading a freed or wrong object). SMP4
-  `pthread_create` returns EAGAIN after a heavy fork storm
-  (thread-slot issue), tracked separately.
+  phase also passes on KVM SMP4). SMP4 `pthread_create` returns
+  EAGAIN after a heavy fork storm (thread-slot issue), tracked
+  separately.
 
 ## Fixed: frame refcount across full guest RAM (unified root cause)
 
