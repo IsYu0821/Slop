@@ -136,6 +136,7 @@ int main(void) {
             printf("shmfd: FAIL recv it=%d got=%d errno=%d\n", it, got, errno);
             return 1;
         }
+        { int vf = fcntl(got, F_GETFD); if (vf < 0) { printf("shmfd: FAIL recv-fd-invalid it=%d got=%d errno=%d\n", it, got, errno); return 1; } }
         if (trunc) { printf("shmfd: FAIL trunc it=%d\n", it); return 1; }
         if (flags) {
             int fl = fcntl(got, F_GETFD);
@@ -146,10 +147,11 @@ int main(void) {
             printf("shmfd: FAIL child it=%d st=%d\n", it, st);
             return 1;
         }
+        { int vf = fcntl(got, F_GETFD); if (vf < 0) { printf("shmfd: FAIL postwait-fd-invalid it=%d got=%d errno=%d\n", it, got, errno); return 1; } }
         /* sender is gone; mapping must still be valid. */
         unsigned char *rm = mmap(NULL, SHMFD_SIZE, PROT_READ | PROT_WRITE,
                                  MAP_SHARED, got, 0);
-        if (rm == MAP_FAILED) { printf("shmfd: FAIL rmap %d\n", errno); return 1; }
+        if (rm == MAP_FAILED) { printf("shmfd: FAIL rmap it=%d got=%d errno=%d\n", it, got, errno); return 1; }
         if (check_pat(rm, seed)) return 1;
         /* fork-shared visibility: child writes via inherited mapping. */
         pid_t c2 = fork();
