@@ -52,8 +52,22 @@ limits. Slop does NOT claim general `.ko` compatibility.
   reload 100x, leak checks, KVM SMP1/SMP4 + TCG SMP1.
 - Not started: NVMe/xHCI/GPU/Wi-Fi remain out of scope.
 - QEMU capability confirmed: `qemu-system-x86_64 -device help`
-  lists both `ivshmem-plain` and `ivshmem-doorbell` on this host,
-  so the planned `ivshmem-plain` vertical (PCI discovery, BAR
-  sizing, BAR map, userspace mmap, read/write visibility, remove/
-  unload, reload stress) is reachable. Implementation not yet
-  started; next session for Track E.
+  lists both `ivshmem-plain` and `ivshmem-doorbell` on this host.
+- Attempted bring-up result (NOT completed, not claimed):
+  - KVM + `-object memory-backend-file,share=on` +
+    `-device ivshmem-plain` aborts the HOST qemu with
+    `kvm_set_user_memory_region: ... start=0xffffffff00000000 ...
+    Invalid argument` (host KVM cannot register that shared
+    file-memory slot here) - an environment/KVM limitation, not a
+    Slop fault. Placement was auto (no fixed addr); the earlier
+    `addr=0x9` abort was a separate invalid-placement issue.
+  - TCG boots and Slop's PCI boot self-test passes
+    (`pci: selftest PASS (5 devices sized, restore ok)`), but the
+    extra device (`00:03.0 bar0=.../0x100`) does NOT change size
+    when the memdev is moved 1M->2M, so ivshmem-plain is NOT yet
+    unambiguously discovered/placed (likely needs an explicit
+    PCIe root port and BAR-size verification). No driver, device
+    node, userspace mmap, or read/write visibility implemented.
+  - Next: place ivshmem on a q35 root port, verify BAR0 tracks the
+    memdev size, then implement the Slop driver-core + userspace
+    mmap and finally a normal-kbuild Linux consumer `.ko`.
