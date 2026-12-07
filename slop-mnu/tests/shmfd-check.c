@@ -16,15 +16,13 @@
 #include <sys/wait.h>
 
 #define SHMFD_SIZE (256u * 256u * 4u)
-/* Spec target is 1000 iterations; currently 500 because Slop
-   misroutes waitpid after ~1600 forks (returns stale pid, e.g. it=827
-   c2=1660 w=827; pure fork/waitpid 2000x passes, so this is an
-   SHM+fork interaction, tracked separately). 500 exceeds the memfd
-   inode-exhaustion threshold (~400 without the free-on-last-close
-   fix), so the VMA-merge fix (crashes at iteration 0 without it)
-   and the memfd-leak fix are both fully covered. Raise to 1000
-   once the Slop fork/waitpid scale bug is fixed. */
-#define NLOOPS 500
+/* 1000 iterations: covers the VMA-merge bug (fails at iteration 0
+   without the fix: pooled SHM views merged into one VMA), the
+   memfd-leak (would exhaust MAX_NODES=512 inodes around iteration
+   400 without free-on-last-close), and a former waitpid stale-PID
+   failure around iteration 827 that turned out to be the same VMA
+   frame-reuse corruption (fixed by the same VMA merge fix). */
+#define NLOOPS 1000
 
 static int fails;
 #define CHECK(cond, msg) do { \
@@ -151,7 +149,17 @@ int main(void) {
         /* sender is gone; mapping must still be valid. */
         unsigned char *rm = mmap(NULL, SHMFD_SIZE, PROT_READ | PROT_WRITE,
                                  MAP_SHARED, got, 0);
-        if (rm == MAP_FAILED) { printf("shmfd: FAIL rmap it=%d got=%d errno=%d\n", it, got, errno); return 1; }
+        if (rm == MAP_FAILED) {
+            printf("shmfd: FAIL rmap it=%d got=%d errno=%d\n", it, got, errno);
+            for (int f = 0; f < 12; f++) {
+                struct stat stb;
+                int sr = fstat(f, &stb);
+                if (sr == 0) printf("shmfd: fdump it=%d fd=%d ino=%lu mode=%o size=%ld\n",
+                    it, f, (unsigned long)stb.st_ino, (unsigned)stb.st_mode, (long)stb.st_size);
+                else printf("shmfd: fdump it=%d fd=%d closed errno=%d\n", it, f, errno);
+            }
+            return 1;
+        }
         if (check_pat(rm, seed)) return 1;
         /* fork-shared visibility: child writes via inherited mapping. */
         pid_t c2 = fork();

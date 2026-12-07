@@ -1,7 +1,7 @@
 #!/bin/sh
 # SHM/fd lifetime vertical (no libwayland): AF_UNIX + SCM_RIGHTS + memfd +
 # MAP_SHARED mmap across fork, sender-first exit, fd close-then-access,
-# fork-shared visibility, queued-fd abandon, 100x reconnect plus 600x
+# fork-shared visibility, queued-fd abandon, 1000x reconnect plus 600x
 # memfd lifecycle + 600x abandon (inode-exhaustion scale), no leaks.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -57,7 +57,9 @@ run_one() {
   echo "shmfd: SMP=$smp accel=$accel"
   SERLOG=/tmp/opencode/shmfd-smp$smp-$accel.log
   rm -f "$SERLOG"
-  if SMP=$smp ACCEL=$accel SERIAL_LOG="$SERLOG" timeout 400 ./tools/qemu-profile.sh B >/dev/null 2>&1; then
+  timeout_s=400
+  if [ "$accel" = tcg ]; then timeout_s=1500; fi
+  if SMP=$smp ACCEL=$accel SERIAL_LOG="$SERLOG" timeout $timeout_s ./tools/qemu-profile.sh B >/dev/null 2>&1; then
     guest_status=0
   else
     guest_status=$?
@@ -71,4 +73,4 @@ KVM_ACCEL=kvm
 run_one 1 "$KVM_ACCEL"
 run_one 4 "$KVM_ACCEL"
 run_one 1 tcg
-echo "shmfd: PASS (AF_UNIX + SCM_RIGHTS + memfd + mmap, 100x reconnect + 600x lifecycle/abandon, no leaks)"
+echo "shmfd: PASS (AF_UNIX + SCM_RIGHTS + memfd + mmap, 1000x reconnect + 600x lifecycle/abandon, no leaks)"
