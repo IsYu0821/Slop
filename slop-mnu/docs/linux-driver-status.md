@@ -39,8 +39,21 @@ limits. Slop does NOT claim general `.ko` compatibility.
 
 ## Next candidate (selected, not yet implemented)
 
-- **QEMU `ivshmem-plain` + minimal in-tree consumer**: PCI match/
-  probe, single BAR map, userspace-visible shared memory doorbell.
+- **QEMU `edu` (1234:11e8) + normal-kbuild minimal PCI `.ko`**: register via
+  the real `pci_register_driver` export, match the EDU device already
+  enumerated on profile A (`-device edu`), probe, MMIO BAR0 read, unload.
+  Chosen because `ivshmem-plain` is environment-blocked on KVM (host aborts
+  the shared-memory slot) and undiscovered on TCG, while EDU needs only
+  PCI + MMIO (both present) with no DMA/IRQ for the basic path, and the
+  result is verifiable from guest dmesg/`_printk` + BAR readback.
+  Open implementation question: probe dispatch for `.ko`-registered drivers
+  (vs the in-kernel TEST_DRV at 1234:ABCD via `pci_register_simple`).
+- Verification plan (when implemented): kbuild `.ko` (unmodified Linux
+  driver source, no Slop headers), load, PCI match, probe fires, BAR0
+  MMIO read matches QEMU edu model, remove/unload, reload 100x, leak
+  checks, KVM SMP1/SMP4 + TCG SMP1.
+- **QEMU `ivshmem-plain` + minimal in-tree consumer** (deferred):
+  PCI match/probe, single BAR map, userspace-visible shared memory doorbell.
   Chosen because it needs only PCI + BAR mmap (both present),
   no DMA/IRQ for the basic path, and the result is verifiable
   from guest userspace via shared-memory writes.
