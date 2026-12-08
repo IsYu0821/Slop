@@ -63,7 +63,7 @@ run_one() {
   else
     guest_status=$?
   fi
-  grep -q "EDUTEST_OK unloaded" "$SERLOG" || { echo "edu test failed smp=$smp accel=$accel (qemu status $guest_status)"; tail -n 15 "$SERLOG"; exit 1; }
+  grep -q "EDUTEST_OK 100x reload" "$SERLOG" || { echo "edu test failed smp=$smp accel=$accel (qemu status $guest_status)"; tail -n 15 "$SERLOG"; exit 1; }
   [ "$guest_status" -eq 33 ] || { echo "guest QEMU status $guest_status (expected 33) smp=$smp accel=$accel"; exit 1; }
   echo "edu: PASS (kbuild PCI driver probe/MMIO/DMA/IRQ/remove/unload)"
 }
