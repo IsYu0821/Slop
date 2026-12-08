@@ -41,19 +41,25 @@
 ## Unmodified weston headless + clients (via `tools/weston-test.sh`)
 
 - Unmodified distro `weston` (headless backend, desktop-shell,
-  keyboard/shell helpers) + unmodified `weston-simple-shm` run
-  in-guest: compositor starts, client connects and survives,
-  `weston-presentation-shm` reports ~97 presented frames with
-  feedback (KVM SMP1/SMP4 + TCG SMP1, WESTON_OK). Staged at
-  canonical distro paths (no Slop patches to weston/libs).
+  keyboard/shell helpers) + unmodified `weston-simple-shm` PROVEN
+  in-guest (with a temporary 512-area build): compositor starts,
+  client connects and survives, `weston-presentation-shm` reports
+  ~97 presented frames with feedback (KVM SMP1/SMP4 + TCG SMP1).
+  Currently BLOCKED on the VMA-cap investigation below; the 256
+  build fails weston at late dlopen ("failed to map segment").
+  Staged at canonical distro paths (no Slop patches to
+  weston/libs).
 - Common-ABI gaps closed for this (no Wayland-specific hacks):
   `sys_faccessat` rejected valid mode combos (`R_OK|X_OK`=5) with
-  EINVAL — now any `mode&~7` check (xkbcommon include path);
-  `MAX_AREAS` 256→512 (weston+60 lib closure needs ~200 VMAs;
-  the old cap killed late dlopen with "failed to map segment").
-  Limit note: raising to 1024 breaks boot (`initrd_base==0` in
-  the loader handshake) — VMA ledger growth has a boot-layout
-  interaction; 512 chosen with headroom, revisit with care.
+  EINVAL — now any `mode&~7` check (xkbcommon include path).
+  `MAX_AREAS` stays 256: raising to 512 unblocks weston's ~200 VMAs
+  (256 kills late dlopen with "failed to map segment") but 512
+  deterministically trips a latent kernel wild-read in
+  `net::tcp_input` (+0x16e, seg ptr = KIMAGE+0x1600000 inside blk
+  CACHE, unmapped) at hello-net startup; 256+448KB BSS pad passes,
+  so it is the constant that exposes it, not BSS size. 1024 also
+  breaks boot (`initrd_base==0`). Full weston vertical waits on the
+  VMA-cap-vs-net investigation; harness kept as the retry vehicle.
 - One startup flake seen (1/5: weston exit(1) before log open);
   needs a retry/cause pass. Input (evdev→seat) not yet wired;
   headless has no input devices — next with DRM/evdev stage.
