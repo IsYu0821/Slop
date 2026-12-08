@@ -19,12 +19,18 @@ cleanup() {
   rm -rf "$BACKUP_DIR"
 }
 trap cleanup EXIT INT TERM
-"$MUSL" -static -O1 -Wall -o build/weston-check tests/weston-check.c
+# Backend select: headless is the proven path (97 presented frames) but sits
+# at the 256-VMA cap edge (~260 needed; late dlopen can lose the race for
+# the last slots). drm/pixman fits the cap (~34-lib closure) but needs a
+# VT-backed seat Slop does not provide yet. Override with
+# WESTON_BACKEND=drm-backend.so to probe the drm path.
+BACKEND=${WESTON_BACKEND:-headless-backend.so}
+"$MUSL" -static -O1 -Wall -DDEFAULT_BACKEND='"'"$BACKEND"'"' -o build/weston-check tests/weston-check.c
 cp build/weston-check tests/musl/weston-check
-# Collect the distro closure for weston + headless backend + shell +
+# Collect the distro closure for weston + backend + shell +
 # libexec clients + simple-shm client (dlopen/exec targets included).
 BINS="/usr/bin/weston /usr/bin/weston-simple-shm /usr/bin/weston-presentation-shm \
-/usr/lib/x86_64-linux-gnu/libweston-13/headless-backend.so \
+/usr/lib/x86_64-linux-gnu/libweston-13/$BACKEND \
 /usr/lib/x86_64-linux-gnu/weston/desktop-shell.so \
 /usr/libexec/weston-desktop-shell /usr/libexec/weston-keyboard"
 LIBS=$(for b in $BINS; do ldd "$b" 2>/dev/null; done | grep -oE '/[^ ()]+' | sort -u)

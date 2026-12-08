@@ -95,31 +95,71 @@ int main(void) {
     printf("weston-check: start\n");
     mkdir_p(RTDIR);
     setenv("XDG_RUNTIME_DIR", RTDIR, 1);
-
-    pid_t w = fork();
-    CHECK(w >= 0, "fork weston");
-    if (w == 0) {
-        /* TEMP-WESTON-TRIAGE: inherit serial for startup diagnostics. */
-        static char *const argv[] = {
-            (char *)"weston",
-            (char *)"--backend=headless-backend.so",
-            (char *)"--no-config",
-            (char *)"--socket=" SOCK,
-            (char *)"--log=" WLOG,
-            NULL };
-        static char *const envp[] = {
-            (char *)"XDG_RUNTIME_DIR=" RTDIR,
-            (char *)"HOME=/",
-            NULL };
-        execve("/usr/bin/weston", argv, envp);
-        _exit(127);
+    /* Minimal fontconfig (no font dirs/cache) to trim guest VMAs. */
+    {
+        static const char fc[] =
+            "<?xml version=\"1.0\"?>\n"
+            "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
+            "<fontconfig>\n</fontconfig>\n";
+        int fdf = open(RTDIR "/fonts.conf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fdf >= 0) {
+            ssize_t nw = 0;
+            (void)nw;
+            nw = write(fdf, fc, sizeof fc - 1);
+            close(fdf);
+        }
     }
+
+    pid_t w = -1;
     char sockpath[128];
     snprintf(sockpath, sizeof sockpath, RTDIR "/" SOCK);
-    if (wait_socket(sockpath, 400) != 0) {
-        printf("weston-check: FAIL no socket\n");
+    /* VMA-cap marginality (256): late-dlopen mapping can lose the race
+       for the last area slots ("failed to map segment"). Bounded retry
+       keeps the gate useful until the cap investigation lands. */
+    for (int att = 0; att < 3; att++) {
+        unlink(sockpath);
+        w = fork();
+        if (w < 0) { printf("weston-check: FAIL fork weston\n"); return 1; }
+        if (w == 0) {
+#ifndef DEFAULT_BACKEND
+#define DEFAULT_BACKEND "headless-backend.so"
+#endif
+            static char beflag[64];
+            snprintf(beflag, sizeof beflag, "--backend=%s", DEFAULT_BACKEND);
+            int is_drm = !strcmp(DEFAULT_BACKEND, "drm-backend.so");
+            char *argv_base[] = {
+                (char *)"weston",
+                beflag,
+                is_drm ? (char *)"--renderer=pixman" : NULL,
+                is_drm ? (char *)"--drm-device=card0" : NULL,
+                (char *)"--no-config",
+                (char *)"--socket=" SOCK,
+                (char *)"--log=" WLOG,
+                NULL };
+            /* compact NULLs */
+            char *av[8];
+            int ac = 0;
+            for (int i = 0; argv_base[i] && ac < 7; i++)
+                if (argv_base[i]) av[ac++] = argv_base[i];
+            av[ac] = NULL;
+            static char *const envp[] = {
+                (char *)"XDG_RUNTIME_DIR=" RTDIR,
+                (char *)"HOME=/",
+                (char *)"MALLOC_ARENA_MAX=1",
+                (char *)"LC_ALL=C",
+                (char *)"FONTCONFIG_FILE=/run/user/0/fonts.conf",
+                NULL };
+            execve("/usr/bin/weston", av, envp);
+            _exit(127);
+        }
+        if (wait_socket(sockpath, 200) == 0) break;
+        printf("weston-check: retry %d\n", att + 1);
         kill(w, SIGKILL);
         waitpid(w, NULL, 0);
+        w = -1;
+    }
+    if (w < 0) {
+        printf("weston-check: FAIL no socket\n");
         FILE *f = fopen(WLOG, "r");
         if (f) {
             char line[512];

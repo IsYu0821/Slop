@@ -42,11 +42,15 @@
 
 - Unmodified distro `weston` (headless backend, desktop-shell,
   keyboard/shell helpers) + unmodified `weston-simple-shm` PROVEN
-  in-guest (with a temporary 512-area build): compositor starts,
-  client connects and survives, `weston-presentation-shm` reports
-  ~97 presented frames with feedback (KVM SMP1/SMP4 + TCG SMP1).
-  Currently BLOCKED on the VMA-cap investigation below; the 256
-  build fails weston at late dlopen ("failed to map segment").
+  in-guest: compositor starts, client connects and survives,
+  `weston-presentation-shm` reports ~97 presented frames with
+  feedback (full gate KVM SMP1/SMP4 + TCG SMP1 passed repeatedly).
+  The headless closure (~60 libs) needs ~260 VMAs vs the 256 cap,
+  so late dlopen intermittently loses the last slots ("failed to
+  map segment" at libblkid); the harness retries boot 3x.
+  drm-backend (~34 libs, fits the cap) was probed instead but
+  stops at seat VT/TTY (embedded seatd runs, needs /dev/tty0
+  which Slop lacks by design — no fake-tty hack per policy).
   Staged at canonical distro paths (no Slop patches to
   weston/libs).
 - Common-ABI gaps closed for this (no Wayland-specific hacks):
