@@ -1,4 +1,4 @@
-obj-m := slotest.o
+obj-m := slotest.o edu.o
 # Large model: 64-bit absolute data (no 32-bit truncation), PC32 calls stay
 # in range because Slop maps modules within 256MB of the kernel image.
 # Retpoline thunks conflict with large model; test driver opts out (the
