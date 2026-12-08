@@ -38,6 +38,26 @@
   weston-simple-damage are present on the host and are the
   first targets; deps are tiny).
 
+## Unmodified weston headless + clients (via `tools/weston-test.sh`)
+
+- Unmodified distro `weston` (headless backend, desktop-shell,
+  keyboard/shell helpers) + unmodified `weston-simple-shm` run
+  in-guest: compositor starts, client connects and survives,
+  `weston-presentation-shm` reports ~97 presented frames with
+  feedback (KVM SMP1/SMP4 + TCG SMP1, WESTON_OK). Staged at
+  canonical distro paths (no Slop patches to weston/libs).
+- Common-ABI gaps closed for this (no Wayland-specific hacks):
+  `sys_faccessat` rejected valid mode combos (`R_OK|X_OK`=5) with
+  EINVAL — now any `mode&~7` check (xkbcommon include path);
+  `MAX_AREAS` 256→512 (weston+60 lib closure needs ~200 VMAs;
+  the old cap killed late dlopen with "failed to map segment").
+  Limit note: raising to 1024 breaks boot (`initrd_base==0` in
+  the loader handshake) — VMA ledger growth has a boot-layout
+  interaction; 512 chosen with headroom, revisit with care.
+- One startup flake seen (1/5: weston exit(1) before log open);
+  needs a retry/cause pass. Input (evdev→seat) not yet wired;
+  headless has no input devices — next with DRM/evdev stage.
+
 ## Fixed Slop SHM/fd bugs (via `tools/shmfd-test.sh`)
 
 - VMA merge bug (`kernel/vm.rs`): adjacent same-file mmaps

@@ -1,5 +1,5 @@
 //! Architecture-neutral virtual-memory area ledger. Hardware PTE work stays in arch.
-pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=256;
+pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=512;
 // Anonymous mappings live in PML4 slot 130. The region is alone in its
 // page table slot: two regions that share a slot also share the lower
 // level indices, so a mapping in one of them would overwrite the page
@@ -48,7 +48,7 @@ impl Map{
      self.len-=1;}
     return Ok(())}
   }
-  if self.len==MAX_AREAS{return Err(crate::errno::ENOMEM)}
+  if self.len==MAX_AREAS{crate::println!("diag vmax-hit pid={}",crate::task::current_pid());return Err(crate::errno::ENOMEM)}
   if self.areas[..self.len].iter().any(|a|start<a.end&&a.start<end){return Err(crate::errno::EEXIST)}
   let mut at=self.len;for i in 0..self.len{if start<self.areas[i].start{at=i;break}}
   for i in (at..self.len).rev(){self.areas[i+1]=self.areas[i]} self.areas[at]=Area{start,end,flags,kind,cow,locked:false};self.len+=1;Ok(())
