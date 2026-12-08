@@ -115,7 +115,8 @@ pub unsafe fn init(){unsafe{for i in 0..256{(*core::ptr::addr_of_mut!(IDT).cast:
    &[]
  };
  let apic=unsafe{crate::arch::x86_64::apic::apic_id()};
- crate::println!("kernel exception {} error={:#x} rip={:#x} cs={:#x} cr2={:#x} apic={:#x} code={:02x?}",vector,error,rip,cs,cr2,apic,code);
+ let kp=crate::arch::x86_64::paging::PageTableRoot::current().query(&crate::arch::x86_64::phys::Identity,cr2);
+ crate::println!("kernel exception {} error={:#x} rip={:#x} cs={:#x} cr2={:#x} cr2pte={:?} apic={:#x} code={:02x?}",vector,error,rip,cs,cr2,kp,apic,code);
  crate::arch::halt()
 }
 

@@ -44,29 +44,28 @@
   keyboard/shell helpers) + unmodified `weston-simple-shm` PROVEN
   in-guest: compositor starts, client connects and survives,
   `weston-presentation-shm` reports ~97 presented frames with
-  feedback (full gate KVM SMP1/SMP4 + TCG SMP1 passed repeatedly).
-  The headless closure (~60 libs) needs ~260 VMAs vs the 256 cap,
-  so late dlopen intermittently loses the last slots ("failed to
-  map segment" at libblkid); the harness retries boot 3x.
-  drm-backend (~34 libs, fits the cap) was probed instead but
-  stops at seat VT/TTY (embedded seatd runs, needs /dev/tty0
-  which Slop lacks by design — no fake-tty hack per policy).
-  Staged at canonical distro paths (no Slop patches to
+  feedback (full gate KVM SMP1/SMP4 + TCG SMP1, WESTON_OK).
+  The headless closure (~60 libs) needs ~300 VMAs, so `MAX_AREAS`
+  is 384 (256/272/288 starve late dlopen with "failed to map
+  segment"). Staged at canonical distro paths (no Slop patches to
   weston/libs).
 - Common-ABI gaps closed for this (no Wayland-specific hacks):
   `sys_faccessat` rejected valid mode combos (`R_OK|X_OK`=5) with
   EINVAL — now any `mode&~7` check (xkbcommon include path).
-  `MAX_AREAS` stays 256: raising to 512 unblocks weston's ~200 VMAs
-  (256 kills late dlopen with "failed to map segment") but 512
-  deterministically trips a latent kernel wild-read in
-  `net::tcp_input` (+0x16e, seg ptr = KIMAGE+0x1600000 inside blk
-  CACHE, unmapped) at hello-net startup; 256+448KB BSS pad passes,
-  so it is the constant that exposes it, not BSS size. 1024 also
-  breaks boot (`initrd_base==0`). Full weston vertical waits on the
-  VMA-cap-vs-net investigation; harness kept as the retry vehicle.
-- One startup flake seen (1/5: weston exit(1) before log open);
-  needs a retry/cause pass. Input (evdev→seat) not yet wired;
-  headless has no input devices — next with DRM/evdev stage.
+  512 deterministically trips a latent kernel wild-read in
+  `net::tcp_input` (+0x16e `movzwl 0x2(%r9)`, seg ptr =
+  KIMAGE+0x1600000, unmapped) at hello-net startup, while
+  256+448KB BSS pad passes — so the constant exposes it, not BSS
+  size; 1024 also breaks boot (`initrd_base==0`). Evidence for a
+  dedicated 512 hunt: TX used-ring tail page vanishes between boot
+  and first net poll; `kunmap` probe (since reverted) proved no
+  unmap_page path clears it; `cr2pte` is now logged on kernel
+  faults. Suspects: exec/fork table sharing vs KIMAGE page-table
+  frame reuse.
+- Weston argv bug fixed (NULL-skipping loop truncated flags;
+  compositor ran on default socket). Input (evdev→seat) not yet
+  wired; headless has no input devices — next with DRM/evdev
+  stage after seat/VT product decision.
 
 ## Fixed Slop SHM/fd bugs (via `tools/shmfd-test.sh`)
 

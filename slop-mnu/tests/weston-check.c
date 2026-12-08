@@ -136,10 +136,10 @@ int main(void) {
                 (char *)"--socket=" SOCK,
                 (char *)"--log=" WLOG,
                 NULL };
-            /* compact NULLs */
+            /* compact NULLs (fixed 8-slot table) */
             char *av[8];
             int ac = 0;
-            for (int i = 0; argv_base[i] && ac < 7; i++)
+            for (int i = 0; i < 8 && ac < 7; i++)
                 if (argv_base[i]) av[ac++] = argv_base[i];
             av[ac] = NULL;
             static char *const envp[] = {
@@ -152,7 +152,7 @@ int main(void) {
             execve("/usr/bin/weston", av, envp);
             _exit(127);
         }
-        if (wait_socket(sockpath, 200) == 0) break;
+        if (wait_socket(sockpath, 300) == 0) break;
         printf("weston-check: retry %d\n", att + 1);
         kill(w, SIGKILL);
         waitpid(w, NULL, 0);

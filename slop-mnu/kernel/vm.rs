@@ -1,5 +1,5 @@
 //! Architecture-neutral virtual-memory area ledger. Hardware PTE work stays in arch.
-pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=256;
+pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=384;
 // Anonymous mappings live in PML4 slot 130. The region is alone in its
 // page table slot: two regions that share a slot also share the lower
 // level indices, so a mapping in one of them would overwrite the page
