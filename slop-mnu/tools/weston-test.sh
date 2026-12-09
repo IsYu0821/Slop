@@ -1,6 +1,6 @@
 #!/bin/sh
 # Unmodified weston (headless backend) + unmodified weston-simple-shm
-# vertical in-guest. Stages distro binaries/libs at canonical paths
+# + weston-simple-damage (damage + damage_buffer) vertical in-guest. Stages distro binaries/libs at canonical paths
 # (same approach as libwayland-test.sh) and drives them with a
 # musl-static guest orchestrator (tests/weston-check.c).
 set -eu
@@ -35,6 +35,7 @@ cp build/weston-check tests/musl/weston-check
 # Collect the distro closure for weston + backend + shell +
 # libexec clients + simple-shm client (dlopen/exec targets included).
 BINS="/usr/bin/weston /usr/bin/weston-simple-shm /usr/bin/weston-presentation-shm \
+/usr/bin/weston-simple-damage \
 /usr/lib/x86_64-linux-gnu/libweston-13/$BACKEND \
 /usr/lib/x86_64-linux-gnu/weston/$SHELLMOD \
 /usr/libexec/weston-desktop-shell /usr/libexec/weston-keyboard"

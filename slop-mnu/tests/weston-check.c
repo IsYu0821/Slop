@@ -1,8 +1,10 @@
-/* Slop weston headless vertical (v1): launch unmodified weston
- * (headless backend) + unmodified weston-simple-shm in-guest.
- * PASS = weston starts, client connects and survives N seconds of
- * frames, both shut down cleanly, no weston fatal errors.
- * Prints WESTON_OK on success. musl-static, no Wayland linkage. */
+/* Slop weston headless vertical (v2): launch unmodified weston
+ * (headless backend) + unmodified clients in-guest: simple-shm
+ * (survives N seconds), presentation-shm (feedback frames), and
+ * simple-damage (frames carrying damage rects, plus the
+ * damage_buffer variant). PASS = weston starts, all clients run
+ * cleanly, no weston fatal errors. Prints WESTON_OK on success.
+ * musl-static, no Wayland linkage. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,8 +22,11 @@
 #define SOCK "wslop-0"
 #define WLOG RTDIR "/weston.log"
 #define PRESLOG RTDIR "/pres.log"
+#define DMGLOG RTDIR "/dmg.log"
 #define CLIENT_SECS 5
 #define PRES_MIN_FRAMES 3
+#define DMG_SECS 3
+#define DMG_MIN_RECTS 3
 
 static int fails = 0;
 #define CHECK(c, msg) do { \
@@ -257,6 +262,71 @@ int main(void) {
         kill(w, SIGTERM);
         waitpid(w, NULL, 0);
         return 1;
+    }
+    /* damage path: unmodified simple-damage must emit damage
+       requests (WAYLAND_DEBUG=1 logs every request; stderr is
+       unbuffered so SIGTERM loses nothing). Pass 0 = classic
+       wl_surface.damage, pass 1 = damage_buffer variant. */
+    for (int pass = 0; pass < 2; pass++) {
+        pid_t d = fork();
+        CHECK(d >= 0, "fork damage");
+        if (d == 0) {
+            int df = open(DMGLOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (df >= 0) { dup2(df, 1); dup2(df, 2); if (df > 2) close(df); }
+            char *dargv[3];
+            dargv[0] = (char *)"weston-simple-damage";
+            dargv[1] = pass ? (char *)"--use-damage-buffer" : NULL;
+            dargv[pass ? 2 : 1] = NULL;
+            static char *const envp[] = {
+                (char *)"XDG_RUNTIME_DIR=" RTDIR,
+                (char *)"WAYLAND_DISPLAY=" SOCK,
+                (char *)"WAYLAND_DEBUG=1",
+                (char *)"HOME=/",
+                NULL };
+            execve("/usr/bin/weston-simple-damage", dargv, envp);
+            _exit(127);
+        }
+        int dalive = 1;
+        for (int i = 0; i < DMG_SECS * 10; i++) {
+            usleep(100000);
+            int st;
+            pid_t r = waitpid(d, &st, WNOHANG);
+            if (r == d) { dalive = 0; break; }
+        }
+        if (!dalive) {
+            printf("weston-check: FAIL damage client died early pass=%d\n", pass);
+            kill(w, SIGTERM);
+            waitpid(w, NULL, 0);
+            return 1;
+        }
+        kill(d, SIGTERM);
+        waitpid(d, NULL, 0);
+        int hits = -1;
+        {
+            FILE *f = fopen(DMGLOG, "r");
+            if (f) {
+                char line[512];
+                int n = 0;
+                while (fgets(line, sizeof line, f)) {
+                    /* classic: "wl_surface@N.damage("; buffer variant:
+                       "damage_buffer" (also matches "...damage_buffer("). */
+                    if (pass == 0) {
+                        if (strstr(line, ".damage(")) n++;
+                    } else {
+                        if (strstr(line, "damage_buffer")) n++;
+                    }
+                }
+                fclose(f);
+                hits = n;
+            }
+        }
+        printf("weston-check: damage pass=%d hits=%d\n", pass, hits);
+        if (hits < DMG_MIN_RECTS) {
+            printf("weston-check: FAIL damage pass=%d hits=%d\n", pass, hits);
+            kill(w, SIGTERM);
+            waitpid(w, NULL, 0);
+            return 1;
+        }
     }
     kill(w, SIGTERM);
     int wst = 0;
