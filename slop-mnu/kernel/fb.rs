@@ -201,7 +201,12 @@ pub fn init(base_pa: u64, size: u64, width: u32, height: u32, stride: u32, forma
         f.width = width;
         f.height = height;
         f.stride = stride;
-        f.bgr = format == 1;
+        /* QEMU std-VGA OVMF GOP reports BGR(1), but the VBE scanout DAC
+           is RGB: trusting the report swaps R/B on screen (verified by
+           host VRAM reads vs screendump in viscomp-test). Treat the
+           scanout as XRGB until a true-BGR display exists. */
+        let _ = format;
+        f.bgr = false;
         f.cols = width / CW;
         f.rows = height / CH;
         f.cx = 0;
