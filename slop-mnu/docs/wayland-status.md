@@ -35,8 +35,8 @@
   decision below). The fixture compositor is still fork
   halves of one binary (separate processes, no shared state
   beyond the socket/SHM).
-- No weston-simple-damage run yet (simple-shm and
-  presentation-shm are proven, next section).
+- No weston-simple-damage pixel proof yet (protocol requests
+  proven, next section; screendump comparison is future work).
 
 ## Unmodified weston headless + clients (via `tools/weston-test.sh`)
 
@@ -44,7 +44,10 @@
   keyboard/shell helpers) + unmodified `weston-simple-shm` PROVEN
   in-guest: compositor starts, client connects and survives,
   `weston-presentation-shm` reports ~97 presented frames with
-  feedback (  full gate KVM SMP1/SMP4 + TCG SMP1, WESTON_OK).
+  feedback (full gate KVM SMP1/SMP4 + TCG SMP1, WESTON_OK),
+  plus `weston-simple-damage` in both modes (classic
+  `wl_surface.damage` and `damage_buffer`, request counts
+  asserted via WAYLAND_DEBUG protocol log).
   The headless closure (~60 libs) needs ~300 VMAs, so `MAX_AREAS`
   is 512 (256/272/288 starve late dlopen with "failed to map
   segment"). Staged at canonical distro paths (no Slop patches to
@@ -201,8 +204,10 @@
    ~~verify via screendump + buffer hash~~ DONE (`tools/viscomp-test.sh`:
    pattern pixels verified on screen; SHM→compositor→DRM
    composition itself still open).
-2. Run unmodified weston-simple-damage against the fixture;
-   fix only common Linux ABI gaps (never Slop-only
+2. ~~Run unmodified weston-simple-damage against the fixture;~~
+   DONE (`tools/weston-test.sh`: classic damage + damage_buffer
+   request counts asserted; pixel proof is future work).
+   Fix only common Linux ABI gaps (never Slop-only
    client hacks).
 3. Crash/restart isolation tests (client kill, compositor
    kill+restart, fd/memfd/DRM/evdev leak checks, 100x).
