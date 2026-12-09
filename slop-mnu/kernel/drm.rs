@@ -346,6 +346,8 @@ struct DumbSlot {
     size: u64,
     npages: usize,
     frames: [u64; MAX_DUMB_PAGES],
+    /* Owning DRM file: released when it closes (crash-safe). */
+    creator: u32,
 }
 const EMPTY_DUMB: DumbSlot = DumbSlot {
     used: false,
@@ -358,6 +360,7 @@ const EMPTY_DUMB: DumbSlot = DumbSlot {
     size: 0,
     npages: 0,
     frames: [0; MAX_DUMB_PAGES],
+    creator: u32::MAX,
 };
 #[derive(Clone, Copy)]
 struct FbSlot {
@@ -368,6 +371,8 @@ struct FbSlot {
     pitch: u32,
     format: u32,
     dumb: usize,
+    /* Owning DRM file: released when it closes (crash-safe). */
+    creator: u32,
 }
 const EMPTY_FB: FbSlot = FbSlot {
     used: false,
@@ -377,6 +382,7 @@ const EMPTY_FB: FbSlot = FbSlot {
     pitch: 0,
     format: 0,
     dumb: 0,
+    creator: u32::MAX,
 };
 #[derive(Clone, Copy)]
 struct DrmFile {
@@ -640,6 +646,26 @@ pub fn close_file(id: u32) {
         st.master = st.files.iter().position(|f| f.used).map(|i| i as u32);
         for i in 0..MAX_FILES {
             st.files[i].master = Some(i as u32) == st.master;
+        }
+    }
+    /* A crashing client never calls DESTROY_DUMB/RMFB: release every
+       framebuffer and dumb buffer owned by this file now, or their
+       frames and slots leak permanently. Shared objects survive via
+       refcounts (drop at zero) until their other owners close. */
+    for i in 0..MAX_FB {
+        if st.fbs[i].used && st.fbs[i].creator == id {
+            st.fbs[i].used = false;
+            if st.active_fb == st.fbs[i].id {
+                st.active_fb = 0;
+            }
+            let dumb = st.fbs[i].dumb;
+            drop_dumb_ref(&mut st, dumb);
+        }
+    }
+    for i in 0..MAX_DUMB {
+        if st.dumb[i].used && !st.dumb[i].dead && st.dumb[i].creator == id {
+            st.dumb[i].dead = true;
+            drop_dumb_ref(&mut st, i);
         }
     }
 }
@@ -1122,6 +1148,7 @@ fn alloc_dumb_locked(
     width: u32,
     height: u32,
     bpp: u32,
+    creator: u32,
 ) -> Result<(u32, u32, u64), i64> {
     if bpp != 32 {
         return err(errno::EINVAL);
@@ -1165,10 +1192,11 @@ fn alloc_dumb_locked(
         size,
         npages,
         frames,
+        creator,
     };
     Ok((handle, pitch, size))
 }
-fn do_create_dumb(arg: u64) -> Result<(), i64> {
+fn do_create_dumb(id: u32, arg: u64) -> Result<(), i64> {
     let b = read_struct::<32>(arg)?;
     let height = get_u32(&b, 0);
     let width = get_u32(&b, 4);
@@ -1178,7 +1206,7 @@ fn do_create_dumb(arg: u64) -> Result<(), i64> {
         return err(errno::EINVAL);
     }
     let mut st = STATE.lock();
-    let (handle, pitch, size) = alloc_dumb_locked(&mut st, width, height, bpp)?;
+    let (handle, pitch, size) = alloc_dumb_locked(&mut st, width, height, bpp, id)?;
     drop(st);
     let mut out = [0u8; 32];
     put_u32(&mut out, 0, height);
@@ -1254,7 +1282,7 @@ fn check_fb_args(
     }
     Ok(idx)
 }
-fn register_fb(width: u32, height: u32, pitch: u32, format: u32, dumb: usize) -> Result<u32, i64> {
+fn register_fb(width: u32, height: u32, pitch: u32, format: u32, dumb: usize, creator: u32) -> Result<u32, i64> {
     let mut st = STATE.lock();
     let slot = st.fbs.iter().position(|f| !f.used).ok_or(errno::ENOMEM)?;
     let id = st.next_id;
@@ -1267,11 +1295,12 @@ fn register_fb(width: u32, height: u32, pitch: u32, format: u32, dumb: usize) ->
         pitch,
         format,
         dumb,
+        creator,
     };
     st.dumb[dumb].refs = st.dumb[dumb].refs.saturating_add(1);
     Ok(id)
 }
-fn do_add_fb(arg: u64) -> Result<(), i64> {
+fn do_add_fb(id: u32, arg: u64) -> Result<(), i64> {
     let b = read_struct::<28>(arg)?;
     let width = get_u32(&b, 4);
     let height = get_u32(&b, 8);
@@ -1283,13 +1312,13 @@ fn do_add_fb(arg: u64) -> Result<(), i64> {
         return err(errno::EINVAL);
     }
     let dumb = check_fb_args(width, height, pitch, DRM_FORMAT_XRGB8888, handle, 0)?;
-    let id = register_fb(width, height, pitch, DRM_FORMAT_XRGB8888, dumb)?;
+    let fbid = register_fb(width, height, pitch, DRM_FORMAT_XRGB8888, dumb, id)?;
     let mut out = [0u8; 28];
     out.copy_from_slice(&b);
-    put_u32(&mut out, 0, id);
+    put_u32(&mut out, 0, fbid);
     write_struct(arg, &out)
 }
-fn do_add_fb2(arg: u64) -> Result<(), i64> {
+fn do_add_fb2(id: u32, arg: u64) -> Result<(), i64> {
     let b = read_struct::<104>(arg)?;
     let width = get_u32(&b, 4);
     let height = get_u32(&b, 8);
@@ -1315,10 +1344,10 @@ fn do_add_fb2(arg: u64) -> Result<(), i64> {
         }
     }
     let dumb = check_fb_args(width, height, pitch, format, handle, offset)?;
-    let id = register_fb(width, height, pitch, format, dumb)?;
+    let fbid = register_fb(width, height, pitch, format, dumb, id)?;
     let mut out = [0u8; 104];
     out.copy_from_slice(&b);
-    put_u32(&mut out, 0, id);
+    put_u32(&mut out, 0, fbid);
     write_struct(arg, &out)
 }
 fn do_get_fb(arg: u64, get2: bool) -> Result<(), i64> {
@@ -1466,11 +1495,11 @@ pub fn ioctl(id: u32, cmd: u64, arg: u64) -> i64 {
         DRM_IOCTL_MODE_GETCONNECTOR => do_get_connector(arg),
         DRM_IOCTL_MODE_GETFB => do_get_fb(arg, false),
         DRM_IOCTL_MODE_GETFB2 => do_get_fb(arg, true),
-        DRM_IOCTL_MODE_ADDFB => do_add_fb(arg),
-        DRM_IOCTL_MODE_ADDFB2 => do_add_fb2(arg),
+        DRM_IOCTL_MODE_ADDFB => do_add_fb(id, arg),
+        DRM_IOCTL_MODE_ADDFB2 => do_add_fb2(id, arg),
         DRM_IOCTL_MODE_RMFB => do_rm_fb(arg),
         DRM_IOCTL_MODE_PAGE_FLIP => do_page_flip(id, arg),
-        DRM_IOCTL_MODE_CREATE_DUMB => do_create_dumb(arg),
+        DRM_IOCTL_MODE_CREATE_DUMB => do_create_dumb(id, arg),
         DRM_IOCTL_MODE_MAP_DUMB => do_map_dumb(arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => do_destroy_dumb(arg),
         DRM_IOCTL_MODE_GETPLANERESOURCES => do_get_plane_res(arg),

@@ -12,9 +12,11 @@ pub const KIMAGE_BASE:u64=0xffff_9000_0000_0000;
 #[inline] pub const fn phys_to_virt(pa:u64)->u64{PHYS_BASE+pa}
 /// Translates a kernel virtual address through the active page tables. Covers
 /// both the direct map and the relocated kernel image; returns 0 if unmapped.
+/// Huge-page aware: the direct map uses 1 GiB pages, which the 4 KiB-only
+/// `translate` rejects (that silently broke file-page release, which walks
+/// direct-map addresses: `is_frame_virt` always failed).
 pub fn virt_to_phys(va:u64)->u64{
-    let root=super::paging::PageTableRoot::current();
-    root.translate(&Identity,va).map(|e|(e&super::paging::ADDR)|(va&0xfff)).unwrap_or(0)
+    virt_to_phys_full(va)
 }
 /// Full VA→PA walk including 1 GiB / 2 MiB huge pages (the direct map uses
 /// 1 GiB pages, which `translate` rejects). Used by the Slop DMA core, which

@@ -701,6 +701,44 @@ pub fn close(id:u8){
   ps.gone=true;
   ps.readq.wake_all();
  }
+ /* Drop never-accepted (pre-accept) connections referencing this
+    socket: a client that closes before accept, or a listener that
+    dies with a backlog, otherwise leaks the orphaned server endpoint
+    forever (only 16 slots; exhaustion breaks every later socket()). */
+ for li in 0..MAX_SOCKETS {
+  loop {
+   let found = {
+    let mut q = PENDING[li].lock();
+    let mut hit = None;
+    for slot in q.iter_mut() {
+     if slot.0 == Some(id) || slot.1 == Some(id) {
+      hit = Some(*slot);
+      *slot = (None, None);
+      break;
+     }
+    }
+    hit
+   };
+   let (c, srv) = match found { Some(v) => v, None => break };
+   if let Some(srv_id) = srv {
+    if srv_id != id {
+     let mut sv = SOCKS[srv_id as usize].lock();
+     if sv.used {
+      let sp = sv.peer;
+      sv.free();
+      drop(sv);
+      if let Some(p) = sp {
+       let mut ps = SOCKS[p as usize].lock();
+       ps.peer_closed = true;
+       ps.gone = true;
+       ps.readq.wake_all();
+      }
+     }
+    }
+   }
+   let _ = c;
+  }
+ }
 }
 /* Closes whatever a file description owns; called when its last reference
    goes away (close, exit, unshare), so INET sockets are freed too. */
