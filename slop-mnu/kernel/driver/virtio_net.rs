@@ -74,7 +74,38 @@ unsafe fn post(t:&Transport,q:u16,ring:*mut u8,size:usize,id:usize){
 }
 
 /// Installs one queue of the device.
+/* The legacy (0.9.5) interface programs a single 32-bit queue address, so
+   the descriptor table, the available ring and the used ring must live in
+   physically contiguous pages. The kernel image loop interleaves page-table
+   pages with data pages from the same frame pool, so a statically linked
+   multi-page ring is contiguous only by luck of layout: remap it onto one
+   contiguous run here, before the device learns any address. Modern split
+   queues program each part separately and are unaffected. */
+fn ensure_contiguous(ring:*mut u8)->Result<(),&'static str>{
+ const PAGES:usize=RING_BYTES/4096;
+ let base=ring as u64;
+ let root=crate::arch::x86_64::paging::PageTableRoot::current();
+ let acc=crate::arch::x86_64::phys::Identity;
+ let mut contiguous=true;
+ let expect=virt_to_phys(base);
+ if expect==0{return Err("virtio ring unmapped")}
+ for i in 1..PAGES{
+  let pa=virt_to_phys(base+i as u64*4096);
+  if pa!=expect+i as u64*4096{contiguous=false;break}
+ }
+ if contiguous{return Ok(())}
+ let contig=crate::memory::alloc_contiguous(PAGES).ok_or("virtio ring contiguous alloc failed")?;
+ if contig>>32!=0{for k in 0..PAGES{let _=crate::memory::free_frame(contig+k as u64*4096);}return Err("virtio ring above 4 GiB")}
+ for i in 0..PAGES{
+  let va=base+i as u64*4096;
+  let old=root.unmap_page(&acc,va).map_err(|_|"virtio ring unmap failed")?;
+  if root.map_page(&acc,va,contig+i as u64*4096,crate::arch::x86_64::paging::PRESENT|crate::arch::x86_64::paging::WRITABLE).is_err(){return Err("virtio ring remap failed")}
+  let _=crate::memory::free_frame(old);
+ }
+ Ok(())
+}
 fn setup_queue(t:&Transport,q:u16,ring:*mut u8,min:usize)->Result<usize,&'static str>{
+ ensure_contiguous(ring)?;
  let size=t.queue_size(q,QSIZE);
  if size<min{return Err("virtio queue smaller than requested")}
  if size>QSIZE{return Err("virtio queue larger than the ring buffer")}
