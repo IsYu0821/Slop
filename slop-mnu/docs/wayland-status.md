@@ -31,12 +31,12 @@
 
 ## What does NOT exist (do not claim)
 
-- No standalone compositor binary yet (the test fixture is
-  fork halves of one binary; separate processes, no shared
-  state beyond the socket/SHM).
-- No unmodified Wayland client run (weston-simple-shm and
-  weston-simple-damage are present on the host and are the
-  first targets; deps are tiny).
+- No DRM-backend compositor run yet (headless only; seat/VT
+  decision below). The fixture compositor is still fork
+  halves of one binary (separate processes, no shared state
+  beyond the socket/SHM).
+- No weston-simple-damage run yet (simple-shm and
+  presentation-shm are proven, next section).
 
 ## Unmodified weston headless + clients (via `tools/weston-test.sh`)
 
@@ -44,29 +44,32 @@
   keyboard/shell helpers) + unmodified `weston-simple-shm` PROVEN
   in-guest: compositor starts, client connects and survives,
   `weston-presentation-shm` reports ~97 presented frames with
-  feedback (full gate KVM SMP1/SMP4 + TCG SMP1, WESTON_OK).
+  feedback (  full gate KVM SMP1/SMP4 + TCG SMP1, WESTON_OK).
   The headless closure (~60 libs) needs ~300 VMAs, so `MAX_AREAS`
-  is 384 (256/272/288 starve late dlopen with "failed to map
+  is 512 (256/272/288 starve late dlopen with "failed to map
   segment"). Staged at canonical distro paths (no Slop patches to
   weston/libs).
 - Common-ABI gaps closed for this (no Wayland-specific hacks):
   `sys_faccessat` rejected valid mode combos (`R_OK|X_OK`=5) with
   EINVAL — now any `mode&~7` check (xkbcommon include path).
-  512 deterministically breaks virtio-net (TX timeout + zero RX,
-  then fault/hang) at hello-net: `eth_send` inlined `used_idx` read
-  (`movzwl 0x2(%r9)`) faults on KIMAGE+0x1600000 (TX used-ring tail
-  page, unmapped), while 256+448KB BSS pad passes — so the
-  constant exposes it, not BSS size; 1024 also breaks boot
-  (`initrd_base==0`). Hunt evidence (all probes since reverted):
-  page MAPPED at boot and still mapped post-driver-init/post-spawn;
-  vanishes by first net poll; no unmap_page call targets it;
-  destroy_private_slot sees only user slots; the walk at fault
-  (s288+P, PDPT+P, PD+P, PTE=0x25ea062, P clear, frame correct)
-  proves an in-place single-PTE PRESENT-bit clear, not a table
-  replacement; a CPU write watchpoint on the PTE never fires;
-  no KIMAGE alias of the PT frame exists; full BSS layout audit
-  shows no overlapping statics. 384 is the working point (all
-  gates green); 512 root cause stays open for a dedicated session.
+  512 broke virtio-net (TX timeout + zero RX at hello-net)
+  until the layout-dependent root cause was fixed: the
+  legacy (0.9.5) interface programs a single 32-bit queue
+  address, so desc/avail/used must be physically contiguous,
+  but the kernel image loop interleaves page-table pages
+  with data pages from the same frame pool, and at the 512
+  layout a table frame (0x25eb000) landed inside the TX
+  ring's 3 pages (0x25ea000/[hole]/0x25ec000). The device
+  then computed avail/used at desc+offset into the wrong
+  RAM: TX never completed and stray device writes corrupted
+  PTEs (in-place PRESENT-bit clears such as 0x25ea062,
+  fault on the used-ring tail page KIMAGE+0x1601002,
+  non-deterministic fault/EIO/hang across boots). 384
+  worked only by layout luck. Fix (common driver fix, no
+  Wayland-specific code): `setup_queue` verifies contiguity
+  and remaps each ring onto one `alloc_contiguous` run
+  before the device learns any address. All gates green at
+  512 (acceptance x3, weston 3 configs, EDU 3 configs).
 - Weston argv bug fixed (NULL-skipping loop truncated flags;
   compositor ran on default socket). Startup flake resolved: the two
   observed causes were the argv truncation above and the VMA cap
