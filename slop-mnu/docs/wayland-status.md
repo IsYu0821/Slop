@@ -96,6 +96,26 @@
   (`kernel/fd.rs` + `kernel/vfs.rs`). Verified by shmfd
   600x lifecycle + 600x abandon (no ENOSPC, fd counts flat).
 
+## Fixed: scanout color order (BGR report vs RGB DAC)
+
+- `tools/viscomp-test.sh`: guest modesets a DRM dumb buffer with
+  a deterministic XRGB8888 pattern (border/inner rect, four
+  marker squares), flips, repaints after its READY print (the
+  fb-console scroll would otherwise shift the image one text
+  row), then idles; host QMP-screendumps and asserts exact
+  pixels. KVM SMP1 + TCG SMP1 PASS.
+- Root cause of the first mismatch (R/B swapped on screen):
+  OVMF GOP on QEMU std VGA reports PixelFormat BGR(1), but the
+  VBE scanout DAC is RGB — verified by host physical reads of
+  VRAM vs the screendump PPM. Fix: treat the scanout as XRGB
+  (`kernel/fb.rs` no longer trusts the BGR report; affects the
+  console palette and the DRM flip convert path equally).
+  All-diag hunts (PTE walks, VRAM dumps, mapping audits) reverted.
+- Incidental finding documented for future test authors: the
+  fb console shares the scanout buffer, so any guest print
+  after the final flip scrolls/overwrites the presented image.
+  viscomp-test repaints after its READY print and dumps late.
+
 ## Fixed: guest-only libwayland xdg crash (recvmsg controllen)
 
 - `tools/libwayland-test.sh` xdg phase now passes guest
@@ -177,10 +197,11 @@
 
 ## Next steps (in order)
 
-1. Visual composition: composite test SHM buffers to the
-   DRM dumb buffer and verify via screendump + buffer hash
-   (protocol is verified; pixels are not yet).
-2. Run unmodified weston-simple-shm against the fixture;
+1. ~~Composite test SHM buffers to the DRM dumb buffer and~~
+   ~~verify via screendump + buffer hash~~ DONE (`tools/viscomp-test.sh`:
+   pattern pixels verified on screen; SHM→compositor→DRM
+   composition itself still open).
+2. Run unmodified weston-simple-damage against the fixture;
    fix only common Linux ABI gaps (never Slop-only
    client hacks).
 3. Crash/restart isolation tests (client kill, compositor
