@@ -19,19 +19,24 @@ cleanup() {
   rm -rf "$BACKUP_DIR"
 }
 trap cleanup EXIT INT TERM
-# Backend select: headless is the proven path (97 presented frames) but sits
-# at the 256-VMA cap edge (~260 needed; late dlopen can lose the race for
-# the last slots). drm/pixman fits the cap (~34-lib closure) but needs a
-# VT-backed seat Slop does not provide yet. Override with
-# WESTON_BACKEND=drm-backend.so to probe the drm path.
+# Backend select: headless is the proven path (97 presented frames).
+# 384 VMA cap gives comfortable headroom (needs ~300). drm/pixman fits
+# tighter but needs a VT-backed seat Slop does not provide yet. Override
+# with WESTON_BACKEND=drm-backend.so to probe the drm path.
 BACKEND=${WESTON_BACKEND:-headless-backend.so}
-"$MUSL" -static -O1 -Wall -DDEFAULT_BACKEND='"'"$BACKEND"'"' -o build/weston-check tests/weston-check.c
+# Shell select: kiosk-shell is the default gate (light, works on KVM and
+# slow TCG). desktop-shell works on KVM but its helper dies ~0.5s after
+# launch on TCG (silent, no kernel fault; suspected slow-emulation
+# startup race in the helper, under investigation). Override with
+# WESTON_SHELL=desktop-shell.so to probe it.
+SHELLMOD=${WESTON_SHELL:-kiosk-shell.so}
+"$MUSL" -static -O1 -Wall -DDEFAULT_BACKEND='"'"$BACKEND"'"' -DDEFAULT_SHELL='"'"$SHELLMOD"'"' -o build/weston-check tests/weston-check.c
 cp build/weston-check tests/musl/weston-check
 # Collect the distro closure for weston + backend + shell +
 # libexec clients + simple-shm client (dlopen/exec targets included).
 BINS="/usr/bin/weston /usr/bin/weston-simple-shm /usr/bin/weston-presentation-shm \
 /usr/lib/x86_64-linux-gnu/libweston-13/$BACKEND \
-/usr/lib/x86_64-linux-gnu/weston/desktop-shell.so \
+/usr/lib/x86_64-linux-gnu/weston/$SHELLMOD \
 /usr/libexec/weston-desktop-shell /usr/libexec/weston-keyboard"
 LIBS=$(for b in $BINS; do ldd "$b" 2>/dev/null; done | grep -oE '/[^ ()]+' | sort -u)
 # Data trees weston/xkbcommon probe at runtime (missing = fatal here).

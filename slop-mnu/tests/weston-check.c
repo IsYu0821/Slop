@@ -124,22 +124,27 @@ int main(void) {
 #ifndef DEFAULT_BACKEND
 #define DEFAULT_BACKEND "headless-backend.so"
 #endif
-            static char beflag[64];
+#ifndef DEFAULT_SHELL
+#define DEFAULT_SHELL "desktop-shell.so"
+#endif
+            static char beflag[64], shflag[64];
             snprintf(beflag, sizeof beflag, "--backend=%s", DEFAULT_BACKEND);
+            snprintf(shflag, sizeof shflag, "--shell=%s", DEFAULT_SHELL);
             int is_drm = !strcmp(DEFAULT_BACKEND, "drm-backend.so");
             char *argv_base[] = {
                 (char *)"weston",
                 beflag,
+                shflag,
                 is_drm ? (char *)"--renderer=pixman" : NULL,
                 is_drm ? (char *)"--drm-device=card0" : NULL,
                 (char *)"--no-config",
                 (char *)"--socket=" SOCK,
                 (char *)"--log=" WLOG,
                 NULL };
-            /* compact NULLs (fixed 8-slot table) */
-            char *av[8];
+            /* compact NULLs (fixed 9-slot table) */
+            char *av[9];
             int ac = 0;
-            for (int i = 0; i < 8 && ac < 7; i++)
+            for (int i = 0; i < 9 && ac < 8; i++)
                 if (argv_base[i]) av[ac++] = argv_base[i];
             av[ac] = NULL;
             static char *const envp[] = {
