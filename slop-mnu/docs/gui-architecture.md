@@ -34,17 +34,38 @@ Userspace compositor (policy, all of it):
 
 ## Current state
 
-- `tests/libwayland-check.c`: single test binary that forks a
-  raw-protocol test compositor (child) and a raw-protocol test
-  client (parent). Both are ordinary guest userspace processes
-  communicating only over AF_UNIX. This is a protocol fixture,
-  not a desktop and not general Wayland support.
-- `tests/wlvert-check.c`: raw Wayland wire vertical (same shape).
-- No standalone compositor binary yet; no xdg-shell yet;
-  no unmodified Wayland client run yet (weston-simple-shm is
-  the first target: deps are only libwayland-client+libffi+libc).
+- Unmodified `weston` (headless backend) + unmodified
+  `weston-simple-shm` / `weston-presentation-shm` run in-guest
+  (`tools/weston-test.sh`): compositor starts, client connects,
+  ~97 presented frames with feedback. Staged at canonical distro
+  paths; no Slop patches to weston or its libraries.
+- xdg-shell minimum verified via `tools/libwayland-test.sh`
+  (unmodified libwayland 1.22.0, 100 core cycles + xdg lifecycles,
+  close handshake, protocol-error enforcement).
 - DRM page flip is a synchronous GOP copy with no vsync or
   tearing protection; GPU acceleration is out of scope.
+
+## Seat / VT decision (final)
+
+- weston drm-backend was probed and loads (fits the VMA cap),
+  but it requires libseat, and libseat (including its embedded
+  seatd fallback) requires a VT (`/dev/tty0`: VT_OPENQRY,
+  VT_ACTIVATE, KDSETMODE). Slop has a serial console by design
+  and no VT subsystem.
+- Decision: NO stub/fake `/dev/tty0`. A VT that claims to switch
+  modes it cannot honor would be a Wayland-specific hack and a
+  correctness liability (session switching, graphics/text mode,
+  input routing all depend on real VT semantics).
+- Consequence: weston runs headless (fully verified above).
+  DRM-backend + evdev-to-seat input delivery wait on a real
+  Slop session/VT story, which is a separate product track
+  (VT multiplexing, KDSETMODE, session management, seat daemon
+  integration) — not a weston bring-up hack.
+- Input today: evdev kernel side is fully verified in-guest
+  (`tools/evdev-test.sh`: /dev/input/event0 live events;
+  `tools/evdev-mouse-test.sh`: mouse PASS). Compositor-side
+  delivery (evdev → seat → Wayland keyboard/pointer events) is
+  sequenced after the session/VT track.
 
 ## Crash isolation contract (to be enforced by tests)
 

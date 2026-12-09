@@ -68,9 +68,16 @@
   shows no overlapping statics. 384 is the working point (all
   gates green); 512 root cause stays open for a dedicated session.
 - Weston argv bug fixed (NULL-skipping loop truncated flags;
-  compositor ran on default socket). Input (evdev→seat) not yet
-  wired; headless has no input devices — next with DRM/evdev
-  stage after seat/VT product decision.
+  compositor ran on default socket). Startup flake resolved: the two
+  observed causes were the argv truncation above and the VMA cap
+  edge (256/272/288); at 384 no flake in repeated full gates.
+- Seat / VT decision (final, see `docs/gui-architecture.md`): no
+  stub/fake `/dev/tty0`. weston drm-backend needs libseat with a VT;
+  Slop's serial console has no VT subsystem, and faking one would be
+  a Wayland-specific hack with wrong session semantics. weston runs
+  headless (verified above); DRM-backend + evdev→seat input wait
+  on a real session/VT product track. evdev kernel side is green
+  (`evdev-test.sh`, `evdev-mouse-test.sh`).
 
 ## Fixed Slop SHM/fd bugs (via `tools/shmfd-test.sh`)
 
