@@ -52,16 +52,21 @@
 - Common-ABI gaps closed for this (no Wayland-specific hacks):
   `sys_faccessat` rejected valid mode combos (`R_OK|X_OK`=5) with
   EINVAL — now any `mode&~7` check (xkbcommon include path).
-  512 deterministically trips a latent kernel wild-read in
-  `net::tcp_input` (+0x16e `movzwl 0x2(%r9)`, seg ptr =
-  KIMAGE+0x1600000, unmapped) at hello-net startup, while
-  256+448KB BSS pad passes — so the constant exposes it, not BSS
-  size; 1024 also breaks boot (`initrd_base==0`). Evidence for a
-  dedicated 512 hunt: TX used-ring tail page vanishes between boot
-  and first net poll; `kunmap` probe (since reverted) proved no
-  unmap_page path clears it; `cr2pte` is now logged on kernel
-  faults. Suspects: exec/fork table sharing vs KIMAGE page-table
-  frame reuse.
+  512 deterministically breaks virtio-net (TX timeout + zero RX,
+  then fault/hang) at hello-net: `eth_send` inlined `used_idx` read
+  (`movzwl 0x2(%r9)`) faults on KIMAGE+0x1600000 (TX used-ring tail
+  page, unmapped), while 256+448KB BSS pad passes — so the
+  constant exposes it, not BSS size; 1024 also breaks boot
+  (`initrd_base==0`). Hunt evidence (all probes since reverted):
+  page MAPPED at boot and still mapped post-driver-init/post-spawn;
+  vanishes by first net poll; no unmap_page call targets it;
+  destroy_private_slot sees only user slots; the walk at fault
+  (s288+P, PDPT+P, PD+P, PTE=0x25ea062, P clear, frame correct)
+  proves an in-place single-PTE PRESENT-bit clear, not a table
+  replacement; a CPU write watchpoint on the PTE never fires;
+  no KIMAGE alias of the PT frame exists; full BSS layout audit
+  shows no overlapping statics. 384 is the working point (all
+  gates green); 512 root cause stays open for a dedicated session.
 - Weston argv bug fixed (NULL-skipping loop truncated flags;
   compositor ran on default socket). Input (evdev→seat) not yet
   wired; headless has no input devices — next with DRM/evdev
