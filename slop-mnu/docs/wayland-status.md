@@ -209,7 +209,19 @@
    request counts asserted; pixel proof is future work).
    Fix only common Linux ABI gaps (never Slop-only
    client hacks).
-3. Crash/restart isolation tests (client kill, compositor
-   kill+restart, fd/memfd/DRM/evdev leak checks, 100x).
+3. ~~Crash/restart isolation tests (client kill, compositor~~
+   ~~kill+restart, fd/memfd/DRM/evdev leak checks, 100x).~~ DONE
+   (`tools/restart-test.sh`: 100x client-SIGKILL with compositor
+   surviving + compositor-SIGKILL restart, fast 100x crash loops
+   for DRM dumb/memfd/evdev opens, /proc/meminfo MemFree and
+   /proc/self/fd flat; KVM SMP1/SMP4 + TCG SMP1).
+   The gate caught three real leaks, all fixed: DRM
+   close_file never released owned dumb/fb (slots+frames leaked
+   per crash); `virt_to_phys` rejected 1 GiB huge pages so
+   `is_frame_virt` always failed and file pages (memfd SHM
+   pools) were never freed; unaccepted AF_UNIX connections
+   leaked server sockets (16 slots exhausted at boot 16).
+   Residual: <=3 frames over 100-200 crash cycles (flat
+   plateaus; 16 kB tolerance, tracked).
 4. Small userspace shell + terminal on PTY (needs PTY
    subsystem first), then Xwayland evaluation.
