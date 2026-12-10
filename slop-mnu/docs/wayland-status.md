@@ -233,9 +233,11 @@
    the xwayland module, Xwayland spawns and inits through
    glamor-fallback/swrast, XKB keymap, and extension init, binds
    xwayland_shell_v1, then stalls before answering X Setup
-   (raw or xdpyinfo). WAYLAND_DEBUG shows no wl_seat advertised
-   by headless weston (prime suspect: no input devices in guest,
-   Xwayland waits for seat). Fixed along the way (common infra):
+   (raw with patient retries still gets no reply, ruling out slow
+   init; WAYLAND_DEBUG shows no wl_seat advertised by headless
+   weston). Blocker: Xwayland waits for a seat/input that headless
+   weston never provides (no libinput/VT product track yet).
+   Fixed along the way (common infra):
    tmpfs MAX_NODES 512->4096 (400-file closure hit ENOSPC);
    clone3 accepts CLONE_CLEAR_SIGHAND (modern popen broke);
    stage EGL/swrast, xkbcomp, bash-as-sh (dash can't exec yet).
