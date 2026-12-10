@@ -1159,7 +1159,10 @@ fn sys_clone3(args:u64)->i64{
   let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
   match crate::task::spawn_thread(frame,top,tls,ctid,ptid,flags){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
   }else{
-   let allowed=CLONE_VM|CLONE_VFORK|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|CLONE_DETACHED|0x04000000|0x08000000|0x10000000|0x20000000|0x40000000|0x02000000|0x00000080|0x00020000;
+   let allowed=CLONE_VM|CLONE_VFORK|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|CLONE_DETACHED|0x04000000|0x08000000|0x10000000|0x20000000|0x40000000|0x02000000|0x00000080|0x00020000|0x100000000;
+   /* CLONE_CLEAR_SIGHAND (clone3-only): popen/posix_spawn pass it; the child
+      always execs immediately, and exec resets caught handlers anyway, so
+      accepting it as a no-op is safe (same observable behavior). */
    if flags&!allowed!=0{return errno::neg(errno::EINVAL)}
    let mut frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
    if stack!=0{let size=u64::from_ne_bytes(b[48..56].try_into().unwrap());frame.rsp=match stack.checked_add(size){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};}

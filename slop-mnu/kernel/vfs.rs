@@ -10,7 +10,7 @@ pub const ROOT_INO_BASE:u64=0x4000_0000;
 static NEXT_ROOT_INO:AtomicU64=AtomicU64::new(ROOT_INO_BASE);
 fn alloc_root_ino()->u64{NEXT_ROOT_INO.fetch_add(1,Ordering::Relaxed)}
 pub type Result<T>=core::result::Result<T,i64>;
-pub const S_IFREG:u32=0o100000;pub const S_IFDIR:u32=0o040000;pub const S_IFBLK:u32=0o060000;pub const MAX_NODES:usize=512;const NAME_MAX:usize=127;
+pub const S_IFREG:u32=0o100000;pub const S_IFDIR:u32=0o040000;pub const S_IFBLK:u32=0o060000;pub const MAX_NODES:usize=4096;const NAME_MAX:usize=127;
 /* File block layout: 8 direct pages, one single-indirect table (512
    page addresses) and one double-indirect table (512 tables of 512).
    Maximum file size is (8 + 512 + 512*512) pages, just over 1 GiB. */
