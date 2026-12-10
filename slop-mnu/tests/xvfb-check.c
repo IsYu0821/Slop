@@ -167,6 +167,10 @@ int main(void) {
         CHECK(ok2 == 2, "raw GetInputFocus+QueryExtension roundtrips");
         printf("xvfb-check: raw setup ok=%d focus ok=%d\n", ok, ok2);
     }
+    /* libX11/libxcb clients hang because the first libxcb connection
+       wedges single-threaded Xvfb (concurrent raw fails while libxcb
+       is stuck; server recovers after kill). Root cause TBD:
+       identical Setup bytes work for raw. See xcb-mini repro. */
     kill(x, SIGTERM);
     waitpid(x, NULL, 0);
     if (fails) {
