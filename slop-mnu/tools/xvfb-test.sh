@@ -16,18 +16,12 @@ cp tools/build-initramfs.py "$BACKUP_DIR/build-initramfs.py"
 cleanup() {
   cp "$BACKUP_DIR/minimal-linux.S" tests/minimal-linux.S
   cp "$BACKUP_DIR/build-initramfs.py" tools/build-initramfs.py
-  rm -f tests/musl/xvfb-check tests/musl/xcb-mini tests/musl/xcb-matrix
+  rm -f tests/musl/xvfb-check
   rm -rf "$BACKUP_DIR"
 }
 trap cleanup EXIT INT TERM
 "$MUSL" -static -O1 -Wall -o build/xvfb-check tests/xvfb-check.c
 cp build/xvfb-check tests/musl/xvfb-check
-"$MUSL" -static -O1 -Wall -o build/xcb-absnb tests/xcb-absnb.c
-cp build/xcb-absnb tests/musl/xcb-absnb
-gcc -O1 -Wall -o build/xcb-mini tests/xcb-mini.c -lxcb
-cp build/xcb-mini tests/musl/xcb-mini
-"$MUSL" -static -O1 -Wall -o build/xcb-matrix tests/xcb-matrix.c
-cp build/xcb-matrix tests/musl/xcb-matrix
 BINS="/usr/bin/Xvfb /usr/bin/xkbcomp /usr/bin/bash"
 LIBS=$(for b in $BINS; do ldd "$b" 2>/dev/null; done | grep -oE '/[^ ()]+' | sort -u)
 DATADIRS="/usr/share/X11/xkb /usr/share/fonts/X11/misc /usr/share/fonts/X11/encodings"
@@ -73,10 +67,6 @@ for lib in libs:
     if lib.startswith('/lib') or lib.startswith('/usr/lib'):
         stage(lib, lib, 0o100755)
 add.append("('/bin/xvfb-check',Path('tests/musl/xvfb-check').read_bytes(),0o100755),")
-add.append("('/bin/xcb-mini',Path('tests/musl/xcb-mini').read_bytes(),0o100755),")
-add.append("('/lib/xcb-shim.so',Path('tests/musl/xcb-shim.so').read_bytes(),0o100755),")
-add.append("('/bin/xcb-absnb',Path('tests/musl/xcb-absnb').read_bytes(),0o100755),")
-add.append("('/bin/xcb-matrix',Path('tests/musl/xcb-matrix').read_bytes(),0o100755),")
 add.append("('/bin/sh',Path('/usr/bin/bash').read_bytes(),0o100755),")
 for dd in datadirs:
     for root, dirs, files in os.walk(dd):
