@@ -99,6 +99,24 @@ int main(void) {
     }
     printf("xvfb-check: X socket up\n");
     {
+        /* TEMP diagnostic: step-by-step xcb_connect mimic */
+        pid_t t = fork();
+        if (t == 0) {
+            static char *const argv[] = { (char *)"xcb-step", NULL };
+            static char *const envp[] = { (char *)"HOME=/", (char *)"PATH=/usr/bin:/bin", NULL };
+            execve("/bin/xcb-step", argv, envp);
+            _exit(127);
+        }
+        int st = 0, waited = 0;
+        for (int i = 0; i < 100 && !waited; i++) {
+            usleep(200000);
+            pid_t r = waitpid(t, &st, WNOHANG);
+            if (r == t) waited = 1;
+        }
+        if (!waited) { printf("xvfb-check: xcb-step HANGS, killing\n"); kill(t, SIGKILL); waitpid(t, &st, 0); }
+        else printf("xvfb-check: xcb-step done st=%x\n", (unsigned)st);
+    }
+    {
         int ok = 0, ok2 = 0;
         /* Xvfb creates the socket early but answers only after full init
            (xkbcomp + screen); retry the whole handshake. Generous on
@@ -164,6 +182,38 @@ int main(void) {
     /* Phase 2 (libX11/libxcb clients like xdpyinfo hang in xcb_connect
        on Slop while raw nonblocking+writev+poll works; tracked
        separately). Raw multi-roundtrip above proves server+sockets. */
+    {
+        /* TEMP: LD_PRELOAD shim to trace libxcb's socket calls */
+        pid_t t = fork();
+        if (t == 0) {
+            int lf = open(RTDIR "/xcbpre.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); if (lf > 2) close(lf); }
+            static char *const argv[] = { (char *)"xcb-mini", NULL };
+            static char *const envp[] = {
+                (char *)"DISPLAY=:0",
+                (char *)"HOME=/",
+                (char *)"LD_PRELOAD=/lib/xcb-shim.so",
+                (char *)"LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu",
+                NULL };
+            execve("/bin/xcb-mini", argv, envp);
+            _exit(127);
+        }
+        int st = 0, waited = 0;
+        for (int i = 0; i < 75 && !waited; i++) {
+            usleep(200000);
+            pid_t r = waitpid(t, &st, WNOHANG);
+            if (r == t) waited = 1;
+        }
+        if (!waited) { printf("xvfb-check: xcb-preload HANGS, killing\n"); kill(t, SIGKILL); waitpid(t, &st, 0); }
+        else printf("xvfb-check: xcb-preload done st=%x\n", (unsigned)st);
+        FILE *f = fopen(RTDIR "/xcbpre.log", "r");
+        if (f) {
+            char line[256];
+            int n = 0;
+            while (fgets(line, sizeof line, f) && n++ < 30) printf("xpre: %s", line);
+            fclose(f);
+        }
+    }
 
     kill(x, SIGTERM);
     waitpid(x, NULL, 0);
