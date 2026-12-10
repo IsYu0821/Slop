@@ -36,6 +36,17 @@ ssize_t writev(int fd, const struct iovec *iov, int n) {
     char b[96];
     int m = snprintf(b, sizeof b, "PRE: writev fd=%d niov=%d tot=%ld\n", fd, n, tot);
     write(2, b, m);
+    /* dump first 32 bytes */
+    char hb[160];
+    int hl = 0;
+    long dumped = 0;
+    for (int i = 0; i < n && dumped < 32; i++) {
+        unsigned char *p = iov[i].iov_base;
+        for (size_t j = 0; j < iov[i].iov_len && dumped < 32; j++, dumped++) {
+            if (hl + 3 < (int)sizeof hb) { hl += snprintf(hb + hl, sizeof hb - hl, "%02x", p[j]); }
+        }
+    }
+    if (hl > 0) { write(2, "PRE: bytes=", 11); write(2, hb, hl); write(2, "\n", 1); }
     ssize_t r = real(fd, iov, n);
     m = snprintf(b, sizeof b, "PRE: writev -> %d e=%d\n", (int)r, errno);
     write(2, b, m);
