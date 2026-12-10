@@ -2,12 +2,13 @@
  * no Wayland/GL), wait for the X socket, prove the server with raw X
  * protocol (Setup + GetInputFocus + QueryExtension roundtrips).
  * Notes: `-noreset` avoids a server-reset stall that drops
- * post-first-client replies; sleep briefly after socket-up because
- * immediate reconnects go unanswered; TCG needs generous timeouts.
- * libX11/libxcb clients are phase 2 (they hang in xcb_connect while
- * raw works; tests/xcb-mini.c + xcb-step.c + xcb-shim.c +
- * xcb-pollinf.c capture the repro: identical Setup bytes over the
- * same abstract socket, yet no reply to libxcb).
+ * post-first-client replies; sleep briefly after socket up because
+ * immediate reconnects go unanswered. libX11/libxcb clients hang on
+ * first connect while raw works with identical bytes; Xvfb accepts
+ * but never replies to libxcb, wedging its single-threaded loop
+ * (concurrent raw fails until libxcb is killed; server recovers).
+ * Slop sockets/poll/epoll/writev/nonblocking/abstract/pre-accept
+ * all verified working; repro tools in tests/xcb-*.c.
  * PASS = Xvfb answers all raw roundtrips. Prints XVFB_OK.
  * musl-static, no X linkage. */
 #define _GNU_SOURCE
@@ -80,7 +81,6 @@ int main(void) {
             (char *)"Xvfb", (char *)":0",
             (char *)"-screen", (char *)"0", (char *)"1024x640x24",
             (char *)"-noreset",
-            (char *)"-audit", (char *)"4",
             NULL };
         static char *const envp[] = {
             (char *)"HOME=/",
@@ -168,9 +168,6 @@ int main(void) {
         CHECK(ok2 == 2, "raw GetInputFocus+QueryExtension roundtrips");
         printf("xvfb-check: raw setup ok=%d focus ok=%d\n", ok, ok2);
     }
-    /* libX11/libxcb hangs on first connect (Xvfb accepts but never
-       replies; wedges single-threaded server until killed). Raw
-       with identical bytes works. See tests/xcb-mini.c repro. */
     kill(x, SIGTERM);
     waitpid(x, NULL, 0);
     if (fails) {

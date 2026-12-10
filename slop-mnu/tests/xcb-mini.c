@@ -5,7 +5,7 @@
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     write(1, "xcbtest: start\n", 15);
-    xcb_connection_t *c = xcb_connect(":0", NULL);
+    xcb_connection_t *c = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(c)) { printf("xcbtest: FAIL connect\n"); return 1; }
     printf("xcbtest: connected\n");
     const xcb_setup_t *s = xcb_get_setup(c);

@@ -1,7 +1,6 @@
-/* LD_PRELOAD shim: log socket calls to stderr (fd 2). */
+/* LD_PRELOAD shim: log libxcb socket I/O (connect/writev/poll/recv). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,18 +13,17 @@ int connect(int fd, const struct sockaddr *a, socklen_t l) {
     static int (*real)(int, const struct sockaddr *, socklen_t) = 0;
     if (!real) real = dlsym(RTLD_NEXT, "connect");
     char b[128];
-    int n = snprintf(b, sizeof b, "PRE: connect fd=%d fam=%d\n", fd, a ? a->sa_family : -1);
-    write(2, b, n);
+    int m = snprintf(b, sizeof b, "PRE: connect fd=%d fam=%d\n", fd, a ? a->sa_family : -1);
+    write(2, b, m);
     if (a && a->sa_family == AF_UNIX && l >= 3) {
         const char *p = ((const struct sockaddr_un *)a)->sun_path;
         char b2[160];
-        int m = snprintf(b2, sizeof b2, "PRE: unix path0=%d str=%s\n", (int)(unsigned char)p[0], p[0] ? p : "(abstract)");
-        write(2, b2, m);
+        int mm = snprintf(b2, sizeof b2, "PRE: unix path0=%d str=%s\n", (int)(unsigned char)p[0], p[0] ? p : "(abstract)");
+        write(2, b2, mm);
     }
     int r = real(fd, a, l);
-    char b3[64];
-    int m = snprintf(b3, sizeof b3, "PRE: connect -> %d e=%d\n", r, errno);
-    write(2, b3, m);
+    m = snprintf(b, sizeof b, "PRE: connect -> %d e=%d\n", r, errno);
+    write(2, b, m);
     return r;
 }
 ssize_t writev(int fd, const struct iovec *iov, int n) {
@@ -36,7 +34,6 @@ ssize_t writev(int fd, const struct iovec *iov, int n) {
     char b[96];
     int m = snprintf(b, sizeof b, "PRE: writev fd=%d niov=%d tot=%ld\n", fd, n, tot);
     write(2, b, m);
-    /* dump first 32 bytes */
     char hb[160];
     int hl = 0;
     long dumped = 0;
@@ -61,6 +58,24 @@ int poll(struct pollfd *fds, nfds_t n, int t) {
     int r = real(fds, n, t);
     m = snprintf(b, sizeof b, "PRE: poll -> %d e=%d rev=0x%x\n", r, errno, (r > 0 && n > 0) ? (unsigned)fds[0].revents : 0);
     write(2, b, m);
+    return r;
+}
+ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *a, socklen_t *l) {
+    static ssize_t (*real)(int, void *, size_t, int, struct sockaddr *, socklen_t *) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "recvfrom");
+    char b[64];
+    int m = snprintf(b, sizeof b, "PRE: recvfrom fd=%d len=%d\n", fd, (int)n);
+    write(2, b, m);
+    ssize_t r = real(fd, buf, n, flags, a, l);
+    m = snprintf(b, sizeof b, "PRE: recvfrom -> %d e=%d\n", (int)r, errno);
+    write(2, b, m);
+    if (r > 0) {
+        char hb[160];
+        int hl = 0;
+        for (ssize_t i = 0; i < r && i < 32 && hl + 3 < (int)sizeof hb; i++)
+            hl += snprintf(hb + hl, sizeof hb - hl, "%02x", ((unsigned char *)buf)[i]);
+        if (hl > 0) { write(2, "PRE: got=", 9); write(2, hb, hl); write(2, "\n", 1); }
+    }
     return r;
 }
 __attribute__((constructor)) static void init(void) { lg("PRE: shim loaded\n"); }
