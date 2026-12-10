@@ -990,6 +990,40 @@ pub fn queue_signal(pid:u32,sig:i32,value:u64)->Result<(),i64>{
  wake_pid(pid);
  Ok(())
 }
+/* Sends a signal to every live member of a process group in the
+   caller's session (job-control delivery: SIGTTIN/SIGTTOU/SIGWINCH/
+   SIGHUP/SIGCONT from the terminal). Returns ESRCH when the group
+   has no such member. */
+pub fn signal_pgrp(pgid:u32,sig:i32)->Result<(),i64>{
+ if pgid==0||!crate::signal::valid(sig){return Err(crate::errno::ESRCH)}
+ let me_cpu=cpu();let me_sid=current_sid();
+ let mut targets=[0u32;MAX_TASKS];let mut n=0usize;
+ {let s=SCHED.lock();for t in s.tasks.iter(){if t.pid!=0&&t.pgid==pgid&&t.sid==me_sid&&t.state!=State::Unused&&t.state!=State::Zombie{if n<MAX_TASKS{targets[n]=t.pid;n+=1}}}}
+ if n==0{return Err(crate::errno::ESRCH)}
+ signal_pids(&targets[..n],sig,me_cpu)
+}
+/* Terminal-generated job-control delivery (ISIG, SIGTTIN/TTOU, HUP/CONT,
+   WINCH): the foreground group is signalled regardless of the sender's
+   session, since the master writer (shell, sshd, test) routinely lives in
+   a different session than the terminal's foreground job. */
+pub fn signal_pgrp_fg(pgid:u32,sig:i32)->Result<(),i64>{
+ if pgid==0||!crate::signal::valid(sig){return Err(crate::errno::ESRCH)}
+ let me_cpu=cpu();
+ let mut targets=[0u32;MAX_TASKS];let mut n=0usize;
+ {let s=SCHED.lock();for t in s.tasks.iter(){if t.pid!=0&&t.pgid==pgid&&t.state!=State::Unused&&t.state!=State::Zombie{if n<MAX_TASKS{targets[n]=t.pid;n+=1}}}}
+ if n==0{return Err(crate::errno::ESRCH)}
+ signal_pids(&targets[..n],sig,me_cpu)
+}
+fn signal_pids(targets:&[u32],sig:i32,me_cpu:usize)->Result<(),i64>{
+ for &pid in targets{
+  if sig==crate::signal::SIGSTOP||sig==crate::signal::SIGCONT{let _=signal_pid(pid,sig);continue}
+  let slot={let s=SCHED.lock();match s.tasks.iter().position(|t|t.pid==pid&&t.state!=State::Unused&&t.state!=State::Zombie){Some(v)=>v,None=>continue}};
+  {let mut procs=PROCS.lock();if let Some(p)=procs[slot].as_mut(){p.pending|=crate::signal::bit(sig);p.pending_from[sig as usize]=current_pid();}}
+  let cur={let s=SCHED.lock();s.cpu_current[me_cpu]};
+  if slot!=cur{wake_pid(pid);}
+ }
+ Ok(())
+}
 /* Sends a standard signal that carries a value. */
 pub fn signal_pid_value(pid:u32,sig:i32,value:u64,sender:u32)->Result<(),i64>{
   if sig==crate::signal::SIGSTOP||sig==crate::signal::SIGCONT{
@@ -1093,7 +1127,10 @@ pub fn setsid()->Result<u32,i64>{
  let idx=s.cpu_current[cpu()];
  if idx==IDLE_USIZE{return Err(crate::errno::ESRCH)}
  if s.tasks[idx].pgid==me{return Err(crate::errno::EPERM)}
- s.tasks[idx].pgid=me;s.tasks[idx].sid=me;Ok(me)
+ s.tasks[idx].pgid=me;s.tasks[idx].sid=me;drop(s);
+ /* A new session drops any controlling terminal (POSIX setsid). */
+ let _=with_current_process(|p|p.ctty=0);
+ Ok(me)
 }
 fn apply_ns_flags(p:&mut Process,flags:u64)->Result<(),i64>{
  const CLONE_NEWUTS:u64=0x04000000; const CLONE_NEWIPC:u64=0x08000000; const CLONE_NEWUSER:u64=0x10000000; const CLONE_NEWPID:u64=0x20000000; const CLONE_NEWNET:u64=0x40000000; const CLONE_NEWCGROUP:u64=0x02000000; const CLONE_NEWTIME:u64=0x00000080; const CLONE_NEWNS:u64=0x00020000;
@@ -1118,6 +1155,35 @@ pub fn has_deliverable_signal()->bool{
    let sig=m.trailing_zeros()as i32+1;
    let h=p.handlers[sig as usize].handler;
    if h!=crate::signal::SIG_IGN&&(h!=crate::signal::SIG_DFL||crate::signal::default_terminates(sig)||crate::signal::default_stops(sig)||sig==crate::signal::SIGCONT){return true}
+   m&=!crate::signal::bit(sig);
+  }
+  false
+ }).unwrap_or(false)
+}
+/* Returns a pending job-stop signal (default disposition, unblocked) that a
+   blocking syscall must act on via stop_current() instead of EINTR, so that
+   stop+cont transparently restarts the wait. None when no such signal. */
+pub fn pending_stop_sig()->Option<i32>{
+ with_current_process(|p|{
+  let mut m=p.pending&!(p.sigmask&!crate::signal::unblockable_mask());
+  while m!=0{
+   let sig=m.trailing_zeros()as i32+1;
+   if crate::signal::default_stops(sig)&&p.handlers[sig as usize].handler==crate::signal::SIG_DFL{return Some(sig)}
+   m&=!crate::signal::bit(sig);
+  }
+  None
+ }).unwrap_or(None)
+}
+/* Like has_deliverable_signal but excludes default stop/cont dispositions:
+   those are handled transparently (stop parks, cont is a no-op) and must not
+   abort a blocking wait with EINTR. True only for fatal or caught signals. */
+pub fn has_eintr_signal()->bool{
+ with_current_process(|p|{
+  let mut m=p.pending&!(p.sigmask&!crate::signal::unblockable_mask());
+  while m!=0{
+   let sig=m.trailing_zeros()as i32+1;
+   let h=p.handlers[sig as usize].handler;
+   if h!=crate::signal::SIG_IGN&&(h!=crate::signal::SIG_DFL||crate::signal::default_terminates(sig)){return true}
    m&=!crate::signal::bit(sig);
   }
   false

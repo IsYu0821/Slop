@@ -41,6 +41,9 @@ pub extern "sysv64" fn syscall_dispatch_raw(nr:u64,a1:u64,a2:u64,a3:u64,a4:u64,a
  if let Some(sig)=crate::task::stop_requested(){crate::task::stop_current(sig);}
   let r=linux_abi::dispatch(nr,[a1,a2,a3,a4,a5,a6]);
   crate::task::exit_group_pending();
+  /* Publish the return value for the signal frame: a caught handler must
+     observe the real syscall result on sigreturn, not a stale zero. */
+  unsafe{(*crate::smp::per_cpu_ptr(crate::smp::current_cpu())).syscall_result=r as u64;}
  /* Yield point for explicit reschedule requests (reschedule IPIs and
     lifecycle kicks): hand over when asked. Broadcast preemption on every
     syscall is deliberately avoided; the 1ms timer trap bounds the

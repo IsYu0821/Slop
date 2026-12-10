@@ -294,6 +294,8 @@ fn sys_fstat(fd:u64,ptr:u64)->i64 {let id=match fd_id(fd){Some(id)=>id,None=>ret
   Some(crate::fd::OpenKind::BlockDevice(dev))=>{st.st_mode=crate::vfs::S_IFBLK|0o666;st.st_nlink=1;st.st_rdev=dev;st.st_size=crate::driver::virtio_blk::capacity() as i64*512;},
   Some(crate::fd::OpenKind::Inotify)|Some(crate::fd::OpenKind::SignalFd(_))|Some(crate::fd::OpenKind::Netlink)|Some(crate::fd::OpenKind::IoUring)|Some(crate::fd::OpenKind::PidFd(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;},
   Some(crate::fd::OpenKind::Drm(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=(226u64<<8)|0;},
+  Some(crate::fd::OpenKind::PtyMaster(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=((crate::pty::PTMX_MAJOR as u64)<<8)|(crate::pty::PTMX_MINOR as u64);},
+  Some(crate::fd::OpenKind::PtySlave(i))=>{st.st_mode=S_IFCHR|0o620;st.st_nlink=1;st.st_rdev=((crate::pty::PTS_MAJOR as u64)<<8)|(i as u64);},
   None=>return errno::neg(errno::EBADF),
  }
  st.st_blksize=4096;copy_obj(ptr,&st)}
@@ -362,6 +364,18 @@ fn sys_wait4(pid:i64,status_ptr:u64,options:u64,rusage:u64)->i64{
  }}
 }
 fn sys_kill(pid:u32,sig:i32)->i64{
+ /* kill(-pgid, sig) signals a whole process group (job control);
+    kill(0, sig) targets the caller's own group. kill(-1) (everyone)
+    is intentionally unsupported. */
+ let spid=pid as i32;
+ if spid==0{
+  let pg=crate::task::current_pgid();
+  return match crate::task::signal_pgrp(pg,sig){Ok(())=>0,Err(e)=>errno::neg(e)};
+ }
+ if spid < -1 {
+  let pg=(-(spid as i64)) as u32;
+  return match crate::task::signal_pgrp(pg,sig){Ok(())=>0,Err(e)=>errno::neg(e)};
+ }
  /* sig 0 only probes for the existence of the target. */
  if sig==0{let exists=crate::task::sched_pids().iter().any(|&p|p==pid);return if exists{0}else{errno::neg(errno::ESRCH)}}
  match crate::signal::send(pid,sig){Ok(())=>{
@@ -717,6 +731,10 @@ fn sys_getcwd(ptr:u64,len:u64)->i64{
  n as i64
 }
 fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
+ /* musl declares ioctl request as signed int, so numbers with bit 31
+    set (e.g. all _IOR ioctls) arrive sign-extended to 64 bits; Linux
+    declares cmd as unsigned int, i.e. compares the low 32 bits. */
+ let cmd=(cmd as u32) as u64;
  let id=match fd_id(fd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
  match crate::fd::kind(id){
   Some(crate::fd::OpenKind::Console)=>{
@@ -764,6 +782,8 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
   }
   Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg),
   Some(crate::fd::OpenKind::Drm(d))=>crate::drm::ioctl(d,cmd,arg),
+  Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::ioctl_master(i,cmd,arg),
+  Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::ioctl_slave(i,cmd,arg),
   _=>errno::neg(errno::ENOTTY)
  }
 }
@@ -1023,6 +1043,8 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),
        Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),
        Some(crate::fd::OpenKind::Drm(d))=>crate::drm::has_event(d),
+       Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_readable(i),
+       Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_readable(i),
        _=>false,
       };
       let writable=match crate::fd::kind(id){
@@ -1030,6 +1052,8 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_writable(p),
        Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),
        Some(crate::fd::OpenKind::EventFd(_, _))=>true,
+       Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_writable(i),
+       Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_writable(i),
        _=>false,
       };
       let error=match crate::fd::kind(id){Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_error(p),_=>false};
@@ -1790,8 +1814,8 @@ fn select_impl(nfds:i32,rfds:u64,wfds:u64,efds:u64,mut to_ns:u64,has_timeout:boo
    if !want_r&&!want_w{continue;}
    match fd_id(fd as u64){
     Some(id)=>{
-      let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(p))=>crate::pipe::poll_readable(p),Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),_=>false};
-      let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_writable(p),Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),_=>false};
+      let readable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeRead(p))=>crate::pipe::poll_readable(p),Some(crate::fd::OpenKind::Inode(_))=>true,Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_readable(sid),Some(crate::fd::OpenKind::SignalFd(mask))=>crate::fd::signalfd_readable(mask),Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_readable(i),Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_readable(i),_=>false};
+      let writable=match crate::fd::kind(id){Some(crate::fd::OpenKind::Console)=>true,Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_writable(p),Some(crate::fd::OpenKind::Socket(sid))=>crate::socket::poll_writable(sid),Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_writable(i),Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_writable(i),_=>false};
      if want_r&&readable{bit_set(&mut r_out,fd);ready+=1;}
      if want_w&&writable{bit_set(&mut w_out,fd);ready+=1;}
     }
@@ -2728,18 +2752,22 @@ fn epoll_revents(events:u32,id:u32)->u32{
   crate::fd::OpenKind::EventFd(c,_)=>c!=0,
   crate::fd::OpenKind::SignalFd(mask)=>crate::fd::signalfd_readable(mask),
   crate::fd::OpenKind::TimerFd(_,_)=>true,
-  crate::fd::OpenKind::PidFd(pid)=>crate::task::pid_exited(pid),
-  crate::fd::OpenKind::Drm(d)=>crate::drm::has_event(d),
-  _=>false,
- };
+ crate::fd::OpenKind::PidFd(pid)=>crate::task::pid_exited(pid),
+ crate::fd::OpenKind::Drm(d)=>crate::drm::has_event(d),
+ crate::fd::OpenKind::PtyMaster(i)=>crate::pty::poll_master_readable(i),
+ crate::fd::OpenKind::PtySlave(i)=>crate::pty::poll_slave_readable(i),
+ _=>false,
+};
  let writable=match kind{
-  crate::fd::OpenKind::Console=>true,
-  crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_writable(p),
-  crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_writable(sid),
-  crate::fd::OpenKind::CharDevice(_)=>true,
-  crate::fd::OpenKind::EventFd(_,_)=>true,
-  _=>false,
- };
+ crate::fd::OpenKind::Console=>true,
+ crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_writable(p),
+ crate::fd::OpenKind::Socket(sid)=>crate::socket::poll_writable(sid),
+ crate::fd::OpenKind::CharDevice(_)=>true,
+ crate::fd::OpenKind::EventFd(_,_)=>true,
+ crate::fd::OpenKind::PtyMaster(i)=>crate::pty::poll_master_writable(i),
+ crate::fd::OpenKind::PtySlave(i)=>crate::pty::poll_slave_writable(i),
+ _=>false,
+};
  let error=match kind{crate::fd::OpenKind::PipeWrite(p)=>crate::pipe::poll_error(p),_=>false};
  let hangup=match kind{crate::fd::OpenKind::PipeRead(p)=>crate::pipe::poll_hangup(p),_=>false};
  let mut rev=0u32;

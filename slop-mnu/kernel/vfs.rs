@@ -1019,6 +1019,8 @@ fn fd_link_target(fd:usize)->Option<([u8;128],usize)>{
   crate::fd::OpenKind::Inotify=>put_bytes(&mut out,&mut off,b"anon_inode:inotify"),
   crate::fd::OpenKind::SignalFd(_)=>put_bytes(&mut out,&mut off,b"anon_inode:[signalfd]"),
   crate::fd::OpenKind::Drm(_)=>put_bytes(&mut out,&mut off,b"/dev/dri/card0"),
+  crate::fd::OpenKind::PtyMaster(i)=>{put_bytes(&mut out,&mut off,b"/dev/ptmx[");append_num(&mut out,&mut off,i as u64);put_bytes(&mut out,&mut off,b"]")},
+  crate::fd::OpenKind::PtySlave(i)=>{put_bytes(&mut out,&mut off,b"/dev/pts/");append_num(&mut out,&mut off,i as u64)},
   crate::fd::OpenKind::Netlink=>put_bytes(&mut out,&mut off,b"socket:[netlink]"),
   crate::fd::OpenKind::IoUring=>put_bytes(&mut out,&mut off,b"anon_inode:[io_uring]"),
   crate::fd::OpenKind::PidFd(p)=>{put_bytes(&mut out,&mut off,b"anon_inode:[pidfd:");append_num(&mut out,&mut off,p as u64);put_bytes(&mut out,&mut off,b"]")}

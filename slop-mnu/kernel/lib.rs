@@ -18,6 +18,7 @@ pub mod pipe;
 pub mod socket;
 pub mod net;
 pub mod process;
+pub mod pty;
 pub mod signal;
 pub mod sync;
 pub mod task;

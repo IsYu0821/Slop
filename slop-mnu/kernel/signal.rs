@@ -295,8 +295,10 @@ fn build_frame(sig:i32,action:Action,frame:*mut u64)->Result<Delivery,i64>{
  if action.flags&SA_NODEFER==0{mask&=!bit(sig)}
  task::with_current_process(|p|p.sigmask=mask);
  /* A handler installed with SA_RESTART restarts the interrupted syscall;
-    every other handler leaves the syscall with EINTR. */
- task::with_current_process(|p|{p.sig_restart=action.flags&SA_RESTART!=0;p.sig_syscall=snap.rax;p.sig_result=unsafe{(*crate::smp::per_cpu_ptr(crate::smp::current_cpu())).syscall_result} as i64;});
+    every other handler leaves the syscall with EINTR. Restart applies only
+    when the syscall was actually interrupted (returned EINTR); a completed
+    syscall (value or another error) keeps its result across the handler. */
+ task::with_current_process(|p|{let sr=unsafe{(*crate::smp::per_cpu_ptr(crate::smp::current_cpu())).syscall_result} as i64;let intr=sr==crate::errno::neg(crate::errno::EINTR);p.sig_restart=intr&&action.flags&SA_RESTART!=0;p.sig_syscall=snap.rax;p.sig_result=sr;});
  /* The signal leaves the pending set when it is delivered: Linux removes it
     before the handler runs, so the handler does not see it again. */
  pop(sig as i64);

@@ -8,13 +8,17 @@ pub const URANDOM_MAJOR:u32=1; pub const URANDOM_MINOR:u32=9;
 pub const TTY_MAJOR:u32=5; pub const TTY_MINOR:u32=0;
 pub const CONSOLE_MAJOR:u32=5; pub const CONSOLE_MINOR:u32=1;
 pub const INPUT_MAJOR:u32=13; pub const INPUT_MINOR_BASE:u32=64;
+pub const PTMX_MAJOR:u32=5; pub const PTMX_MINOR:u32=2;
+pub const PTS_MAJOR:u32=136;
+pub const MAX_PTYS:usize=16;
 
 /* Poll readiness for character devices. evdev does on-demand acquisition
    (submit if idle + bounded wait) so poll/epoll wake promptly on input
    without a background thread; other devices keep existing behavior. */
 pub fn poll_readable(major: u32, minor: u32) -> bool {
     match (major, minor) {
-        (TTY_MAJOR, TTY_MINOR) | (CONSOLE_MAJOR, CONSOLE_MINOR) => true,
+        (TTY_MAJOR, TTY_MINOR) => crate::pty::dev_tty_poll_readable(),
+        (CONSOLE_MAJOR, CONSOLE_MINOR) => true,
         (INPUT_MAJOR, m) if m >= INPUT_MINOR_BASE && m < INPUT_MINOR_BASE + 16 => {
             crate::driver::xhci::evdev_poll_once((m - INPUT_MINOR_BASE) as usize)
         },
@@ -24,6 +28,7 @@ pub fn poll_readable(major: u32, minor: u32) -> bool {
 
 pub fn read(major:u32,minor:u32,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
  match (major,minor){
+  (TTY_MAJOR,TTY_MINOR)=>crate::pty::dev_tty_read(dst,nonblock),
   (NULL_MAJOR,NULL_MINOR)=>Ok(0),
   (ZERO_MAJOR,ZERO_MINOR)=>{for b in dst.iter_mut(){*b=0;}Ok(dst.len())},
   (FULL_MAJOR,FULL_MINOR)=>Err(errno::ENOSPC),
@@ -35,6 +40,7 @@ pub fn read(major:u32,minor:u32,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
 }
 pub fn write(major:u32,minor:u32,src:&[u8])->Result<usize,i64>{
  match (major,minor){
+  (TTY_MAJOR,TTY_MINOR)=>crate::pty::dev_tty_write(src, false),
   (NULL_MAJOR,NULL_MINOR)=>Ok(src.len()),
   (ZERO_MAJOR,ZERO_MINOR)|(RANDOM_MAJOR,RANDOM_MINOR)|(URANDOM_MAJOR,URANDOM_MINOR)=>Ok(src.len()),
   (FULL_MAJOR,FULL_MINOR)=>Err(errno::ENOSPC),
@@ -61,7 +67,10 @@ pub fn ioctl(major:u32,minor:u32,cmd:u64,arg:u64)->i64{
     _=>0,
    }
   }
-  (5,_)=>{
+  (TTY_MAJOR,TTY_MINOR)=>{
+   return crate::pty::dev_tty_ioctl(cmd,arg);
+  }
+  (CONSOLE_MAJOR,_)=>{
    match cmd{
     0x5401=>{if arg!=0{let zeros=[0u8;36];let _=crate::usercopy::copy_to_user(arg as usize,&zeros);}0}
     0x5413=>{if arg!=0{let zeros=[0u8;8];let _=crate::usercopy::copy_to_user(arg as usize,&zeros);}0}
@@ -76,7 +85,19 @@ pub fn init_devtmpfs(){
  let _=crate::vfs::mkdir("/dev",0o755);
  let _=crate::vfs::mkdir("/dev/input",0o755);
  let _=crate::vfs::mkdir("/dev/dri",0o755);
+ let _=crate::vfs::mkdir("/dev/pts",0o755);
  let _=crate::vfs::mknod("/dev/dri/card0",0o020000|0o666,((crate::drm::DRM_MAJOR as u64)<<8)|0);
+  let _=crate::vfs::mknod("/dev/ptmx",0o020000|0o666,((PTMX_MAJOR as u64)<<8)|(PTMX_MINOR as u64));
+  for i in 0..MAX_PTYS as u64{
+   let mut path=[0u8;16];
+   let base=b"/dev/pts/";
+   path[..base.len()].copy_from_slice(base);
+   let mut len=base.len();
+   if i>=10{path[len]=b'0'+((i/10) as u8);len+=1;}
+   path[len]=b'0'+((i%10) as u8);len+=1;
+   let dev=((PTS_MAJOR as u64)<<8)|i;
+   if let Ok(p)=core::str::from_utf8(&path[..len]){let _=crate::vfs::mknod(p,0o020000|0o620,dev);}
+  }
  let nodes=[
   ("/dev/null",0o20666,NULL_MAJOR,NULL_MINOR),
   ("/dev/zero",0o20666,ZERO_MAJOR,ZERO_MINOR),

@@ -3,5 +3,6 @@ pub const EISDIR:i64=21; pub const EROFS:i64=30; pub const ENOTEMPTY:i64=39; pub
 pub const ENOTCONN:i64=107; pub const EADDRINUSE:i64=98; pub const ECONNREFUSED:i64=111; pub const ECONNABORTED:i64=103;
 pub const EAFNOSUPPORT:i64=97; pub const ENOTSOCK:i64=88; pub const ESOCKTNOSUPPORT:i64=94; pub const EOPNOTSUPP:i64=95; pub const EISCONN:i64=106;
 pub const EIO:i64=5; pub const EMSGSIZE:i64=90; pub const EDESTADDRREQ:i64=89; pub const EADDRNOTAVAIL:i64=99;
+pub const ENXIO:i64=6; pub const ENFILE:i64=23;
 pub const ENETDOWN:i64=100; pub const ENETUNREACH:i64=101; pub const ECONNRESET:i64=104; pub const EHOSTUNREACH:i64=113;
 #[inline] pub const fn neg(e:i64)->i64{-e}
