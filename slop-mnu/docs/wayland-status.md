@@ -227,4 +227,15 @@
    ~~subsystem first), then Xwayland evaluation.~~ DONE (PTY part):
    Unix98 PTY (`tools/pty-test.sh`: line discipline, termios,
    job control, /dev/tty, hangup + psh/spin shell smoke;
-   KVM SMP1/SMP4 + TCG SMP1 PTY_OK + SHELL_OK). Xwayland next.
+   KVM SMP1/SMP4 + TCG SMP1 PTY_OK + SHELL_OK).
+   Xwayland evaluation IN PROGRESS (`tools/xwayland-test.sh` +
+   `tests/xwayland-check.c`, not green yet): weston headless loads
+   the xwayland module, Xwayland spawns and inits through
+   glamor-fallback/swrast, XKB keymap, and extension init, binds
+   xwayland_shell_v1, then stalls before answering X Setup
+   (raw or xdpyinfo). WAYLAND_DEBUG shows no wl_seat advertised
+   by headless weston (prime suspect: no input devices in guest,
+   Xwayland waits for seat). Fixed along the way (common infra):
+   tmpfs MAX_NODES 512->4096 (400-file closure hit ENOSPC);
+   clone3 accepts CLONE_CLEAR_SIGHAND (modern popen broke);
+   stage EGL/swrast, xkbcomp, bash-as-sh (dash can't exec yet).
