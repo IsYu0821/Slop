@@ -1,9 +1,10 @@
 /* Slop Xvfb evaluation (v1): launch unmodified Xvfb :0 (software X,
  * no Wayland/GL), wait for the X socket, prove the server with raw X
  * protocol (Setup + GetInputFocus + QueryExtension roundtrips).
- * libX11/libxcb clients are phase 2 (they hang in xcb_connect while
- * raw works; tests/xcb-step.c + xcb-mini.c + xcb-shim.c capture the
- * repro: libxcb sends Setup via writev then polls POLLIN forever).
+ * Notes: Xvfb needs a few seconds between sequential clients
+ * (immediate reconnect gets no reply; `-noreset` avoids the heavier
+ * server-reset stall). libX11/libxcb clients are phase 2 (they hang
+ * in xcb_connect while raw works; tests/xcb-mini.c captures a repro).
  * PASS = Xvfb answers all raw roundtrips. Prints XVFB_OK.
  * musl-static, no X linkage. */
 #define _GNU_SOURCE
@@ -86,6 +87,14 @@ int main(void) {
     }
     if (wait_socket("/tmp/.X11-unix/X0", 300) != 0) {
         printf("xvfb-check: FAIL no X socket\n");
+        FILE *f = fopen(RTDIR "/xvfb.log", "r");
+        if (f) {
+            char line[512];
+            int n = 0;
+            while (fgets(line, sizeof line, f) && n++ < 30)
+                printf("xvlog: %s", line);
+            fclose(f);
+        }
         kill(x, SIGTERM);
         waitpid(x, NULL, 0);
         return 1;
@@ -93,9 +102,11 @@ int main(void) {
     printf("xvfb-check: X socket up\n");
     {
         int ok = 0, ok2 = 0;
-        /* Xvfb answers Setup early but needs more init (xkbcomp/fonts,
-           very slow on TCG) before further requests; single connection,
-           patient retries for the post-Setup roundtrips. */
+        /* Single connection, patient retries: Xvfb answers Setup early
+           but needs more init (xkbcomp/fonts, very slow on TCG) before
+           further requests. A small sleep avoids the immediate-reconnect
+           window where the server stays silent. */
+        sleep(2);
         int fd = -1;
         for (int att = 0; att < 12 && fd < 0; att++) {
             if (att > 0) usleep(500000);
