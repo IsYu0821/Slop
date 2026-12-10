@@ -223,5 +223,8 @@
    leaked server sockets (16 slots exhausted at boot 16).
    Residual: <=3 frames over 100-200 crash cycles (flat
    plateaus; 16 kB tolerance, tracked).
-4. Small userspace shell + terminal on PTY (needs PTY
-   subsystem first), then Xwayland evaluation.
+4. ~~Small userspace shell + terminal on PTY (needs PTY~~
+   ~~subsystem first), then Xwayland evaluation.~~ DONE (PTY part):
+   Unix98 PTY (`tools/pty-test.sh`: line discipline, termios,
+   job control, /dev/tty, hangup + psh/spin shell smoke;
+   KVM SMP1/SMP4 + TCG SMP1 PTY_OK + SHELL_OK). Xwayland next.
