@@ -239,3 +239,7 @@
    tmpfs MAX_NODES 512->4096 (400-file closure hit ENOSPC);
    clone3 accepts CLONE_CLEAR_SIGHAND (modern popen broke);
    stage EGL/swrast, xkbcomp, bash-as-sh (dash can't exec yet).
+   Xvfb raw protocol DONE (`tools/xvfb-test.sh`: unmodified Xvfb
+   answers raw Setup + GetInputFocus + QueryExtension; KVM SMP1/SMP4
+   + TCG SMP1 XVFB_OK). libX11/libxcb clients are phase 2
+   (xcb_connect hangs while raw works; `tests/xcb-mini.c` repro).
