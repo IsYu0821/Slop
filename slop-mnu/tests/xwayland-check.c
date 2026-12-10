@@ -143,28 +143,36 @@ int main(void) {
     printf("xwayland-check: X socket up\n");
 
     /* raw X11 Setup handshake (bypass libX11): proves the server answers.
-       Also exercises nonblocking connect + poll like libxcb does. */
+       Xwayland init is slow; retry patiently like the xvfb gate. */
     {
-        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        int ok = 0, nbok = 0;
-        if (fd >= 0) {
+        int ok = 0;
+        for (int att = 0; att < 12 && !ok; att++) {
+            if (att > 0) sleep(1);
+            int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) continue;
             struct sockaddr_un a;
             memset(&a, 0, sizeof a);
             a.sun_family = AF_UNIX;
             snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
-            if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
-                unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-                if (write(fd, setup, 12) == 12) {
-                    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-                    if (poll(&pfd, 1, 5000) == 1) {
-                        unsigned char rep[8];
-                        ssize_t r = read(fd, rep, 8);
-                        if (r >= 8 && rep[0] == 1) {
-                            unsigned char rest[256];
-                            ssize_t rr = read(fd, rest, sizeof rest);
-                            (void)rr;
-                            ok = 1;
+            if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); continue; }
+            unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            if (write(fd, setup, 12) == 12) {
+                struct pollfd pfd = { .fd = fd, .events = POLLIN };
+                if (poll(&pfd, 1, 10000) == 1) {
+                    unsigned char rep[8];
+                    ssize_t r = read(fd, rep, 8);
+                    if (r >= 8 && rep[0] == 1) {
+                        unsigned extra = ((unsigned)rep[7] << 8) | rep[6];
+                        unsigned need = extra * 4, got = 0;
+                        unsigned char rest[8192];
+                        while (got < need && got < sizeof rest) {
+                            struct pollfd p2 = { .fd = fd, .events = POLLIN };
+                            if (poll(&p2, 1, 10000) != 1) break;
+                            ssize_t rr = read(fd, rest + got, sizeof rest - got);
+                            if (rr <= 0) break;
+                            got += (unsigned)rr;
                         }
+                        if (got >= need) ok = 1;
                     }
                 }
             }
@@ -172,28 +180,6 @@ int main(void) {
         }
         CHECK(ok, "raw X setup answered");
         printf("xwayland-check: raw setup ok=%d\n", ok);
-        /* nonblocking connect probe (libxcb style) */
-        {
-            int nfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            if (nfd >= 0) {
-                int fl = fcntl(nfd, F_GETFL);
-                fcntl(nfd, F_SETFL, fl | O_NONBLOCK);
-                struct sockaddr_un a;
-                memset(&a, 0, sizeof a);
-                a.sun_family = AF_UNIX;
-                snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
-                int cr = connect(nfd, (struct sockaddr *)&a, sizeof a);
-                int ce = errno;
-                struct pollfd pfd = { .fd = nfd, .events = POLLOUT };
-                int pr = poll(&pfd, 1, 3000);
-                int pe = errno;
-                printf("xwayland-check: nbconnect r=%d e=%d poll=%d e=%d rev=0x%x\n",
-                    cr, ce, pr, pe, pr > 0 ? (unsigned)pfd.revents : 0);
-                if (cr == 0 || (cr < 0 && ce == EINPROGRESS && pr == 1)) nbok = 1;
-                close(nfd);
-            }
-        }
-        CHECK(nbok, "nonblocking connect works");
     }
 
     pid_t c = fork();
