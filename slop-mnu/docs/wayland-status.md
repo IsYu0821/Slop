@@ -242,9 +242,11 @@
    Xvfb raw protocol DONE (`tools/xvfb-test.sh`: unmodified Xvfb
    answers raw Setup + GetInputFocus + QueryExtension; KVM SMP1/SMP4
    + TCG SMP1 XVFB_OK; `-noreset` avoids a server-reset stall that
-   drops post-first-client replies). libX11/libxcb clients are
-   phase 2 (`tests/xcb-mini.c` + `xcb-step.c` + `xcb-shim.c` repro:
-   libxcb sends Setup via writev then polls POLLIN forever with no
-   reply, while byte-identical raw (blocking and nonblocking)
-   succeeds; Slop-side trace shows the hang is in userspace after
-   Setup, not in connect/write/poll primitives).
+   drops post-first-client replies; a post-connect sleep covers
+   the immediate-reconnect window). libX11/libxcb clients are
+   phase 2 (`tests/xcb-mini.c` + step/shim/pollinf/matrix/absnb/
+   dummy/poll/select/epoll repro): byte-identical Setup gets a reply
+   for raw but libxcb's infinite POLLIN never fires; libxcb wedges
+   single-threaded Xvfb (concurrent raw fails while libxcb is stuck,
+   server recovers after kill). Slop poll/select/epoll/writev/
+   nonblocking/abstract all verified individually.
