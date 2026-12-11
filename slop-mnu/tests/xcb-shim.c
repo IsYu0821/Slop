@@ -1,14 +1,31 @@
-/* LD_PRELOAD shim: log libxcb socket I/O (connect/writev/poll/recv). */
+/* LD_PRELOAD shim: log libxcb socket I/O + force BLOCKING (strip O_NONBLOCK). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <poll.h>
 static void lg(const char *m) { write(2, m, strlen(m)); }
+int fcntl(int fd, int cmd, ...) {
+    static int (*real)(int, int, long) = 0;
+    if (!real) real = dlsym(RTLD_NEXT, "fcntl");
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+    if (cmd == F_SETFL && (arg & O_NONBLOCK)) {
+        char b[64];
+        int m = snprintf(b, sizeof b, "PRE: fcntl strips NONBLOCK (was 0x%lx)\n", arg);
+        write(2, b, m);
+        arg &= ~O_NONBLOCK;
+    }
+    return real(fd, cmd, arg);
+}
 int connect(int fd, const struct sockaddr *a, socklen_t l) {
     static int (*real)(int, const struct sockaddr *, socklen_t) = 0;
     if (!real) real = dlsym(RTLD_NEXT, "connect");
@@ -52,8 +69,8 @@ ssize_t writev(int fd, const struct iovec *iov, int n) {
 int poll(struct pollfd *fds, nfds_t n, int t) {
     static int (*real)(struct pollfd *, nfds_t, int) = 0;
     if (!real) real = dlsym(RTLD_NEXT, "poll");
-    char b[96];
-    int m = snprintf(b, sizeof b, "PRE: poll n=%d ev=0x%x t=%d\n", (int)n, n > 0 ? (unsigned)fds[0].events : 0, t);
+    char b[128];
+    int m = snprintf(b, sizeof b, "PRE: poll n=%d fd=%d ev=0x%x t=%d\n", (int)n, n > 0 ? fds[0].fd : -1, n > 0 ? (unsigned)fds[0].events : 0, t);
     write(2, b, m);
     int r = real(fds, n, t);
     m = snprintf(b, sizeof b, "PRE: poll -> %d e=%d rev=0x%x\n", r, errno, (r > 0 && n > 0) ? (unsigned)fds[0].revents : 0);
