@@ -104,7 +104,10 @@ int main(void) {
         return 1;
     }
     printf("xvfb-check: X socket up\n");
-    sleep(2);
+    /* Xvfb answers Setup early but needs more init before further
+       requests (xkbcomp/fonts; very slow on TCG). Wait generously,
+       then single connection with patient retries. */
+    sleep(8);
     {
         int ok = 0, ok2 = 0;
         int fd = -1;
