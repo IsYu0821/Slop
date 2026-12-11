@@ -107,7 +107,7 @@ int main(void) {
     /* Xvfb answers Setup early but needs more init before further
        requests (xkbcomp/fonts; very slow on TCG). Wait generously,
        then single connection with patient retries. */
-    sleep(8);
+    sleep(15);
     {
         int ok = 0, ok2 = 0;
         int fd = -1;
