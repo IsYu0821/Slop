@@ -678,8 +678,11 @@ pub fn shutdown(id:u8,how:i32)->Result<(),i64>{
   SOCKS[id as usize].lock().write_closed=true;
   if let Some(p)=peer{
    let mut ps=SOCKS[p as usize].lock();
-   ps.peer_closed=true;
-   ps.readq.wake_all();
+   /* Mutual-pair check: do not disturb a reused slot. */
+   if ps.used && ps.peer == Some(id) {
+    ps.peer_closed=true;
+    ps.readq.wake_all();
+   }
   }
  }
  Ok(())
@@ -697,9 +700,14 @@ pub fn close(id:u8){
  drop(s);
  if let Some(p)=peer{
   let mut ps=SOCKS[p as usize].lock();
-  ps.peer_closed=true;
-  ps.gone=true;
-  ps.readq.wake_all();
+  /* Only notify a live mutual peer. The peer slot may have been freed
+     and reused since we read it (stale pointer); notifying a new
+     occupant would spuriously kill an unrelated connection. */
+  if ps.used && ps.peer == Some(id) {
+   ps.peer_closed=true;
+   ps.gone=true;
+   ps.readq.wake_all();
+  }
  }
  /* Drop never-accepted (pre-accept) connections referencing this
     socket: a client that closes before accept, or a listener that
@@ -729,9 +737,13 @@ pub fn close(id:u8){
       drop(sv);
       if let Some(p) = sp {
        let mut ps = SOCKS[p as usize].lock();
-       ps.peer_closed = true;
-       ps.gone = true;
-       ps.readq.wake_all();
+       /* Mutual-pair check (see close above): the orphan's peer slot
+          may have been reused; only a live mutual peer is notified. */
+       if ps.used && ps.peer == Some(srv_id) {
+        ps.peer_closed = true;
+        ps.gone = true;
+        ps.readq.wake_all();
+       }
       }
      }
     }
