@@ -247,8 +247,14 @@
    drops post-first-client replies; a post-connect sleep covers
    the immediate-reconnect window). libX11/libxcb clients are
    phase 2 (`tests/xcb-mini.c` + step/shim/pollinf/matrix/absnb/
-   dummy/poll/select/epoll repro): byte-identical Setup gets a reply
-   for raw but libxcb's infinite POLLIN never fires; libxcb wedges
-   single-threaded Xvfb (concurrent raw fails while libxcb is stuck,
-   server recovers after kill). Slop poll/select/epoll/writev/
-   nonblocking/abstract all verified individually.
+   dummy/poll/select/epoll/big/big2/wakeup/frag/minimal/preaccept
+   repro): byte-identical Setup gets a reply for raw but libxcb's
+   infinite POLLIN never fires; Slop-side trace proves Xvfb receives
+   libxcb's 12B Setup and sends 8+260+260 replies, yet libxcb never
+   wakes -- Slop loses Xvfb-to-libxcb replies or poll misses them
+   (raw filesystem+blocking works; libxcb is abstract+nonblocking;
+   large-reply/nonblocking/abstract/poll-wakeup/pre-accept all pass
+   in isolation). libxcb wedges single-threaded Xvfb (concurrent
+   raw fails while libxcb is stuck; server recovers after kill).
+   Slop poll/select/epoll/writev/nonblocking/abstract all verified
+   individually.
