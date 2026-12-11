@@ -245,14 +245,12 @@
    answers raw Setup + GetInputFocus + QueryExtension; KVM SMP1/SMP4
    + TCG SMP1 XVFB_OK; `-noreset` avoids a server-reset stall that
    drops post-first-client replies; a post-connect sleep covers
-   the immediate-reconnect window). libX11/libxcb clients are
-   phase 2 (`tests/xcb-mini.c` + step/shim/pollinf/matrix/absnb/
-   dummy/poll/select/epoll/big/big2/wakeup/frag/minimal/preaccept
-   repro): byte-identical Setup gets a reply for raw but libxcb's
-   infinite POLLIN never fires; Slop-side trace proves Xvfb receives
-   libxcb's 12B Setup and sends replies, yet libxcb never wakes.
-   xcb-mini works fine on host X (binary+libxcb OK), so this is a
-   Slop+Xvfb interaction: raw filesystem+blocking works, libxcb
-   abstract+nonblocking hangs; large nonblocking abstract replies
-   work in isolation (BIG2_OK). libxcb wedges single-threaded Xvfb
-   (concurrent raw fails while libxcb is stuck; recovers on kill).
+   the immediate-reconnect window). Real libxcb DONE (same gate:
+   unmodified distro libxcb connects, Setup, QueryExtension,
+   XCB_OK on all 3 configs; runs after raw). Root cause was a Slop
+   `setitimer` ABI bug: `struct itimerval` carries timeval
+   (MICROSECONDS) but Slop fed tv_usec to a nanosecond converter,
+   so Xvfb's 5ms timer fired every 5us -> 30k+ SIGALRM storm that
+   starved the single-threaded server (libxcb, connecting early,
+   never got serviced; patient raw retries slipped through later).
+   Fixed with `timeval_ns` (usec x1000); get path already used usec.

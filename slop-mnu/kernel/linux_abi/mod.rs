@@ -2141,6 +2141,9 @@ fn read_itimer<T:Default+Copy>(ptr:u64)->Result<T,i64>{
  Ok(v)
 }
 fn timer_ns(sec:i64,nsec:i64)->Result<u64,i64>{if sec<0||nsec<0||nsec>=1_000_000_000{return Err(errno::EINVAL)}Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64))}
+/* struct itimerval uses timeval (seconds + MICROSECONDS), not timespec.
+   Convert µs to ns (x1000); without this a 5ms timer fires every 5µs. */
+fn timeval_ns(sec:i64,usec:i64)->Result<u64,i64>{if sec<0||usec<0||usec>=1_000_000{return Err(errno::EINVAL)}Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add((usec as u64).saturating_mul(1000)))}
 fn sys_timer_create(clock:i32,sevptr:u64,out:u64)->i64{
  let (notify,sig,value)=if sevptr==0{(0i32,crate::signal::SIGALRM,0u64)}else{
   let mut b=[0u8;24];
@@ -2309,8 +2312,8 @@ fn sys_alarm(sec:u64)->i64{
 fn sys_setitimer(which:u64,newptr:u64,oldptr:u64)->i64{
  if which>2{return errno::neg(errno::EINVAL)}
  let val=match read_itimer::<ItimerVal>(newptr){Ok(v)=>v,Err(e)=>return errno::neg(e)};
- let iv_ns=match timer_ns(val.iv_sec,val.iv_sec2){Ok(v)=>v,Err(e)=>return errno::neg(e)};
- let v_ns=match timer_ns(val.v_sec,val.v_sec2){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ let iv_ns=match timeval_ns(val.iv_sec,val.iv_sec2){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ let v_ns=match timeval_ns(val.v_sec,val.v_sec2){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let pid=crate::task::current_pid();let now=crate::arch::x86_64::apic::ticks();
  let active=v_ns!=0;
  /* REAL counts wall ticks (absolute deadline); VIRTUAL/PROF count down the

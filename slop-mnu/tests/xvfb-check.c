@@ -171,6 +171,26 @@ int main(void) {
         CHECK(ok2 == 2, "raw GetInputFocus+QueryExtension roundtrips");
         printf("xvfb-check: raw setup ok=%d focus ok=%d\n", ok, ok2);
     }
+    /* Real libxcb client last (unmodified distro libxcb): connect, Setup,
+       QueryExtension. Requires correct setitimer units (a 5ms Xvfb timer
+       firing every 5us starves the server with SIGALRM). Runs after raw
+       so a server that goes away after serving libxcb cannot hide raw. */
+    if (!fails) {
+        pid_t t = fork();
+        if (t == 0) {
+            static char *const argv[] = { (char *)"xcb-mini", NULL };
+            static char *const envp[] = {
+                (char *)"DISPLAY=:0", (char *)"HOME=/",
+                (char *)"LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu", NULL };
+            execve("/bin/xcb-mini", argv, envp);
+            _exit(127);
+        }
+        int st = 0, waited = 0;
+        for (int i = 0; i < 100 && !waited; i++) { usleep(200000); if (waitpid(t, &st, WNOHANG) == t) waited = 1; }
+        if (!waited) { printf("xvfb-check: FAIL libxcb hangs\n"); kill(t, SIGKILL); waitpid(t, &st, 0); fails++; }
+        else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { printf("xvfb-check: FAIL libxcb st=%x\n", (unsigned)st); fails++; }
+        else printf("xvfb-check: libxcb OK\n");
+    }
     kill(x, SIGTERM);
     waitpid(x, NULL, 0);
     if (fails) {

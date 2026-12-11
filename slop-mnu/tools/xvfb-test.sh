@@ -21,6 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 "$MUSL" -static -O1 -Wall -o build/xvfb-check tests/xvfb-check.c
+gcc -O1 -Wall -o build/xcb-mini tests/xcb-mini.c -lxcb 2>/dev/null; cp build/xcb-mini tests/musl/xcb-mini 2>/dev/null || true
 cp build/xvfb-check tests/musl/xvfb-check
 BINS="/usr/bin/Xvfb /usr/bin/xkbcomp /usr/bin/bash"
 LIBS=$(for b in $BINS; do ldd "$b" 2>/dev/null; done | grep -oE '/[^ ()]+' | sort -u)
@@ -66,6 +67,7 @@ for b in bins:
 for lib in libs:
     if lib.startswith('/lib') or lib.startswith('/usr/lib'):
         stage(lib, lib, 0o100755)
+add.append("('/bin/xcb-mini',Path('tests/musl/xcb-mini').read_bytes(),0o100755),")
 add.append("('/bin/xvfb-check',Path('tests/musl/xvfb-check').read_bytes(),0o100755),")
 add.append("('/bin/sh',Path('/usr/bin/bash').read_bytes(),0o100755),")
 for dd in datadirs:
