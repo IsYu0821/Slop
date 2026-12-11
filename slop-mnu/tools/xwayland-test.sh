@@ -23,8 +23,6 @@ trap cleanup EXIT INT TERM
 cp build/xwayland-check tests/musl/xwayland-check
 "$MUSL" -static -O1 -Wall -o build/xwayland-wrap tests/xwayland-wrap.c
 cp build/xwayland-wrap tests/musl/xwayland-wrap
-"$MUSL" -static -O1 -Wall -o build/xkbcomp-wrap tests/xkbcomp-wrap.c
-cp build/xkbcomp-wrap tests/musl/xkbcomp-wrap
 # Closure: weston + headless/kiosk + xwayland module + X server + X client.
 BINS="/usr/bin/weston /usr/bin/Xwayland /usr/bin/xdpyinfo /usr/bin/xkbcomp /usr/bin/bash \
 /usr/lib/x86_64-linux-gnu/libweston-13/headless-backend.so \

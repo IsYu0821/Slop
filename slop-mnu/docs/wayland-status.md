@@ -232,11 +232,19 @@
    `tests/xwayland-check.c`, not green yet): weston headless loads
    the xwayland module, Xwayland spawns and inits through
    glamor-fallback/swrast, XKB keymap, and extension init, binds
-   xwayland_shell_v1, then stalls before answering X Setup
-   (raw with patient retries still gets no reply, ruling out slow
-   init; WAYLAND_DEBUG shows no wl_seat advertised by headless
-   weston). Blocker: Xwayland waits for a seat/input that headless
-   weston never provides (no libinput/VT product track yet).
+   xwayland_shell_v1, creates wm/root, then never serves new X
+   clients (no Setup reply; raw/xdpyinfo fail). Host baseline:
+   same stack serves xdpyinfo fine headless (seat NOT required;
+   old seat hypothesis retracted). Slop findings so far: Xwayland
+   gets correct `-listen 14 -listen 15` args; fds 14/15 are valid
+   listening sockets (inherited); it polls only Wayland fd and
+   never polls/accepts X listen (poll set is Wayland-only).
+   Xwayland<->weston Wayland traffic works initially (globals,
+   keymap, wm). Minimal Slop epoll+listen+connect test passes,
+   exonerating Slop core event delivery. Harness now holds an X
+   client open (reliable on-demand launch trigger) and tries both
+   abstract+filesystem namespaces. Open: why Xwayland never
+   polls X listen on Slop (same binary polls on host).
    Fixed along the way (common infra):
    tmpfs MAX_NODES 512->4096 (400-file closure hit ENOSPC);
    clone3 accepts CLONE_CLEAR_SIGHAND (modern popen broke);

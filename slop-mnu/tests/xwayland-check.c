@@ -136,25 +136,61 @@ int main(void) {
                 printf("wlog: %s", line);
             fclose(f);
         }
-        kill(w, SIGTERM);
+    /* Report weston liveness on early failure. */
+    {
+        int wst = 0;
+        pid_t wr = waitpid(w, &wst, WNOHANG);
+        if (wr == w) printf("xwayland-check: weston already dead st=%x\n", (unsigned)wst);
+        else if (kill(w, 0) != 0) printf("xwayland-check: weston gone (kill 0 errno=%d)\n", errno);
+        else printf("xwayland-check: weston alive\n");
+    }
+    kill(w, SIGTERM);
         waitpid(w, NULL, 0);
         return 1;
     }
     printf("xwayland-check: X socket up\n");
 
+    /* Hold an X client connection open: weston launches Xwayland
+       on demand when an X client connects. A held connection (not a
+       probe-and-close) guarantees the trigger cannot be missed. */
+    int holdfd = -1;
+    {
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof a);
+        a.sun_family = AF_UNIX;
+        snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
+        holdfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (holdfd >= 0) {
+            if (connect(holdfd, (struct sockaddr *)&a, sizeof a) != 0) { close(holdfd); holdfd = -1; }
+            else {
+                unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                if (write(holdfd, setup, 12) != 12) { close(holdfd); holdfd = -1; }
+                else printf("xwayland-check: trigger held\n");
+            }
+        }
+    }
+
+
     /* raw X11 Setup handshake (bypass libX11): proves the server answers.
        Xwayland init is slow; retry patiently like the xvfb gate. */
     {
         int ok = 0;
-        for (int att = 0; att < 12 && !ok; att++) {
+        for (int att = 0; att < 6 && !ok; att++) {
             if (att > 0) sleep(1);
+            /* Try abstract first, then filesystem; log precise errors. */
+            for (int ns = 0; ns < 2 && !ok; ns++) {
             int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
             if (fd < 0) continue;
             struct sockaddr_un a;
             memset(&a, 0, sizeof a);
             a.sun_family = AF_UNIX;
-            snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
-            if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); continue; }
+            if (ns == 0) {
+                a.sun_path[0] = 0;
+                snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "/tmp/.X11-unix/X0");
+            } else {
+                snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
+            }
+            if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { int e = errno; close(fd); if (att == 0) printf("xwayland-check: raw ns=%d connect errno=%d\n", ns, e); continue; }
             unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             if (write(fd, setup, 12) == 12) {
                 struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -177,9 +213,28 @@ int main(void) {
                 }
             }
             close(fd);
+            } /* ns loop */
         }
         CHECK(ok, "raw X setup answered");
         printf("xwayland-check: raw setup ok=%d\n", ok);
+        /* Dump weston log on Setup stall (Xwayland launch/init diagnosis). */
+        if (!ok) {
+            FILE *wf = fopen(WLOG, "r");
+            if (wf) {
+                char line[512];
+                /* print last 30 lines (death notice is at end). */
+                char keep[30][512];
+                int total = 0;
+                while (fgets(line, sizeof line, wf)) {
+                    for (int k = 29; k > 0; k--) memcpy(keep[k], keep[k-1], sizeof keep[k]);
+                    snprintf(keep[0], sizeof keep[0], "%s", line);
+                    total++;
+                }
+                int show = total < 30 ? total : 30;
+                for (int k = show - 1; k >= 0; k--) printf("wlog: %s", keep[k]);
+                fclose(wf);
+            } else printf("wlog: (no weston.log)\n");
+        }
     }
 
     pid_t c = fork();
@@ -221,6 +276,32 @@ int main(void) {
     }
     CHECK(ok >= 2, "xdpyinfo reports screens");
 
+    /* Dump weston tail at end (Xwayland death notice). */
+    {
+        FILE *wf = fopen(WLOG, "r");
+        if (wf) {
+            char line[512];
+            char keep[30][512];
+            int total = 0;
+            for (int k = 0; k < 30; k++) keep[k][0] = 0;
+            while (fgets(line, sizeof line, wf)) {
+                for (int k = 29; k > 0; k--) memcpy(keep[k], keep[k-1], sizeof keep[k]);
+                snprintf(keep[0], sizeof keep[0], "%s", line);
+                total++;
+            }
+            int show = total < 30 ? total : 30;
+            for (int k = show - 1; k >= 0; k--) if (keep[k][0]) printf("wlogend: %s", keep[k]);
+            fclose(wf);
+        }
+    }
+    /* Report weston liveness at end. */
+    {
+        int wst = 0;
+        pid_t wr = waitpid(w, &wst, WNOHANG);
+        if (wr == w) printf("xwayland-check: weston already dead st=%x\n", (unsigned)wst);
+        else if (kill(w, 0) != 0) printf("xwayland-check: weston gone (kill 0 errno=%d)\n", errno);
+        else printf("xwayland-check: weston alive\n");
+    }
     kill(w, SIGTERM);
     waitpid(w, NULL, 0);
     if (fails) {
