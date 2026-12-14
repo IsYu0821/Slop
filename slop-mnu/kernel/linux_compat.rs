@@ -335,6 +335,8 @@ pub unsafe extern "sysv64" fn krealloc(ptr: *mut u8, size: usize, _gfp: u32) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kfree(ptr: *mut u8) { crate::kheap::kfree(ptr) }
 #[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kvfree(ptr: *mut u8) { crate::kheap::kfree(ptr) } // no vmalloc: same as kfree
+#[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn ksize(ptr: *mut u8) -> usize { crate::kheap::ksize(ptr) }
 
 /* ================= sleeps / jiffies ================= */
@@ -1385,3 +1387,727 @@ pub unsafe extern "sysv64" fn virtqueue_add_outbuf(_vq: u64, _sg: u64, _num: u32
 pub unsafe extern "sysv64" fn virtqueue_detach_unused_buf(_vq: u64) -> u64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn virtqueue_get_vring_size(_vq: u64) -> u32 { 0 }
+/* Virtqueue RUNTIME variants (probe paths, never called at load): stubs
+   until the vring backend lands (batch 2). Clean errors, guest survives. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_add_sgs(
+    _vq: u64, _sgs: u64, _out: u32, _inn: u32, _data: u64, _gfp: u32,
+) -> i32 {
+    -19
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_disable_cb(_vq: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_enable_cb(_vq: u64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_kick_prepare(_vq: u64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_notify(_vq: u64) -> bool { false }
+
+/* ================= virtio-gpu batch 1: generic driver infrastructure =================
+   First slice of the ~251 missing virtio-gpu.ko symbols: dependency-free
+   generic primitives (spinlocks, mutexes, waitqueues, scheduler sleeps,
+   slab/usercopy/string/fortify helpers, PCI/cpu/pgprot data + query stubs,
+   seq_file buffer, module params, fd-table stubs, sg helpers, and the
+   trace/static-call/tracepoint link stubs). DRM/GEM/KMS, dma-fence/resv,
+   dma-buf, virtqueue runtime, sync_file and workqueue execution remain for
+   later batches (documented per symbol below).
+
+   Layout facts below are verified against the running host kernel 7.0.0-38
+   BTF (/sys/kernel/btf/vmlinux): file.size=184 f_pos@112; seq_file.size=120
+   buf@0 size@8 from@16 count@24; pci_dev.size=2768 vendor@60 device@62;
+   device.bus@96; resource.size=64; bus_type.size=168 name@0;
+   kernel_param.size=40 name@0 ops@16 perm@24 level@26 flags@27 arg@32;
+   kernel_param_ops.size=32 flags@0 set@8 get@16 free@24;
+   kmem_cache object_size@28(u32); scatterlist.size=32; sg_table.size=16
+   sgl@0 nents@8 orig_nents@12; static_key.size=16; cpuinfo_x86.size=336.
+   Per-CPU data symbols (__preempt_count, cpu_number, this_cpu_off,
+   const_current_task) are plain statics: driver per-cpu accesses resolve
+   through the guest GS base (Slop per-cpu area), so executing raw per-cpu
+   paths would touch Slop memory — the batch-1 load gate never executes
+   them (init returns via the pci_register stub before any such path);
+   wiring a real per-cpu GS area is phase-2 work. */
+/* ---- raw spinlocks (plain + irq variants; same test-and-set as irqsave) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_lock(lock: *mut u32) {
+    unsafe {
+        while core::ptr::read_volatile(lock) != 0 { core::hint::spin_loop(); }
+        core::ptr::write_volatile(lock, 1);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_lock_irq(lock: *mut u32) -> u64 {
+    // No IRQ tracking for module locks yet (matches irqsave/restore
+    // discipline: flags are opaque). Real disable/enable is phase-2 work.
+    unsafe { _raw_spin_lock(lock); }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_unlock(lock: *mut u32) {
+    unsafe { core::ptr::write_volatile(lock, 0); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_unlock_irq(lock: *mut u32) {
+    unsafe { _raw_spin_unlock(lock); }
+}
+/* ---- mutexes / ww_mutexes: table-keyed blocking locks (no Linux layout) ----
+   Slop never touches the driver's struct mutex/ww_mutex bytes; the lock
+   address keys a small table. No deadlock detection (ww semantics beyond
+   mutual exclusion are phase-2); load-path contention is single-threaded
+   init, so spin+yield cannot deadlock here. */
+const MAX_MOD_LOCKS: usize = 64;
+static MOD_LOCKS: crate::sync::SpinLock<[(u64, bool); MAX_MOD_LOCKS]> =
+    crate::sync::SpinLock::new([(0, false); MAX_MOD_LOCKS]);
+fn mod_lock_idx(addr: u64) -> usize {
+    let mut t = MOD_LOCKS.lock();
+    for (i, e) in t.iter().enumerate() {
+        if e.0 == addr { return i; }
+        if e.0 == 0 {
+            t[i] = (addr, false);
+            return i;
+        }
+    }
+    // Table full: alias slot 0 is never correct, so fail loud via a
+    // dedicated stuck slot instead of corrupting an unrelated lock.
+    crate::println!("module: lock table full (addr={:#x})", addr);
+    MAX_MOD_LOCKS - 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_init_generic(lock: *mut u8) {
+    let i = mod_lock_idx(lock as u64);
+    MOD_LOCKS.lock()[i] = (lock as u64, false);
+}
+fn mod_lock_take(addr: u64) {
+    let i = mod_lock_idx(addr);
+    loop {
+        {
+            let mut t = MOD_LOCKS.lock();
+            if !t[i].1 {
+                t[i].1 = true;
+                return;
+            }
+        }
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+}
+fn mod_lock_drop(addr: u64) {
+    let i = mod_lock_idx(addr);
+    MOD_LOCKS.lock()[i].1 = false;
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_lock(lock: *mut u8) { mod_lock_take(lock as u64); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_unlock(lock: *mut u8) { mod_lock_drop(lock as u64); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ww_mutex_lock(lock: *mut u8, _ctx: *mut u8) -> i32 {
+    mod_lock_take(lock as u64);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ww_mutex_lock_interruptible(lock: *mut u8, _ctx: *mut u8) -> i32 {
+    mod_lock_take(lock as u64);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ww_mutex_unlock(lock: *mut u8) { mod_lock_drop(lock as u64); }
+/* ---- waitqueues: registration bookkeeping (blocking semantics phase-2) ----
+   Load-path drivers never sleep on these (no device yet); the table only
+   tracks waiter counts so wake paths resolve without faulting. */
+static WAIT_HEADS: crate::sync::SpinLock<[(u64, u32); MAX_MOD_LOCKS]> =
+    crate::sync::SpinLock::new([(0, 0); MAX_MOD_LOCKS]);
+fn wait_head_idx(addr: u64) -> usize {
+    let mut t = WAIT_HEADS.lock();
+    for (i, e) in t.iter().enumerate() {
+        if e.0 == addr { return i; }
+        if e.0 == 0 {
+            t[i] = (addr, 0);
+            return i;
+        }
+    }
+    MAX_MOD_LOCKS - 1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __init_waitqueue_head(head: *mut u8, _name: *const u8, _key: *const u8) {
+    let i = wait_head_idx(head as u64);
+    WAIT_HEADS.lock()[i] = (head as u64, 0);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn init_wait_entry(_entry: *mut u8, _flags: i32) {
+    // Entry identity is tracked by (head, entry) at wait time; init itself
+    // stores nothing (matches upstream, where init only fills fields).
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn prepare_to_wait_event(head: *mut u8, _entry: *mut u8, _state: i32) -> i64 {    let i = wait_head_idx(head as u64);
+    WAIT_HEADS.lock()[i].1 = WAIT_HEADS.lock()[i].1.saturating_add(1);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn finish_wait(head: *mut u8, _entry: *mut u8) {
+    let i = wait_head_idx(head as u64);
+    let mut t = WAIT_HEADS.lock();
+    t[i].1 = t[i].1.saturating_sub(1);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __wake_up(head: *mut u8, _mode: u32, _nr: i32, _key: *const u8) {
+    // No sleepers exist yet (no blocking wait is wired); drop the count so
+    // a future waiter cannot observe a stale registration.
+    let i = wait_head_idx(head as u64);
+    WAIT_HEADS.lock()[i].1 = 0;
+}
+/* ---- scheduler: cooperative yield + jiffies sleep ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn schedule() { crate::task::yield_now(); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn schedule_timeout(timeout: i64) -> i64 {
+    // HZ=1000, so jiffies == milliseconds. Sleep the full timeout and
+    // report 0 remaining (no signal interruption in module context).
+    if timeout <= 0 { return 0; }
+    let t0 = JIFFIES.load(Ordering::Relaxed);
+    while JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) < timeout as u64 {
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+    0
+}
+/* ---- usercopy ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _copy_from_user(to: *mut u8, from: u64, n: usize) -> usize {
+    if n == 0 { return 0; }
+    let dst = unsafe { core::slice::from_raw_parts_mut(to, n) };
+    match crate::usercopy::copy_from_user(dst, from as usize) { Ok(()) => 0, Err(_) => n }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _copy_to_user(to: u64, from: *const u8, n: usize) -> usize {
+    if n == 0 { return 0; }
+    let src = unsafe { core::slice::from_raw_parts(from, n) };
+    match crate::usercopy::copy_to_user(to as usize, src) { Ok(()) => 0, Err(_) => n }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strncpy_from_user(dst: *mut u8, src: u64, count: i64) -> i64 {
+    // Real strncpy_from_user: NUL-padded copy, returns strlen (no NUL if
+    // count hits first), -EFAULT on a bad source byte.
+    if count <= 0 || dst.is_null() { return 0; }
+    let count = count as usize;
+    let mut i = 0usize;
+    while i < count {
+        let mut b = [0u8; 1];
+        if crate::usercopy::copy_from_user(&mut b, (src as usize) + i).is_err() { return -14; }
+        unsafe { core::ptr::write(dst.add(i), b[0]) };
+        if b[0] == 0 {
+            // Length = bytes before the NUL (= i, the position just written).
+            let len = i as i64;
+            i += 1;
+            while i < count {
+                unsafe { core::ptr::write(dst.add(i), 0) };
+                i += 1;
+            }
+            return len;
+        }
+        i += 1;
+    }
+    // No NUL found within count: length is count (no NUL counted).
+    count as i64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn memdup_user(src: u64, len: usize) -> u64 {
+    if len == 0 || len > crate::kheap::MAX_KMALLOC { return (-14i64) as u64; }
+    let dst = crate::kheap::kmalloc(len);
+    if dst.is_null() { return (-12i64) as u64; }
+    let d = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    if crate::usercopy::copy_from_user(d, src as usize).is_err() {
+        crate::kheap::kfree(dst);
+        return (-14i64) as u64;
+    }
+    dst as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vmemdup_user(src: u64, len: usize) -> u64 {
+    // No vmalloc in Slop: identical to memdup_user (page-granular kheap).
+    unsafe { memdup_user(src, len) }
+}
+/* ---- string helpers ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sized_strscpy(dst: *mut u8, src: *const u8, count: usize) -> i64 {
+    // Real strscpy: returns strlen(src), or -E2BIG if src does not fit
+    // (destination is always NUL-terminated when count > 0).
+    if count == 0 || dst.is_null() || src.is_null() { return -7; }
+    let mut len = 0usize;
+    while len < count {
+        let b = unsafe { core::ptr::read(src.add(len)) };
+        if b == 0 {
+            unsafe { core::ptr::write(dst.add(len), 0) };
+            return len as i64;
+        }
+        if len + 1 < count { unsafe { core::ptr::write(dst.add(len), b) }; }
+        len += 1;
+    }
+    unsafe { core::ptr::write(dst.add(count - 1), 0) };
+    -7 // -E2BIG: truncated
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strnlen(s: *const u8, max: usize) -> usize {
+    if s.is_null() { return 0; }
+    let mut n = 0usize;
+    while n < max {
+        if unsafe { core::ptr::read(s.add(n)) } == 0 { break; }
+        n += 1;
+    }
+    n
+}
+/* ---- fortify / checking ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __check_object_size(_ptr: *const u8, _n: usize, _to_user: bool) {
+    // Hardened-usercopy object check: Slop validates exact ranges at each
+    // copy_from/to_user site instead, so the hook is a no-op by design.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __fortify_panic(_reason: u8, _avail: usize, _size: usize) -> ! {
+    crate::println!("module: fortify buffer overflow trapped; halting CPU");
+    loop { core::hint::spin_loop(); unsafe { core::arch::asm!("hlt", options(nomem, nostack)) } }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ___ratelimit(_rs: *const u8, _func: *const u8) -> i32 {
+    // No printk rate-limit engine yet: always allow (fail-open logging).
+    1
+}
+/* ---- list_head with validation (list_head.next@0 prev@8, BTF-verified) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __list_add_valid_or_report(
+    new: *mut u64, prev: *mut u64, next: *mut u64,
+) -> bool {
+    unsafe {
+        if new.is_null() || prev.is_null() || next.is_null() { return false; }
+        if core::ptr::read_volatile(prev) != next as u64
+            || core::ptr::read_volatile(next.add(1)) != prev as u64
+        {
+            crate::println!("module: list_add corruption detected");
+            return false;
+        }
+        core::ptr::write(new.add(1), prev as u64);
+        core::ptr::write(new, next as u64);
+        core::ptr::write_volatile(next.add(1), new as u64);
+        core::ptr::write_volatile(prev, new as u64);
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __list_del_entry_valid_or_report(entry: *mut u64) -> bool {
+    unsafe {
+        if entry.is_null() { return false; }
+        let prev = core::ptr::read_volatile(entry.add(1)) as *mut u64;
+        let next = core::ptr::read_volatile(entry) as *mut u64;
+        if prev.is_null() || next.is_null()
+            || core::ptr::read_volatile(prev) != entry as u64
+            || core::ptr::read_volatile(next.add(1)) != entry as u64
+        {
+            crate::println!("module: list_del corruption detected");
+            return false;
+        }
+        core::ptr::write_volatile(next.add(1), prev as u64);
+        core::ptr::write_volatile(prev, next as u64);
+        // Linux LIST_POISON1/2: catch use-after-del without faulting here.
+        core::ptr::write(entry, 0x100);
+        core::ptr::write(entry.add(1), 0x200);
+    }
+    true
+}
+/* ---- mm stubs (no VMA/pgprot model yet; mmap phase implements together) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __vma_start_write(_vma: *mut u8, _state: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __dma_sync_sg_for_device(
+    _dev: u64, _sg: u64, _nents: u32, _dir: u32,
+) {
+    // x86-64 DMA is cache-coherent: upstream emits only a compiler barrier
+    // here, which this fence matches exactly.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __devm_request_region(
+    _dev: u64, _parent: u64, _start: u64, _len: u64, _name: *const u8,
+) -> u64 {
+    0 // No devres-managed regions yet (probe-phase work); clean NULL.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn remap_pfn_range(
+    _vma: u64, _addr: u64, _pfn: u64, _size: usize, _prot: u64,
+) -> i32 {
+    -19 // -ENODEV: no VMA/mmap infrastructure yet (mmap phase).
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vm_get_page_prot(_flags: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pgprot_writecombine(prot: u64) -> u64 {
+    // Identity until the pgprot model lands (WB default; mmap phase fixes
+    // the cache-mode bits together with vm_get_page_prot).
+    prot
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cachemode2protval(_pcm: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vmalloc_to_page(_addr: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_max_mapping_size(_dev: u64) -> usize {
+    // Slop imposes no IOMMU segment cap at this layer; real limits surface
+    // at allocation time. usize::MAX = "no Slop-side limit".
+    usize::MAX
+}
+/* ---- CPU / platform data + query stubs ---- */
+pub static mut __cpu_online_mask: [u64; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub static mut cpu_number: u32 = 0; // per-CPU current CPU; load path is CPU0-only
+pub static mut this_cpu_off: u64 = 0; // no per-CPU offset area yet (phase-2)
+pub static mut __preempt_count: u32 = 0; // non-preemptive init context
+pub static mut const_current_task: u64 = 0; // no task_struct yet (phase-2)
+pub static VMEMMAP_BASE_VAL: u64 = 0xffff_ea00_0000_0000;
+pub static mut boot_cpu_data: [u8; 336] = [0; 336]; // cpuinfo_x86.size=336 (BTF)
+pub static mut iomem_resource: [u8; 64] = [0; 64]; // resource.size=64 (BTF)
+pub static mut pci_bus_type: [u8; 168] = [0; 168]; // bus_type.size=168 (BTF)
+pub static mut validate_usercopy_range: [u64; 2] = [0; 2]; // static_key.size=16
+pub static mut tracepoint_srcu: [u64; 8] = [0; 8]; // srcu use only (never touched at load)
+pub static mut __tracepoint_dma_fence_emit: [u64; 8] = [0; 8];
+pub static mut __SCK__tp_func_dma_fence_emit: [u64; 2] = [0; 2]; // static_call key: zeroed = disabled
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __SCT__WARN_trap() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() { crate::task::yield_now(); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __SCT__tp_func_dma_fence_emit() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn video_firmware_drivers_only() -> bool {
+    false // Slop has no nomodeset-style policy; native drivers are allowed.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cc_mkdec(val: u64) -> u64 {
+    val // No confidential-compute memory encryption on Slop: identity.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn is_vmalloc_addr(_x: u64) -> bool {
+    false // No vmalloc area exists; every module address is kheap/direct-map.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn is_virtio_device(_dev: u64) -> bool {
+    false // No virtio bus instance is registered yet (bus-model phase).
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_get_device(_vendor: u32, _device: u32, _from: u64) -> u64 {
+    0 // No PCI bus walk yet (bus-model phase); clean NULL.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_dev_put(_pdev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vga_get(_pdev: u64, _rsrc: u32, _interruptible: i32) -> i32 {
+    0 // No legacy VGA arbitration in the Slop VM: trivially granted.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vga_put(_pdev: u64, _rsrc: u32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn aperture_remove_conflicting_pci_devices(
+    _pdev: u64, _name: *const u8,
+) -> i32 {
+    0 // No firmware framebuffers tracked: nothing to remove (success).
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(_vdev: u64, _fbit: u32) -> bool {
+    false // Slop virtio backend offers no feature bits yet.
+}
+/* ---- slab ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __kmem_cache_create_args(
+    _name: *const u8, _size: u32, _args: *const u8, _flags: u32,
+) -> u64 {
+    0 // No named slab caches yet; kmalloc path covers load needs.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
+    size: usize, _align: usize, _flags: u32, _node: i32,
+) -> *mut u8 {
+    // No vmalloc fallback: page-granular kheap only (NULL past 4088, honest).
+    crate::kheap::kmalloc(size)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: u32) -> *mut u8 {
+    // Real size via kmem_cache.object_size@28(u32, BTF-verified). Slop-owned
+    // zeroed caches (kmalloc_caches[]) and oversize objects fail NULL.
+    if cache.is_null() { return core::ptr::null_mut(); }
+    let sz = unsafe { core::ptr::read_unaligned(cache.add(28) as *const u32) } as usize;
+    if sz == 0 || sz > crate::kheap::MAX_KMALLOC { return core::ptr::null_mut(); }
+    crate::kheap::kzalloc(sz)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kmem_cache_destroy(_s: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kmem_cache_free(_s: u64, obj: *mut u8) {
+    crate::kheap::kfree(obj);
+}
+/* ---- drmm (managed allocs work; mode-config needs DRM core) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) -> *mut u8 {
+    // No devres tracking yet (leaks at device release, like an
+    // never-released device); load path never releases. Documented.
+    crate::kheap::kmalloc(size)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drmm_kfree(_dev: u64, ptr: *mut u8) { crate::kheap::kfree(ptr); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drmm_mode_config_init(_dev: u64) -> i32 { -19 }
+/* ---- fd table stubs (no module fd-table yet) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn fd_install(_fd: u32, _file: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn get_unused_fd_flags(_flags: u32, _nofile: usize) -> i32 { -24 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn put_unused_fd(_fd: u32) {}
+/* ---- file ops ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn noop_llseek(file: *mut u8, offset: i64, whence: u32) -> i64 {
+    // Real SEEK_SET/SEEK_CUR via file.f_pos@112 (BTF-verified, struct file).
+    if file.is_null() { return -22; }
+    let posp = unsafe { file.add(112) as *mut i64 };
+    unsafe {
+        match whence {
+            0 => {
+                if offset < 0 { return -22; }
+                core::ptr::write_unaligned(posp, offset);
+                offset
+            }
+            1 => {
+                let cur = core::ptr::read_unaligned(posp);
+                match cur.checked_add(offset) {
+                    Some(n) if n >= 0 => {
+                        core::ptr::write_unaligned(posp, n);
+                        n
+                    }
+                    _ => -22,
+                }
+            }
+            _ => -22,
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn fput(_file: u64) {
+    // No module file references exist yet (fd stubs above); no-op by design.
+}
+/* ---- workqueue stubs (no backend; queue/flush report idle) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn flush_work(_work: u64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn queue_work_on(_cpu: i32, _wq: u64, _work: u64) -> bool { false }
+pub static mut system_percpu_wq: u64 = 0; // NULL: no workqueue backend yet
+/* ---- scatter-gather (real: sg_table/sg layouts BTF-verified) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sg_alloc_table(table: *mut u8, nents: u32, _gfp: u32) -> i32 {
+    // sg_table {sgl@0, nents@8(u32), orig_nents@12(u32)}, each
+    // scatterlist 32 bytes. DMA fields stay zero (coherent: PA==DMA).
+    if table.is_null() || nents == 0 { return -22; }
+    let bytes = (nents as usize).checked_mul(32);
+    let sgl = match bytes {
+        Some(b) if b <= crate::kheap::MAX_KMALLOC => crate::kheap::kcalloc(1, b),
+        _ => core::ptr::null_mut(),
+    };
+    if sgl.is_null() { return -12; }
+    unsafe {
+        core::ptr::write_unaligned(table as *mut u64, sgl as u64);
+        core::ptr::write_unaligned(table.add(8) as *mut u32, nents);
+        core::ptr::write_unaligned(table.add(12) as *mut u32, nents);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sg_free_table(table: *mut u8) {
+    if table.is_null() { return; }
+    unsafe {
+        let sgl = core::ptr::read_unaligned(table as *mut u64) as *mut u8;
+        if !sgl.is_null() { crate::kheap::kfree(sgl); }
+        core::ptr::write_bytes(table, 0, 16);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_map_resource(
+    _dev: u64, phys: u64, _size: usize, _dir: u32, _attrs: u64,
+) -> u64 {
+    phys // No IOMMU: bus address == physical (matches dma_map_single).
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_unmap_resource(
+    _dev: u64, _addr: u64, _size: usize, _dir: u32, _attrs: u64,
+) {
+}
+/* ---- dma-buf / sync_file stubs (DRM prime phase) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_export(_info: u64) -> u64 {
+    0 // No dma-buf backend yet (DRM prime phase); clean NULL.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sync_file_create(_fence: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sync_file_get_fence(_fd: i32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtio_dma_buf_attach(_a: u64, _b: u64, _c: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtio_dma_buf_export(_obj: u64) -> u64 { 0 }
+/* ---- seq_file: real growing buffer (buf@0 size@8 count@24, BTF-verified);
+   printf stays a stub (C-variadic formatting is phase-2). ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn seq_write(m: *mut u8, s: *const u8, len: usize) -> i32 {
+    if m.is_null() || (s.is_null() && len > 0) { return -22; }
+    unsafe {
+        let buf = core::ptr::read_unaligned(m as *mut u64) as *mut u8;
+        let size = core::ptr::read_unaligned((m as *mut u64).add(1)) as usize;
+        let count = core::ptr::read_unaligned((m as *mut u64).add(3)) as usize;
+        let need = match count.checked_add(len) {
+            Some(n) => n,
+            None => return -12,
+        };
+        let mut nbuf = buf;
+        if need > size {
+            let nsize = need.max(size.saturating_mul(2)).max(64);
+            if nsize > crate::kheap::MAX_KMALLOC { return -12; }
+            nbuf = krealloc(buf, nsize, 0);
+            if nbuf.is_null() { return -12; }
+            core::ptr::write_unaligned(m as *mut u64, nbuf as u64);
+            core::ptr::write_unaligned((m as *mut u64).add(1), nsize as u64);
+        }
+        if len > 0 { core::ptr::copy_nonoverlapping(s, nbuf.add(count), len); }
+        core::ptr::write_unaligned((m as *mut u64).add(3), need as u64);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn seq_printf(_m: *mut u8, _fmt: *const u8) -> i32 {
+    // C-variadic rendering is phase-2 (DRM debug prints); never called at
+    // load. Two-arg shape is call-compatible (SysV caller cleans registers).
+    0
+}
+/* ---- module params: real int ops (kernel_param.arg@32, BTF-verified) ---- */
+fn param_i32_ptr(kp: *const u8) -> *mut i32 {
+    unsafe { core::ptr::read_unaligned((kp as *const u64).add(4)) as *mut i32 }
+}
+fn parse_int_base0(s: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n') { i += 1; }
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    let mut base = 10;
+    if i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X') {
+        base = 16;
+        i += 2;
+    } else if i < s.len() && s[i] == b'0' && i + 1 < s.len() && s[i + 1].is_ascii_digit() {
+        base = 8;
+    }
+    let mut v: i64 = 0;
+    let mut any = false;
+    while i < s.len() {
+        let d = match s[i] {
+            b'0'..=b'9' => (s[i] - b'0') as i64,
+            b'a'..=b'f' if base == 16 => (s[i] - b'a' + 10) as i64,
+            b'A'..=b'F' if base == 16 => (s[i] - b'A' + 10) as i64,
+            b' ' | b'\t' | b'\n' | 0 => break,
+            _ => return None,
+        };
+        if d >= base { return None; }
+        v = v.checked_mul(base)?.checked_add(d)?;
+        any = true;
+        i += 1;
+    }
+    if !any { return None; }
+    Some(if neg { -v } else { v })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn param_set_int(val: *const u8, kp: *const u8) -> i32 {
+    // Mirrors kernel param_set_int (kstrtoint base-0, -EINVAL on garbage).
+    if val.is_null() || kp.is_null() { return -22; }
+    let mut n = 0usize;
+    while n < 64 {
+        if unsafe { core::ptr::read(val.add(n)) } == 0 { break; }
+        n += 1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(val, n) };
+    let dst = param_i32_ptr(kp);
+    if dst.is_null() { return -22; }
+    match parse_int_base0(bytes) {
+        Some(v) if v >= i32::MIN as i64 && v <= i32::MAX as i64 => {
+            unsafe { core::ptr::write_unaligned(dst, v as i32) };
+            0
+        }
+        _ => -22,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn param_get_int(buffer: *mut u8, kp: *const u8) -> i32 {
+    // Mirrors param_get_int: decimal + '\n', returns length.
+    if buffer.is_null() || kp.is_null() { return -22; }
+    let src = param_i32_ptr(kp);
+    if src.is_null() { return -22; }
+    let v = unsafe { core::ptr::read_unaligned(src) };
+    let mut pos = 0usize;
+    if v < 0 {
+        unsafe { core::ptr::write(buffer, b'-') };
+        pos = 1;
+    }
+    let mut u = if v < 0 { (!(v as i64)).wrapping_add(1) as u64 } else { v as u64 };
+    let mut digits = [0u8; 12];
+    let mut nd = 0usize;
+    if u == 0 {
+        digits[0] = b'0';
+        nd = 1;
+    }
+    while u > 0 && nd < 12 {
+        digits[nd] = b'0' + (u % 10) as u8;
+        u /= 10;
+        nd += 1;
+    }
+    while nd > 0 {
+        nd -= 1;
+        unsafe { core::ptr::write(buffer.add(pos), digits[nd]) };
+        pos += 1;
+    }
+    unsafe { core::ptr::write(buffer.add(pos), b'\n') };
+    pos += 1;
+    pos as i32
+}
+pub static mut param_ops_int: [u64; 4] = [0; 4]; // filled by init_param_ops
+pub fn init_param_ops() {
+    // Function addresses are not const-evaluable: fill the ops table at
+    // runtime (idempotent; called from export_table construction).
+    unsafe {
+        if param_ops_int[1] == 0 {
+            param_ops_int[1] = param_set_int as usize as u64;
+            param_ops_int[2] = param_get_int as usize as u64;
+        }
+    }
+}
+/* ---- trace / perf / bpf link stubs (never fire without a backend) ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_event_buffer_reserve(_a: u64, _b: u64, _c: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_event_buffer_commit(_a: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_event_printf(_a: u64, _b: *const u8) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_event_raw_init(_a: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_event_reg(_a: u64, _b: u32, _c: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_handle_return(_a: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn trace_raw_output_prep(_a: u64, _b: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __trace_trigger_soft_disabled(_a: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn bpf_trace_run3(_a: u64, _b: u64, _c: u64, _d: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn perf_trace_buf_alloc(_a: u64, _b: *mut u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn perf_trace_run_bpf_submit(_a: u64, _b: u64, _c: u64, _d: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn refcount_warn_saturate(_ref: u64, _state: u32) {
+    static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::SeqCst) {
+        crate::println!("module: refcount saturation warned (once)");
+    }
+}

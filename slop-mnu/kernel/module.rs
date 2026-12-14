@@ -19,8 +19,9 @@
 //! into a high-half alias window (ALIAS_MBASE) and kernel exports resolve
 //! to the aliased image (ALIAS_KBASE): PC32 stays in range *and* 32-bit
 //! abs sign-extends correctly, exactly like real Linux. Overflow in any
-//! 32-bit reloc refuses the load with the symbol logged; R_64 and PC32
-//! work in both models.
+//! 32-bit reloc refuses the load with the symbol logged; R_64, PC64 and
+//! PC32 work in both models. Init-less library modules (exports only, e.g.
+//! virtio_dma_buf) load without an init call, matching upstream finit.
 use crate::arch::x86_64::paging::{PageTableRoot, PRESENT, WRITABLE, NX, ADDR};
 use crate::arch::x86_64::phys::{Identity, KIMAGE_BASE};
 use crate::memory::{alloc_frame, free_frame};
@@ -55,6 +56,10 @@ const R_PLT32: u32 = 4;
 const R_32: u32 = 10;
 const R_32S: u32 = 11;
 const R_GOTPCREL: u32 = 9;
+// R_X86_64_PC64 (64-bit PC-relative, e.g. tracepoint site references):
+// always in range by construction, applied with the same read-back check
+// discipline as R_64.
+const R_PC64: u32 = 24;
 
 /* High-half alias for normal `-mcmodel=kernel` modules.
    R_32S absolute relocs sign-extend their stored low 32 bits, so module
@@ -238,8 +243,10 @@ fn cstr<'a>(tab: &'a [u8], off: usize) -> Result<&'a str, &'static str> {
 
 /* ---- Kernel symbol exports for .ko undefined symbols ---- */
 struct Export { name: &'static str, addr: u64 }
-fn export_table() -> [Export; 128] {
+fn export_table() -> [Export; 320] {
     use crate::linux_compat as lc;
+    // Runtime-fill tables whose entries need non-const fn addresses.
+    lc::init_param_ops();
     // Exports resolve to the high-half alias so normal `-mcmodel=kernel`
     // relocs (R_32S sign extension, PC32 range) validate against them.
     let e = |n: &'static str, a: u64| Export { name: n, addr: aliased(a) };
@@ -251,6 +258,7 @@ fn export_table() -> [Export; 128] {
         e("kcalloc", lc::kcalloc as usize as u64),
         e("kmemdup", lc::kmemdup as usize as u64),
         e("kfree", lc::kfree as usize as u64),
+        e("kvfree", lc::kvfree as usize as u64),
         e("ksize", lc::ksize as usize as u64),
         e("__kmalloc", lc::kmalloc as usize as u64),
         e("krealloc", lc::krealloc as usize as u64),
@@ -373,7 +381,128 @@ fn export_table() -> [Export; 128] {
         e("virtqueue_add_outbuf", lc::virtqueue_add_outbuf as usize as u64),
         e("virtqueue_detach_unused_buf", lc::virtqueue_detach_unused_buf as usize as u64),
         e("virtqueue_get_vring_size", lc::virtqueue_get_vring_size as usize as u64),
-        e("", 0), e("", 0),
+        e("virtqueue_add_sgs", lc::virtqueue_add_sgs as usize as u64),
+        e("virtqueue_disable_cb", lc::virtqueue_disable_cb as usize as u64),
+        e("virtqueue_enable_cb", lc::virtqueue_enable_cb as usize as u64),
+        e("virtqueue_kick_prepare", lc::virtqueue_kick_prepare as usize as u64),
+        e("virtqueue_notify", lc::virtqueue_notify as usize as u64),
+        /* virtio-gpu batch 1: generic driver infrastructure (see linux_compat). */
+        e("_raw_spin_lock", lc::_raw_spin_lock as usize as u64),
+        e("_raw_spin_lock_irq", lc::_raw_spin_lock_irq as usize as u64),
+        e("_raw_spin_unlock", lc::_raw_spin_unlock as usize as u64),
+        e("_raw_spin_unlock_irq", lc::_raw_spin_unlock_irq as usize as u64),
+        e("mutex_init_generic", lc::mutex_init_generic as usize as u64),
+        e("mutex_lock", lc::mutex_lock as usize as u64),
+        e("mutex_unlock", lc::mutex_unlock as usize as u64),
+        e("ww_mutex_lock", lc::ww_mutex_lock as usize as u64),
+        e("ww_mutex_lock_interruptible", lc::ww_mutex_lock_interruptible as usize as u64),
+        e("ww_mutex_unlock", lc::ww_mutex_unlock as usize as u64),
+        e("__init_waitqueue_head", lc::__init_waitqueue_head as usize as u64),
+        e("init_wait_entry", lc::init_wait_entry as usize as u64),
+        e("prepare_to_wait_event", lc::prepare_to_wait_event as usize as u64),
+        e("finish_wait", lc::finish_wait as usize as u64),
+        e("__wake_up", lc::__wake_up as usize as u64),
+        e("schedule", lc::schedule as usize as u64),
+        e("schedule_timeout", lc::schedule_timeout as usize as u64),
+        e("_copy_from_user", lc::_copy_from_user as usize as u64),
+        e("_copy_to_user", lc::_copy_to_user as usize as u64),
+        e("strncpy_from_user", lc::strncpy_from_user as usize as u64),
+        e("memdup_user", lc::memdup_user as usize as u64),
+        e("vmemdup_user", lc::vmemdup_user as usize as u64),
+        e("sized_strscpy", lc::sized_strscpy as usize as u64),
+        e("strnlen", lc::strnlen as usize as u64),
+        e("__check_object_size", lc::__check_object_size as usize as u64),
+        e("__fortify_panic", lc::__fortify_panic as usize as u64),
+        e("___ratelimit", lc::___ratelimit as usize as u64),
+        e("__list_add_valid_or_report", lc::__list_add_valid_or_report as usize as u64),
+        e("__list_del_entry_valid_or_report", lc::__list_del_entry_valid_or_report as usize as u64),
+        e("__vma_start_write", lc::__vma_start_write as usize as u64),
+        e("__dma_sync_sg_for_device", lc::__dma_sync_sg_for_device as usize as u64),
+        e("__devm_request_region", lc::__devm_request_region as usize as u64),
+        e("remap_pfn_range", lc::remap_pfn_range as usize as u64),
+        e("vm_get_page_prot", lc::vm_get_page_prot as usize as u64),
+        e("pgprot_writecombine", lc::pgprot_writecombine as usize as u64),
+        e("cachemode2protval", lc::cachemode2protval as usize as u64),
+        e("vmalloc_to_page", lc::vmalloc_to_page as usize as u64),
+        e("dma_max_mapping_size", lc::dma_max_mapping_size as usize as u64),
+        e("__SCT__WARN_trap", lc::__SCT__WARN_trap as usize as u64),
+        e("__SCT__preempt_schedule_notrace", lc::__SCT__preempt_schedule_notrace as usize as u64),
+        e("__SCT__tp_func_dma_fence_emit", lc::__SCT__tp_func_dma_fence_emit as usize as u64),
+        e("video_firmware_drivers_only", lc::video_firmware_drivers_only as usize as u64),
+        e("cc_mkdec", lc::cc_mkdec as usize as u64),
+        e("is_vmalloc_addr", lc::is_vmalloc_addr as usize as u64),
+        e("is_virtio_device", lc::is_virtio_device as usize as u64),
+        e("pci_get_device", lc::pci_get_device as usize as u64),
+        e("pci_dev_put", lc::pci_dev_put as usize as u64),
+        e("vga_get", lc::vga_get as usize as u64),
+        e("vga_put", lc::vga_put as usize as u64),
+        e("aperture_remove_conflicting_pci_devices", lc::aperture_remove_conflicting_pci_devices as usize as u64),
+        e("virtio_check_driver_offered_feature", lc::virtio_check_driver_offered_feature as usize as u64),
+        e("__kmem_cache_create_args", lc::__kmem_cache_create_args as usize as u64),
+        e("__kvmalloc_node_noprof", lc::__kvmalloc_node_noprof as usize as u64),
+        e("kmem_cache_alloc_noprof", lc::kmem_cache_alloc_noprof as usize as u64),
+        e("kmem_cache_destroy", lc::kmem_cache_destroy as usize as u64),
+        e("kmem_cache_free", lc::kmem_cache_free as usize as u64),
+        e("drmm_kmalloc", lc::drmm_kmalloc as usize as u64),
+        e("drmm_kfree", lc::drmm_kfree as usize as u64),
+        e("drmm_mode_config_init", lc::drmm_mode_config_init as usize as u64),
+        e("fd_install", lc::fd_install as usize as u64),
+        e("get_unused_fd_flags", lc::get_unused_fd_flags as usize as u64),
+        e("put_unused_fd", lc::put_unused_fd as usize as u64),
+        e("noop_llseek", lc::noop_llseek as usize as u64),
+        e("fput", lc::fput as usize as u64),
+        e("flush_work", lc::flush_work as usize as u64),
+        e("queue_work_on", lc::queue_work_on as usize as u64),
+        e("sg_alloc_table", lc::sg_alloc_table as usize as u64),
+        e("sg_free_table", lc::sg_free_table as usize as u64),
+        e("dma_map_resource", lc::dma_map_resource as usize as u64),
+        e("dma_unmap_resource", lc::dma_unmap_resource as usize as u64),
+        e("dma_buf_export", lc::dma_buf_export as usize as u64),
+        e("sync_file_create", lc::sync_file_create as usize as u64),
+        e("sync_file_get_fence", lc::sync_file_get_fence as usize as u64),
+        e("virtio_dma_buf_attach", lc::virtio_dma_buf_attach as usize as u64),
+        e("virtio_dma_buf_export", lc::virtio_dma_buf_export as usize as u64),
+        e("seq_write", lc::seq_write as usize as u64),
+        e("seq_printf", lc::seq_printf as usize as u64),
+        e("trace_event_buffer_reserve", lc::trace_event_buffer_reserve as usize as u64),
+        e("trace_event_buffer_commit", lc::trace_event_buffer_commit as usize as u64),
+        e("trace_event_printf", lc::trace_event_printf as usize as u64),
+        e("trace_event_raw_init", lc::trace_event_raw_init as usize as u64),
+        e("trace_event_reg", lc::trace_event_reg as usize as u64),
+        e("trace_handle_return", lc::trace_handle_return as usize as u64),
+        e("trace_raw_output_prep", lc::trace_raw_output_prep as usize as u64),
+        e("__trace_trigger_soft_disabled", lc::__trace_trigger_soft_disabled as usize as u64),
+        e("bpf_trace_run3", lc::bpf_trace_run3 as usize as u64),
+        e("perf_trace_buf_alloc", lc::perf_trace_buf_alloc as usize as u64),
+        e("perf_trace_run_bpf_submit", lc::perf_trace_run_bpf_submit as usize as u64),
+        e("refcount_warn_saturate", lc::refcount_warn_saturate as usize as u64),
+        e("__cpu_online_mask", core::ptr::addr_of!(lc::__cpu_online_mask) as usize as u64),
+        e("cpu_number", core::ptr::addr_of!(lc::cpu_number) as usize as u64),
+        e("this_cpu_off", core::ptr::addr_of!(lc::this_cpu_off) as usize as u64),
+        e("__preempt_count", core::ptr::addr_of!(lc::__preempt_count) as usize as u64),
+        e("const_current_task", core::ptr::addr_of!(lc::const_current_task) as usize as u64),
+        e("vmemmap_base", core::ptr::addr_of!(lc::VMEMMAP_BASE_VAL) as usize as u64),
+        e("boot_cpu_data", core::ptr::addr_of!(lc::boot_cpu_data) as usize as u64),
+        e("iomem_resource", core::ptr::addr_of!(lc::iomem_resource) as usize as u64),
+        e("pci_bus_type", core::ptr::addr_of!(lc::pci_bus_type) as usize as u64),
+        e("validate_usercopy_range", core::ptr::addr_of!(lc::validate_usercopy_range) as usize as u64),
+        e("tracepoint_srcu", core::ptr::addr_of!(lc::tracepoint_srcu) as usize as u64),
+        e("__tracepoint_dma_fence_emit", core::ptr::addr_of!(lc::__tracepoint_dma_fence_emit) as usize as u64),
+        e("__SCK__tp_func_dma_fence_emit", core::ptr::addr_of!(lc::__SCK__tp_func_dma_fence_emit) as usize as u64),
+        e("system_percpu_wq", core::ptr::addr_of!(lc::system_percpu_wq) as usize as u64),
+        e("param_ops_int", core::ptr::addr_of!(lc::param_ops_int) as usize as u64),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0),
     ]
 }
 fn export_lookup(name: &str) -> Option<u64> {
@@ -468,8 +597,14 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                 }
                 if let Some(d) = s.strip_prefix("depends=") {
                     if !d.is_empty() {
-                        crate::println!("module: depends='{}' (dependency resolution not implemented)", d);
-                        return Err("unresolved dependency");
+                        // Upstream finit treats depends= as informational: load
+                        // order is the caller's job, and missing symbols fail
+                        // at resolution below. Refusing here would be stricter
+                        // than Linux, so warn and resolve strictly instead.
+                        // (Inter-module symbol sharing is phase-2 work; until
+                        // then a dependency's symbols must also be kernel
+                        // exports or load still fails loudly.)
+                        crate::println!("module: depends='{}' (not auto-loaded; symbols must resolve)", d);
                     }
                 }
             }
@@ -480,13 +615,14 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         crate::println!("module: missing vermagic (refused)");
         return Err("missing vermagic");
     }
-    // Module parameters (__param section) have no Slop support; refuse
-    // rather than silently ignoring them.
+    // Module parameters (__param section): accepted and laid out like any
+    // other SHF_ALLOC section. Only param_ops_int-style Slop-provided ops
+    // are functional; unknown ops stay unresolved and fail load loudly.
+    // Compiled-in defaults remain in effect (no insmod arg passing yet).
     for i in 0..shnum {
         if let Ok(nm) = secname(i) {
             if nm == "__param" {
-                crate::println!("module: parameters unsupported (refused)");
-                return Err("module parameters unsupported");
+                crate::println!("module: __param section accepted (defaults in effect)");
             }
         }
     }
@@ -608,7 +744,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
             let p = loc;
             // Place must land inside the target section's file content.
             let width = match typ {
-                R_64 => 8,
+                R_64 | R_PC64 => 8,
                 R_32 | R_32S | R_PC32 | R_PLT32 => 4,
                 _ => {
                     let nm = cstr(strs, sname as usize).unwrap_or("?");
@@ -660,6 +796,15 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                     }
                     module_write_bytes(base, &frames, loc, &(v as u32).to_le_bytes());
                 }
+                R_PC64 => {
+                    let v = (sva as i64).wrapping_add(addend).wrapping_sub(p as i64);
+                    module_write_bytes(base, &frames, loc, &v.to_le_bytes());
+                    let back = module_read_u64(base, &frames, loc);
+                    if back != v as u64 {
+                        crate::println!("module: RELOC MISMATCH loc={:#x} wrote={:#x} read={:#x}", loc, v as u64, back);
+                        return Err("reloc verify failed");
+                    }
+                }
                 _ => return Err("unsupported reloc"),
             }
         }
@@ -682,7 +827,12 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
             if n == "cleanup_module" { exit = secs[si].va + val; }
         }
     }
-    if init == 0 { return Err("no init_module"); }
+    // Library modules (e.g. virtio_dma_buf: exports only, no init) are
+    // loadable upstream too; accept with a log and skip the init call.
+    let no_init = init == 0;
+    if no_init {
+        crate::println!("module: {} has no init_module (library module)", modname);
+    }
     // Register before calling init (so init can use our registry consistently).
     let slot = {
         let mut mods = MODS.lock();
@@ -769,10 +919,13 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     // DIAG-ABI infra (HW break + TF step) retained dormant; arm only when
     // chasing a call-ABI fault. The Win64/SysV mismatch is fixed (sysv64
     // exports), so normal loads run without tracing.
-    let rc: i32 = unsafe {
-        let f: unsafe extern "C" fn() -> i32 = core::mem::transmute(init as usize);
-        let r = f();
-        r
+    let rc: i32 = if no_init {
+        0
+    } else {
+        unsafe {
+            let f: unsafe extern "C" fn() -> i32 = core::mem::transmute(init as usize);
+            f()
+        }
     };
     unsafe {
         let lvt: u32 = crate::arch::x86_64::apic::read(0x320);

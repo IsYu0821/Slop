@@ -40,9 +40,22 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - Module signing enforcement, livepatch, parameters beyond the EDU path.
 - Credible GPU path for a VM OS is virtio-gpu (QEMU
   virtio-gpu-pci/-gl present, in-tree virtio-gpu.ko exists):
-  277 undef / 251 missing, of which 117 are drm_* (real DRM core
-  + dma-fence needed). Bounded and testable in QEMU with no host
-  HW dependency — proposed as the actual next mountain after
+  277 undef / 251 missing at first measurement, of which 117 are
+  drm_* (real DRM core + dma-fence needed). Batch 1 (2026-12-14,
+  this commit) resolves 135: generic locking/wait/sched/slab/
+  usercopy/string/fortify/PCI/cpu/pgprot/seq/params/fd/sg helpers
+  plus trace/static-call stubs and virtqueue-runtime stubs —
+  layouts verified against host 7.0.0-38 BTF, no Wayland-specific
+  hacks. Remaining 142 = drm 123 + dma-fence/resv 12 + dma-buf 7.
+  Loader hardened in the same batch: __param accepted (defaults
+  in effect), depends= warns instead of refusing (upstream finit
+  semantics — resolution still fails loudly on truly-missing
+  symbols), R_X86_64_PC64 applied, init-less library modules load.
+  Proof: distro virtio_dma_buf.ko LOADS (rc=0); virtio-gpu.ko
+  proceeds through depends/__param/relocs and fails cleanly on
+  the first DRM symbol (drm_dev_unplug, errno 8/ENOEXEC mapping),
+  guest survives status 33. Bounded and testable in QEMU with no
+  host HW dependency — proposed as the actual next mountain after
   small-driver expansion, not NVIDIA.
 
 ## Test mapping
