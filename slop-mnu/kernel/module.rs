@@ -238,7 +238,7 @@ fn cstr<'a>(tab: &'a [u8], off: usize) -> Result<&'a str, &'static str> {
 
 /* ---- Kernel symbol exports for .ko undefined symbols ---- */
 struct Export { name: &'static str, addr: u64 }
-fn export_table() -> [Export; 102] {
+fn export_table() -> [Export; 128] {
     use crate::linux_compat as lc;
     // Exports resolve to the high-half alias so normal `-mcmodel=kernel`
     // relocs (R_32S sign extension, PC32 range) validate against them.
@@ -334,8 +334,31 @@ fn export_table() -> [Export; 102] {
         e("sprintf", lc::k_sprintf as usize as u64),
         e("snprintf", lc::k_snprintf as usize as u64),
         e("vsnprintf", lc::k_vsnprintf as usize as u64),
+        /* Distro .ko load set (virtio-rng verified; see linux_compat docs). */
+        e("__ref_stack_chk_guard", core::ptr::addr_of!(lc::__ref_stack_chk_guard) as usize as u64),
+        e("__stack_chk_guard", core::ptr::addr_of!(lc::__stack_chk_guard) as usize as u64),
+        e("__x86_indirect_thunk_rax", lc::indirect_thunk_rax_addr()),
+        e("__kmalloc_cache_noprof", lc::__kmalloc_cache_noprof as usize as u64),
+        e("kmalloc_caches", core::ptr::addr_of!(lc::kmalloc_caches) as usize as u64),
+        e("random_kmalloc_seed", lc::random_kmalloc_seed as usize as u64),
+        e("sg_init_one", lc::sg_init_one as usize as u64),
+        e("ida_alloc_range", lc::ida_alloc_range as usize as u64),
+        e("ida_free", lc::ida_free as usize as u64),
+        e("__init_swait_queue_head", lc::__init_swait_queue_head as usize as u64),
+        e("complete", lc::complete as usize as u64),
+        e("wait_for_completion_killable", lc::wait_for_completion_killable as usize as u64),
+        e("hwrng_register", lc::hwrng_register as usize as u64),
+        e("hwrng_unregister", lc::hwrng_unregister as usize as u64),
+        e("__register_virtio_driver", lc::__register_virtio_driver as usize as u64),
+        e("unregister_virtio_driver", lc::unregister_virtio_driver as usize as u64),
+        e("virtio_reset_device", lc::virtio_reset_device as usize as u64),
+        e("virtqueue_add_inbuf", lc::virtqueue_add_inbuf as usize as u64),
+        e("virtqueue_get_buf", lc::virtqueue_get_buf as usize as u64),
+        e("virtqueue_kick", lc::virtqueue_kick as usize as u64),
         e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
         e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0),
     ]
 }
 fn export_lookup(name: &str) -> Option<u64> {

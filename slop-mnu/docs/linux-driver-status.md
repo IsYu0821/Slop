@@ -30,6 +30,8 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - `tools/acceptance-test.sh` (device selftests: PCI, MMIO, IRQ, MSI).
 - `tools/nvme-test.sh`, `tools/ahci-test.sh`, `tools/evdev-test.sh`.
 - EDU vertical via the module test harness (see `docs/driver-compat.md`).
+- Unmodified distro `.ko` load gate via `tools/kmod-test.sh`
+  (finit/delete of distro virtio-rng.ko, no HW needed for load).
 
 ## Limits (must read)
 
@@ -56,6 +58,16 @@ limits. Slop does NOT claim general `.ko` compatibility.
   virtio-blk breakage). EDU/fileexec/python-* never use block;
   block coverage stays in differential/ext4 gates. Root cause
   open (suspect boot race; not blocking EDU).
+- **Unmodified distro `.ko` load** DONE (first: virtio-rng,
+  `tools/kmod-test.sh`): 19 new exports (virtio driver registry,
+  hwrng registry, IDA, completion/sWait, slab adapter, sg_init_one,
+  stack guard + indirect thunk, random seed stub) let the distro
+  7.0.0-38 virtio-rng.ko (26 undefs) finit/delete cleanly on
+  KVM SMP1/SMP4 + TCG SMP1 (KMOD_OK, no HW needed for load;
+  probe/idle without device is correct Linux behavior).
+  Virtqueue data path returns clean errors until HW + backend
+  exist (no fake success, no crash). Pattern for more drivers:
+  survey undefs, implement exports, gate turns green.
 - **QEMU `ivshmem-plain` + minimal in-tree consumer** DONE
   (`tools/ivshmem-test.sh`: in-kernel driver matches PCI 1af4:1110,
   maps largest MMIO BAR (shared window), exposes /dev/ivshmem0
