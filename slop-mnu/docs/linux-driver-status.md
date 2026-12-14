@@ -51,13 +51,20 @@ limits. Slop does NOT claim general `.ko` compatibility.
   DONE (follow-up gate): reload 100x + fd-leak check in-gate
   (`tests/kmod/edutest.c` loops finit/delete 100x, asserts fd count
   flat; `tools/edu-test.sh` gates on `EDUTEST_OK 100x reload`).
-  Profile note: EDU runs on profile E (blk-free; `-device edu`
-  only). virtio-blk presence + EDU initramfs flakily crashes boot
-  post-devtmpfs (page fault, unmapped; 3/3 crash vs 10/10 clean
-  boots + fileexec+virtio-blk green, so interaction, not general
-  virtio-blk breakage). EDU/fileexec/python-* never use block;
-  block coverage stays in differential/ext4 gates. Root cause
-  open (suspect boot race; not blocking EDU).
+  History note: virtio-blk presence + EDU initramfs once crashed
+  boot post-devtmpfs reproducibly (page fault on unmapped
+  0xffff900002800002, `movzx ecx,word[r9+2]`), worked around with
+  a blk-free profile E; the crash stopped reproducing on current
+  HEAD (10/10 EDU+virtio-blk boots green incl. full 100x reload),
+  so the workaround was reverted (EDU back on profile A) and the
+  episode is documented, not closed: no root cause found, no code
+  change explains the flip. Binary forensics on the faulting rip
+  identifies the instruction as `do_request_data`'s avail_idx read
+  (`avail_slot`/`avail_idx` ring-index load in virtio_blk.rs), so a
+  recurrence should start by logging RING base + qsize at that read
+  (wild `size` vs unmapped ring page distinguishes the two
+  hypotheses). Other suspects left standing: host-load dependent
+  boot race, or stale-artifact correlation in the crash-era runs.
 - **Unmodified distro `.ko` load** DONE (first: virtio-rng,
   `tools/kmod-test.sh`): 19 new exports (virtio driver registry,
   hwrng registry, IDA, completion/sWait, slab adapter, sg_init_one,
