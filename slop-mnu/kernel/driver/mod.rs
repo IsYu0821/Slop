@@ -2,6 +2,7 @@ pub mod pci;
 pub mod virtio;
 pub mod virtio_net;
 pub mod virtio_blk;
+pub mod ivshmem;
 pub mod blk;
 pub mod nvme;
 pub mod ahci;
@@ -52,6 +53,10 @@ pub fn init(){
   Err(e)=>crate::println!("usb: xhci unavailable: {}",e),
  }
  xhci::selftest();
+ match ivshmem::init(){
+  Ok(())=>crate::println!("ivshmem: up"),
+  Err(e)=>crate::println!("ivshmem: unavailable: {}",e),
+ }
   // Slop IRQ core self-test: register → IPI → dispatch → handler → unregister.
   crate::irq::selftest_irq_dispatch();
   // MSI/INTx vector gate self-tests (self-IPI, no hardware).

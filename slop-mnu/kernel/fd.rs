@@ -295,6 +295,7 @@ pub fn read_at(id:u32,off:u64,dst:&mut[u8])->Result<usize,i64>{
    OpenKind::Inode(n)=>vfs::read_off(n,off,dst),
    OpenKind::PipeRead(p)=>crate::pipe::read(p,dst,f.flags&O_NONBLOCK!=0),
    OpenKind::Socket(s)=>crate::socket::recv(s,dst,f.flags&O_NONBLOCK!=0),
+   OpenKind::BlockDevice(dev)=>crate::device::blk_read((dev>>8) as u32,(dev&0xff) as u32,off,dst),
    _=>Err(errno::EBADF),
   }
 }
@@ -305,6 +306,7 @@ pub fn write_at(id:u32,off:u64,src:&[u8])->Result<usize,i64>{
    OpenKind::Inode(n)=>vfs::write_off(n,off,src),
    OpenKind::PipeWrite(p)=>crate::pipe::write(p,src,f.flags&O_NONBLOCK!=0),
    OpenKind::Socket(s)=>{crate::socket::send(s,src,f.flags&O_NONBLOCK!=0)},
+   OpenKind::BlockDevice(dev)=>crate::device::blk_write((dev>>8) as u32,(dev&0xff) as u32,off,src),
    _=>Err(errno::EBADF),
   }
 }

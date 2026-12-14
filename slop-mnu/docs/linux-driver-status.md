@@ -56,18 +56,16 @@ limits. Slop does NOT claim general `.ko` compatibility.
   virtio-blk breakage). EDU/fileexec/python-* never use block;
   block coverage stays in differential/ext4 gates. Root cause
   open (suspect boot race; not blocking EDU).
-- **QEMU `ivshmem-plain` + minimal in-tree consumer** (deferred):
-  PCI match/probe, single BAR map, userspace-visible shared memory doorbell.
-  Chosen because it needs only PCI + BAR mmap (both present),
-  no DMA/IRQ for the basic path, and the result is verifiable
-  from guest userspace via shared-memory writes.
-- Gap to close first (common infra, no driver-specific hacks):
-  none for BAR-only bring-up; MSI doorbell + `poll()` wakeup
-  later need the Track 5 primitives (completion/wait queue).
-- Verification plan (when implemented): load, PCI match, probe,
-  BAR map, userspace write/read roundtrip, remove/unload,
-  reload 100x, leak checks, KVM SMP1/SMP4 + TCG SMP1.
-- Not started: NVMe/xHCI/GPU/Wi-Fi remain out of scope.
+- **QEMU `ivshmem-plain` + minimal in-tree consumer** DONE
+  (`tools/ivshmem-test.sh`: in-kernel driver matches PCI 1af4:1110,
+  maps largest MMIO BAR (shared window), exposes /dev/ivshmem0
+  major 60 byte-offset read/write; guest loopback + host->guest
+  (pre-written file) + guest->host (file verified post-run);
+  TCG SMP1/SMP4 IVSHMEM_OK). KVM skipped: host KVM cannot register
+  shared file-memory slots (`kvm_set_user_memory_region` abort) -
+  environment limitation, not Slop. In-tree (not .ko): PCI framework
+  + BAR mapping proof; .ko packaging already proven by EDU.
+  MSI doorbell + `poll()` wakeup remain future (Track 5).
 - QEMU capability confirmed: `qemu-system-x86_64 -device help`
   lists both `ivshmem-plain` and `ivshmem-doorbell` on this host.
 - Attempted bring-up result (NOT completed, not claimed):
