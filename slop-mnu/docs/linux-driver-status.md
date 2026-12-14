@@ -20,10 +20,30 @@ limits. Slop does NOT claim general `.ko` compatibility.
 
 - Arbitrary third-party `.ko` (out-of-tree, proprietary, version-skewed):
   load is attempted only if vermagic/symbols match the Slop profile;
-  otherwise clean refusal (no fake success).
+  otherwise clean refusal (no fake success). Demonstrated: 21 MB
+  distro nvidia.ko finit returns clean errno (EFBIG on staging
+  limit) with guest alive — loader survives hostile input.
+- NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): assessed
+  2026-12, NOT feasible in this venue. Counts (distro 7.0.0-38):
+  nvidia.ko 450 undef / 401 missing, nvidia-drm.ko 259 / 236,
+  nvidia-uvm.ko 328 / 297, nvidia-modeset.ko 106 / 77 —
+  roughly 1000 missing symbols spanning DRM GEM/KMS-atomic,
+  MM/RCU/workqueue, DMA/IOMMU/firmware loader, procfs/sysfs,
+  driver model. No QEMU NVIDIA device exists, so probe/DMA/IRQ/
+  modeset are untestable without VFIO passthrough of real HW;
+  this host's RTX 4060 (laptop/Optimus, no outputs) is not a
+  passthrough candidate, and Slop has no guest IOMMU/VFIO stack.
+  Same verdict for nouveau (needs the same subsystems + GSP
+  firmware loader + real HW).
 - DRM/KMS, GPU, sound, Wi-Fi, USB function/class drivers beyond xHCI
   host + evdev mouse: ENOSYS / not present.
 - Module signing enforcement, livepatch, parameters beyond the EDU path.
+- Credible GPU path for a VM OS is virtio-gpu (QEMU
+  virtio-gpu-pci/-gl present, in-tree virtio-gpu.ko exists):
+  277 undef / 251 missing, of which 117 are drm_* (real DRM core
+  + dma-fence needed). Bounded and testable in QEMU with no host
+  HW dependency — proposed as the actual next mountain after
+  small-driver expansion, not NVIDIA.
 
 ## Test mapping
 
