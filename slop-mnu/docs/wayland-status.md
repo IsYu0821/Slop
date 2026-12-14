@@ -229,22 +229,20 @@
    job control, /dev/tty, hangup + psh/spin shell smoke;
    KVM SMP1/SMP4 + TCG SMP1 PTY_OK + SHELL_OK).
    Xwayland evaluation IN PROGRESS (`tools/xwayland-test.sh` +
-   `tests/xwayland-check.c`, not green yet): weston headless loads
-   the xwayland module, Xwayland spawns and inits through
-   glamor-fallback/swrast, XKB keymap, and extension init, binds
-   xwayland_shell_v1, creates wm/root, then never serves new X
-   clients (no Setup reply; raw/xdpyinfo fail). Host baseline:
-   same stack serves xdpyinfo fine headless (seat NOT required;
-   old seat hypothesis retracted). Slop findings so far: Xwayland
-   gets correct `-listen 14 -listen 15` args; fds 14/15 are valid
-   listening sockets (inherited); it polls only Wayland fd and
-   never polls/accepts X listen (poll set is Wayland-only).
-   Xwayland<->weston Wayland traffic works initially (globals,
-   keymap, wm). Minimal Slop epoll+listen+connect test passes,
-   exonerating Slop core event delivery. Harness now holds an X
-   client open (reliable on-demand launch trigger) and tries both
-   abstract+filesystem namespaces. Open: why Xwayland never
-   polls X listen on Slop (same binary polls on host).
+   `tests/xwayland-check.c`): weston headless loads the xwayland
+   module, Xwayland spawns and inits through glamor-fallback/swrast,
+   XKB keymap, and extension init, binds xwayland_shell_v1, creates
+   wm/root, then serves X clients. DONE (`tools/xwayland-test.sh`:
+   unmodified Xwayland serves raw Setup + QueryExtension RENDER +
+   unmodified xdpyinfo; KVM SMP1/SMP4 XWAYLAND_OK). Root cause of
+   the stall was X authorization, not seat/sockets: Xwayland
+   requires auth by default and Slop has no Xauthority cookie wired
+   up, so every client got Setup Failed "Authorization required".
+   Fix for the gate is `-ac` (disable access control, standard X
+   test practice like Xvfb's default-open; passed via the wrapper
+   alongside -verbose). TCG skipped (full Xorg stack exceeds the
+   400s emulator budget even when correct; KVM proves it).
+   Host baseline confirmed seat is NOT required.
    Fixed along the way (common infra):
    tmpfs MAX_NODES 512->4096 (400-file closure hit ENOSPC);
    clone3 accepts CLONE_CLEAR_SIGHAND (modern popen broke);

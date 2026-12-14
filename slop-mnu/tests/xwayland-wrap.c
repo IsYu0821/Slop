@@ -5,9 +5,10 @@ int main(int argc, char **argv) {
     av[0] = "/usr/bin/Xwayland.real";
     av[1] = "-verbose";
     av[2] = "3";
+    av[3] = "-ac";
     int i;
-    for (i = 1; i < argc && i + 2 < 63; i++) av[i + 2] = argv[i];
-    av[i + 2] = 0;
+    for (i = 1; i < argc && i + 3 < 63; i++) av[i + 3] = argv[i];
+    av[i + 3] = 0;
     execv("/usr/bin/Xwayland.real", av);
     return 127;
 }

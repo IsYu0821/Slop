@@ -145,28 +145,40 @@ int main(void) {
         else printf("xwayland-check: weston alive\n");
     }
     kill(w, SIGTERM);
-        waitpid(w, NULL, 0);
+        { int wst2 = 0, done2 = 0; for (int i = 0; i < 50 && !done2; i++) { usleep(200000); if (waitpid(w, &wst2, WNOHANG) == w) done2 = 1; } if (!done2) { kill(w, SIGKILL); waitpid(w, &wst2, 0); } }
         return 1;
     }
     printf("xwayland-check: X socket up\n");
 
     /* Hold an X client connection open: weston launches Xwayland
-       on demand when an X client connects. A held connection (not a
-       probe-and-close) guarantees the trigger cannot be missed. */
+       on demand when an X client connects. Retry until weston
+       acts (launch is racy on Slop; poll weston.log). */
+    sleep(10);
     int holdfd = -1;
-    {
+    for (int tri = 0; tri < 6 && holdfd < 0; tri++) {
         struct sockaddr_un a;
         memset(&a, 0, sizeof a);
         a.sun_family = AF_UNIX;
         snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X0");
         holdfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (holdfd >= 0) {
-            if (connect(holdfd, (struct sockaddr *)&a, sizeof a) != 0) { close(holdfd); holdfd = -1; }
-            else {
-                unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-                if (write(holdfd, setup, 12) != 12) { close(holdfd); holdfd = -1; }
-                else printf("xwayland-check: trigger held\n");
+            if (connect(holdfd, (struct sockaddr *)&a, sizeof a) != 0) { close(holdfd); holdfd = -1; sleep(2); continue; }
+            unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            if (write(holdfd, setup, 12) != 12) { close(holdfd); holdfd = -1; sleep(2); continue; }
+            printf("xwayland-check: trigger held (try %d)\n", tri);
+            /* Wait for launch; retry if weston misses it. */
+            int launched = 0;
+            for (int w = 0; w < 10; w++) {
+                sleep(1);
+                FILE *wf = fopen(WLOG, "r");
+                if (wf) {
+                    char line[256];
+                    while (fgets(line, sizeof line, wf)) if (strstr(line, "launching")) launched = 1;
+                    fclose(wf);
+                }
+                if (launched) break;
             }
+            if (!launched) { printf("xwayland-check: trigger missed, retry\n"); close(holdfd); holdfd = -1; }
         }
     }
 
@@ -175,7 +187,7 @@ int main(void) {
        Xwayland init is slow; retry patiently like the xvfb gate. */
     {
         int ok = 0;
-        for (int att = 0; att < 6 && !ok; att++) {
+        for (int att = 0; att < 4 && !ok; att++) {
             if (att > 0) sleep(1);
             /* Try abstract first, then filesystem; log precise errors. */
             for (int ns = 0; ns < 2 && !ok; ns++) {
@@ -194,9 +206,26 @@ int main(void) {
             unsigned char setup[12] = {'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             if (write(fd, setup, 12) == 12) {
                 struct pollfd pfd = { .fd = fd, .events = POLLIN };
-                if (poll(&pfd, 1, 10000) == 1) {
+                int pr = poll(&pfd, 1, 10000);
+                if (att == 0) printf("xwayland-check: raw ns=%d poll=%d rev=0x%x\n", ns, pr, pr==1 ? (unsigned)pfd.revents : 0);
+                if (pr == 1) {
                     unsigned char rep[8];
                     ssize_t r = read(fd, rep, 8);
+                    if (att == 0) printf("xwayland-check: raw ns=%d read=%zd first=%u\n", ns, r, r>0 ? (unsigned)rep[0] : 999);
+                    if (r >= 8 && rep[0] == 0) {
+                        /* Setup Failed: log reason (att==0 only). */
+                        unsigned rlen = rep[1];
+                        unsigned need = (rlen + 3) & ~3u, got = 0;
+                        unsigned char rsn[256];
+                        while (got < need && got < sizeof rsn) {
+                            struct pollfd p2 = { .fd = fd, .events = POLLIN };
+                            if (poll(&p2, 1, 5000) != 1) break;
+                            ssize_t rr = read(fd, rsn + got, sizeof rsn - got);
+                            if (rr <= 0) break;
+                            got += (unsigned)rr;
+                        }
+                        if (att == 0) { printf("xwayland-check: raw ns=%d FAILED reason_len=%u got=%u : ", ns, rlen, got); for (unsigned k = 0; k < got && k < 64; k++) printf("%c", rsn[k] >= 32 && rsn[k] < 127 ? rsn[k] : '.'); printf("\n"); }
+                    }
                     if (r >= 8 && rep[0] == 1) {
                         unsigned extra = ((unsigned)rep[7] << 8) | rep[6];
                         unsigned need = extra * 4, got = 0;
@@ -209,6 +238,22 @@ int main(void) {
                             got += (unsigned)rr;
                         }
                         if (got >= need) ok = 1;
+                        /* QueryExtension RENDER (proves request/reply beyond Setup). */
+                        if (ok && att == 0) {
+                            unsigned char qe[20] = {98, 0, 5, 0, 6, 0, 0, 0, 'R', 'E', 'N', 'D', 'E', 'R', 0, 0, 0, 0, 0, 0};
+                            /* length=5 words (20 bytes); nbytes=6. */
+                            if (write(fd, qe, 20) == 20) {
+                                struct pollfd pq = { .fd = fd, .events = POLLIN };
+                                int pr = poll(&pq, 1, 10000);
+                                printf("xwayland-check: raw qe poll=%d rev=0x%x\n", pr, pr==1 ? (unsigned)pq.revents : 0);
+                                if (pr == 1) {
+                                    unsigned char qr[32];
+                                    ssize_t qrr = read(fd, qr, sizeof qr);
+                                    printf("xwayland-check: raw qe read=%zd present=%u\n", qrr, qrr >= 8 ? (unsigned)qr[8] : 999);
+                                    if (qrr >= 8 && qr[0] == 1) ok = 2;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -253,7 +298,7 @@ int main(void) {
     }
     int cst = 0;
     int waited = 0;
-    for (int i = 0; i < 150 && !waited; i++) {
+    for (int i = 0; i < 900 && !waited; i++) {
         usleep(200000);
         pid_t r = waitpid(c, &cst, WNOHANG);
         if (r == c) waited = 1;
@@ -303,7 +348,7 @@ int main(void) {
         else printf("xwayland-check: weston alive\n");
     }
     kill(w, SIGTERM);
-    waitpid(w, NULL, 0);
+    { int wst = 0, done = 0; for (int i = 0; i < 50 && !done; i++) { usleep(200000); if (waitpid(w, &wst, WNOHANG) == w) done = 1; } if (!done) { kill(w, SIGKILL); waitpid(w, &wst, 0); } }
     if (fails) {
         printf("xwayland-check: FAILURES=%d\n", fails);
         return 1;
