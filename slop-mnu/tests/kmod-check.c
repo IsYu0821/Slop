@@ -19,18 +19,24 @@
 #define SYS_delete_module 176
 #endif
 
+static const char *paths[] = { "/lib/virtio-rng.ko", "/lib/virtio-input.ko", 0 };
+static const char *names[] = { "virtio_rng", "virtio_input", 0 };
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("kmod-check: start\n");
-    int fd = open("/lib/virtio-rng.ko", O_RDONLY);
-    if (fd < 0) { printf("kmod-check: FAIL open %d\n", errno); return 1; }
-    long rc = syscall(SYS_finit_module, fd, "", 0);
-    close(fd);
-    if (rc != 0) { printf("kmod-check: FAIL finit %ld errno=%d\n", rc, errno); return 1; }
-    printf("kmod-check: finit ok\n");
-    rc = syscall(SYS_delete_module, "virtio_rng", 0);
-    if (rc != 0) { printf("kmod-check: FAIL delete %ld errno=%d\n", rc, errno); return 1; }
-    printf("kmod-check: delete ok\n");
-    printf("KMOD_OK\n");
+    for (int m = 0; paths[m]; m++) {
+        printf("kmod-check: trying %s (%s)\n", paths[m], names[m]);
+        int fd = open(paths[m], O_RDONLY);
+        if (fd < 0) { printf("kmod-check: FAIL open %s %d\n", paths[m], errno); return 1; }
+        long rc = syscall(SYS_finit_module, fd, "", 0);
+        close(fd);
+        if (rc != 0) { printf("kmod-check: FAIL finit %s %ld errno=%d\n", names[m], rc, errno); return 1; }
+        printf("kmod-check: finit ok %s\n", names[m]);
+        rc = syscall(SYS_delete_module, names[m], 0);
+        if (rc != 0) { printf("kmod-check: FAIL delete %s %ld errno=%d\n", names[m], rc, errno); return 1; }
+        printf("kmod-check: delete ok %s\n", names[m]);
+        printf("KMOD_OK %s\n", names[m]);
+    }
     return 0;
 }

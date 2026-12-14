@@ -22,8 +22,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 "$MUSL" -static -O1 -Wall -o build/kmod-check tests/kmod-check.c
 cp build/kmod-check tests/musl/kmod-check
-# Stage UNCOMPRESSED distro .ko (host-side zstd -d; guest finit takes ELF).
+# Stage UNCOMPRESSED distro .kos (host-side zstd -d; guest finit takes ELF).
 zstd -d -f -o build/virtio-rng.ko /lib/modules/7.0.0-38-generic/kernel/drivers/char/hw_random/virtio-rng.ko.zst
+zstd -d -f -o build/virtio-input.ko /lib/modules/7.0.0-38-generic/kernel/drivers/virtio/virtio_input.ko.zst
 cat > tests/minimal-linux.S <<'INNER_EOF'
 .global _start
 .section .text
@@ -50,7 +51,7 @@ s=p.read_text()
 needle="('/bin/hello-net',Path('tests/musl/hello-net').read_bytes(),0o100755),"
 assert needle in s
 s=s.replace(needle,needle+"('/bin/kmod-check',Path('tests/musl/kmod-check').read_bytes(),0o100755),\n",1)
-s=s.replace("('/lib/slotest.ko', Path('tests/kmod/slotest-strip.ko').read_bytes(), 0o100644),","('/lib/slotest.ko', Path('tests/kmod/slotest-strip.ko').read_bytes(), 0o100644),\n('/lib/virtio-rng.ko', Path('build/virtio-rng.ko').read_bytes(), 0o100644),")
+s=s.replace("('/lib/slotest.ko', Path('tests/kmod/slotest-strip.ko').read_bytes(), 0o100644),","('/lib/slotest.ko', Path('tests/kmod/slotest-strip.ko').read_bytes(), 0o100644),\n('/lib/virtio-rng.ko', Path('build/virtio-rng.ko').read_bytes(), 0o100644),\n('/lib/virtio-input.ko', Path('build/virtio-input.ko').read_bytes(), 0o100644),")
 p.write_text(s)
 print("injected")
 PY
@@ -65,9 +66,10 @@ run_one() {
   else
     guest_status=$?
   fi
-  grep -q "KMOD_OK" "$SERLOG" || { echo "kmod test failed smp=$smp accel=$accel (qemu status $guest_status)"; tail -n 15 "$SERLOG"; exit 1; }
+  grep -q "KMOD_OK virtio_rng" "$SERLOG" || { echo "kmod test failed smp=$smp accel=$accel (qemu status $guest_status): virtio-rng"; tail -n 15 "$SERLOG"; exit 1; }
+  grep -q "KMOD_OK virtio_input" "$SERLOG" || { echo "kmod test failed smp=$smp accel=$accel (qemu status $guest_status): virtio-input"; tail -n 15 "$SERLOG"; exit 1; }
   [ "$guest_status" -eq 33 ] || { echo "guest QEMU status $guest_status (expected 33) smp=$smp accel=$accel"; exit 1; }
-  echo "kmod: PASS (unmodified distro virtio-rng.ko load/unload)"
+  echo "kmod: PASS (unmodified distro virtio-rng.ko + virtio-input.ko load/unload)"
 }
 KVM_ACCEL=kvm
 [ -c /dev/kvm ] || KVM_ACCEL=tcg

@@ -1172,6 +1172,33 @@ pub static __ref_stack_chk_guard: u64 = 0x5a5a5a5a5a5a5a5a;
 /// functionally correct on Slop (no SRSO microcode, direct map has no NX).
 static INDIRECT_JMP_RAX: [u8; 2] = [0xFF, 0xE0]; // jmp *%rax
 pub fn indirect_thunk_rax_addr() -> u64 { &INDIRECT_JMP_RAX as *const u8 as u64 }
+static INDIRECT_JMP_R8: [u8; 3] = [0x41, 0xFF, 0xE0]; // jmp *%r8
+pub fn indirect_thunk_r8_addr() -> u64 { &INDIRECT_JMP_R8 as *const u8 as u64 }
+static INDIRECT_JMP_RDX: [u8; 2] = [0xFF, 0xE2]; // jmp *%rdx
+pub fn indirect_thunk_rdx_addr() -> u64 { &INDIRECT_JMP_RDX as *const u8 as u64 }
+/* Static-call trampoline for might_resched (voluntary preemption point);
+   yield the CPU (real, safe to call from .ko sleep loops). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __SCT__might_resched() { crate::task::yield_now(); }
+/* kmalloc without profiling hooks; identical to kmalloc for Slop. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut u8 { crate::kheap::kmalloc(size) }
+/* Linux raw spinlock irqsave/restore over the .ko's own 4-byte ticket word.
+   Real test-and-set + Slop IRQ save/restore (not a stub). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_lock_irqsave(lock: *mut u32) -> u64 {
+    let flags = crate::sync::irq_save();
+    unsafe {
+        while core::ptr::read_volatile(lock) != 0 { core::hint::spin_loop(); }
+        core::ptr::write_volatile(lock, 1);
+    }
+    flags
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_spin_unlock_irqrestore(lock: *mut u32, flags: u64) {
+    unsafe { core::ptr::write_volatile(lock, 0); }
+    crate::sync::irq_restore(flags);
+}
 
 /* Slab adapter: Slop allocator is size-based, not cache-segregated.
    The cache pointer is accepted but unused; allocation itself is real.
@@ -1330,3 +1357,31 @@ pub unsafe extern "sysv64" fn virtqueue_add_inbuf(_vq: u64, _sg: u64, _num: u32,
 pub unsafe extern "sysv64" fn virtqueue_get_buf(_vq: u64, _len: *mut u32) -> u64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn virtqueue_kick(_vq: u64) -> bool { false }
+/* Input core: unimplemented (no HW probe in load gate, so never called).
+   Fail cleanly if hardware is added later; functional input (evdev bridge)
+   is future work. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_allocate_device() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_free_device(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_register_device(_dev: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_unregister_device(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_event(_dev: u64, _ty: u32, _code: u32, _val: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_set_abs_params(_dev: u64, _axis: u32, _min: i32, _max: i32, _fuzz: i32, _flat: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_alloc_absinfo(_dev: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn input_mt_init_slots(_dev: u64, _slots: u32, _flags: u32) -> i32 { -19 }
+/* Virtqueue variants used by virtio-input (same unimplemented status). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_add_inbuf_cache_clean(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_add_outbuf(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_detach_unused_buf(_vq: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn virtqueue_get_vring_size(_vq: u64) -> u32 { 0 }

@@ -28,5 +28,5 @@ pub struct IrqGuard<'a,T>{guard:core::mem::ManuallyDrop<Guard<'a,T>>,flags:u64}
 impl<T>Deref for IrqGuard<'_,T>{type Target=T;fn deref(&self)->&T{&self.guard}}
 impl<T>DerefMut for IrqGuard<'_,T>{fn deref_mut(&mut self)->&mut T{&mut self.guard}}
 impl<T>Drop for IrqGuard<'_,T>{fn drop(&mut self){unsafe{core::mem::ManuallyDrop::drop(&mut self.guard)}irq_restore(self.flags)}}
-#[inline]fn irq_save()->u64{let flags:u64;unsafe{core::arch::asm!("pushfq","pop {}","cli",out(reg)flags,options(nomem));}flags}
-#[inline]fn irq_restore(flags:u64){if flags&(1<<9)!=0{unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}}}
+#[inline]pub(crate) fn irq_save()->u64{let flags:u64;unsafe{core::arch::asm!("pushfq","pop {}","cli",out(reg)flags,options(nomem));}flags}
+#[inline]pub(crate) fn irq_restore(flags:u64){if flags&(1<<9)!=0{unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}}}

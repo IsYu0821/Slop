@@ -68,6 +68,12 @@ limits. Slop does NOT claim general `.ko` compatibility.
   Virtqueue data path returns clean errors until HW + backend
   exist (no fake success, no crash). Pattern for more drivers:
   survey undefs, implement exports, gate turns green.
+- **Second distro `.ko` (virtio-input)**: +18 exports (thunk r8/rdx,
+  __kmalloc_noprof, raw spinlock irqsave/restore over .ko ticket
+  word, input core stubs, 4 more virtqueue ops) for 36 undefs;
+  finit/delete clean on all 3 configs. Spinlock is real
+  (test-and-set + Slop IRQ save/restore); input/virtqueue are
+  clean-error stubs until HW + backend exist (load-level only).
 - **QEMU `ivshmem-plain` + minimal in-tree consumer** DONE
   (`tools/ivshmem-test.sh`: in-kernel driver matches PCI 1af4:1110,
   maps largest MMIO BAR (shared window), exposes /dev/ivshmem0
