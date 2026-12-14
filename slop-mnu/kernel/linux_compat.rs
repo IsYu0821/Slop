@@ -1934,11 +1934,7 @@ pub unsafe extern "sysv64" fn dma_unmap_resource(
     _dev: u64, _addr: u64, _size: usize, _dir: u32, _attrs: u64,
 ) {
 }
-/* ---- dma-buf / sync_file stubs (DRM prime phase) ---- */
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_buf_export(_info: u64) -> u64 {
-    0 // No dma-buf backend yet (DRM prime phase); clean NULL.
-}
+/* ---- dma-buf / sync_file stubs (DRM prime phase; export is batch-2 real) */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn sync_file_create(_fence: u64) -> u64 { 0 }
 #[unsafe(no_mangle)]
@@ -2109,5 +2105,392 @@ pub unsafe extern "sysv64" fn refcount_warn_saturate(_ref: u64, _state: u32) {
     static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::SeqCst) {
         crate::println!("module: refcount saturation warned (once)");
+    }
+}
+
+/* ================= virtio-gpu batch 2: dma-fence / dma-resv / dma-buf ====
+   19 symbols (fence 8, resv 4, buf 7). Minimal but functional core:
+   signaled-bit tracking, callback dispatch on signal, reservation
+   tables with usage levels, and dma-buf export/attach/pin/map against
+   the exporter's own ops. Layouts BTF-verified on host 7.0.0-38:
+   dma_fence.size=64 lock@0 ops@8 cb_list@16 context@32 seqno@40
+   flags@48 refcount@56(u32) error@60; dma_fence_ops.release@40;
+   dma_resv.size=48 (lock + Slop-side table, in-struct slot unused);
+   dma_fence_unwrap.size=24 {chain,array,index};
+   dma_buf.size=232 size@0 attachments@16 ops@32 exp_name@64 priv@112
+   resv@120; attachment.size=64 dmabuf@0 dev@8 priv@56;
+   export_info.size=56 name@0 owner@8 ops@16 size@24 flags@32 resv@40
+   priv@48. Usage order: KERNEL(0)<WRITE(1)<READ(2)<BOOKKEEP(3); a query
+   for level u covers stored fences with level <= u. Not yet modeled:
+   timestamps, deadlines, seqno64, fence arrays/chains as containers
+   (unwrap treats every fence as a leaf), fd-based sharing, mmap/vmap. */
+/* ---- dma-fence ---- */
+const FENCE_SIGNALED: u64 = 1 << 1; // DMA_FENCE_FLAG_SIGNALED_BIT = bit 1
+// dma_fence.lock (spinlock_t, 4B @0) is never contended on the load path;
+// Slop takes its own table locks instead. Zero = unlocked.
+fn fence_flag_bits(fence: *const u8) -> u64 {
+    unsafe { core::ptr::read_unaligned((fence as *const u64).add(6)) }
+}
+fn fence_set_flag_bits(fence: *mut u8, bits: u64) {
+    unsafe {
+        let p = (fence as *mut u64).add(6);
+        core::ptr::write_unaligned(p, core::ptr::read_unaligned(p) | bits);
+    }
+}
+fn fence_ops(fence: *const u8) -> u64 {
+    unsafe { core::ptr::read_unaligned((fence as *const u64).add(1)) }
+}
+fn fence_is_signaled(fence: *const u8) -> bool {
+    if fence.is_null() { return true; } // NULL fence = already signaled
+    if fence_flag_bits(fence) & FENCE_SIGNALED != 0 { return true; }
+    let ops = fence_ops(fence);
+    if ops == 0 { return false; }
+    let signaled = unsafe { core::ptr::read_unaligned((ops as *const u64).add(3)) };
+    if signaled == 0 { return false; }
+    let f: unsafe extern "sysv64" fn(*const u8) -> bool = unsafe { core::mem::transmute(signaled as usize) };
+    unsafe { f(fence) }
+}
+static FENCE_CTX_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_context_alloc(num: u32) -> u64 {
+    // Monotonic timeline contexts; wraparound is a non-issue (u64 space).
+    FENCE_CTX_NEXT.fetch_add(num.max(1) as u64, Ordering::SeqCst)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_init(
+    fence: *mut u8, ops: u64, _lock: u64, context: u64, seqno: u64,
+) {
+    if fence.is_null() { return; }
+    unsafe {
+        core::ptr::write_bytes(fence, 0, 64);
+        // lock@0: zeroed = unlocked (see note above).
+        core::ptr::write_unaligned((fence as *mut u64).add(1), ops);
+        // cb_list@16: empty list_head {next=self, prev=self}.
+        core::ptr::write_unaligned((fence as *mut u64).add(2), fence.add(16) as u64);
+        core::ptr::write_unaligned((fence as *mut u64).add(3), fence.add(16) as u64);
+        core::ptr::write_unaligned((fence as *mut u64).add(4), context);
+        core::ptr::write_unaligned((fence as *mut u64).add(5), seqno);
+        // flags@48 = 0, error@60 = 0 (covered by write_bytes).
+        core::ptr::write_unaligned((fence as *mut u32).add(14), 1u32); // kref = 1
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_match_context(fence: *const u8, context: u64) -> bool {
+    if fence.is_null() { return false; }
+    unsafe { core::ptr::read_unaligned((fence as *const u64).add(4)) == context }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_release(kref: *mut u8) {
+    // kref sits at fence+56; release via ops->release@40, else kfree —
+    // mirrors upstream dma_fence_free as the default (valid exactly when
+    // the fence itself was heap-allocated, same condition as upstream).
+    if kref.is_null() { return; }
+    let fence = unsafe { kref.sub(56) };
+    let ops = fence_ops(fence);
+    let rel = if ops == 0 { 0 } else { unsafe { core::ptr::read_unaligned((ops as *const u64).add(5)) } };
+    if rel == 0 {
+        crate::kheap::kfree(fence);
+        return;
+    }
+    let f: unsafe extern "sysv64" fn(*mut u8) = unsafe { core::mem::transmute(rel as usize) };
+    unsafe { f(fence) };
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_signal_locked(fence: *mut u8) {
+    if fence.is_null() { return; }
+    // Already signaled: upstream still runs callbacks exactly once via the
+    // empty-list check; our list empties on first signal, so re-signal is
+    // a no-op — same observable outcome.
+    if fence_flag_bits(fence) & FENCE_SIGNALED != 0 { return; }
+    fence_set_flag_bits(fence, FENCE_SIGNALED);
+    // Dispatch queued callbacks (dma_fence_cb {list@0, func@16}), unlinking
+    // each before the call so callbacks may free themselves.
+    unsafe {
+        let head = fence.add(16) as u64;
+        let mut cur = core::ptr::read_unaligned((fence as *mut u64).add(2));
+        // Reset list to empty first (re-entrancy safe: new adds go to a
+        // fresh list, matching upstream's post-signal behavior of running
+        // late callbacks inline — approximated here as dropped+signaled).
+        core::ptr::write_unaligned((fence as *mut u64).add(2), head);
+        core::ptr::write_unaligned((fence as *mut u64).add(3), head);
+        while cur != head && cur != 0 {
+            let next = core::ptr::read_unaligned(cur as *const u64);
+            let func = core::ptr::read_unaligned((cur as *const u64).add(2));
+            core::ptr::write_unaligned(cur as *mut u64, 0);
+            core::ptr::write_unaligned((cur as *mut u64).add(1), 0);
+            if func != 0 {
+                let f: unsafe extern "sysv64" fn(*mut u8, u64) =
+                    core::mem::transmute(func as usize);
+                f(fence, cur);
+            }
+            cur = next;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_unwrap_first(fence: *mut u8, cursor: *mut u8) -> u64 {
+    // Containers (chain/array) need their kernel ops addresses, which are
+    // unexported; every fence Slop creates or receives on the load path is
+    // a leaf, so return it directly. Chain/array containers are phase-3.
+    if !cursor.is_null() {
+        unsafe { core::ptr::write_bytes(cursor, 0, 24) };
+    }
+    fence as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_unwrap_next(_cursor: *mut u8) -> u64 {
+    0 // leaf iteration ends immediately (see above)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_wait_timeout(fence: *const u8, _intr: bool, timeout: i64) -> i64 {
+    if fence_is_signaled(fence) { return timeout; }
+    if timeout <= 0 { return 0; }
+    let t0 = JIFFIES.load(Ordering::Relaxed);
+    let want = timeout as u64;
+    loop {
+        if fence_is_signaled(fence) {
+            let el = JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0);
+            return (want.saturating_sub(el)) as i64;
+        }
+        if JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) >= want { return 0; }
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+}
+/* ---- dma-resv: Slop-side table keyed by object address ---- */
+const MAX_RESVS: usize = 64;
+const MAX_SHARED: usize = 16;
+#[derive(Clone, Copy)]
+struct SharedFence { fence: u64, level: u8 }
+const NO_FENCE: SharedFence = SharedFence { fence: 0, level: 0 };
+#[derive(Clone, Copy)]
+struct ResvEntry {
+    obj: u64,
+    excl: u64,
+    shared: [SharedFence; MAX_SHARED],
+    nshared: u8,
+}
+const NO_RESV: ResvEntry = ResvEntry { obj: 0, excl: 0, shared: [NO_FENCE; MAX_SHARED], nshared: 0 };
+static RESVS: crate::sync::SpinLock<[ResvEntry; MAX_RESVS]> =
+    crate::sync::SpinLock::new([NO_RESV; MAX_RESVS]);
+fn resv_idx(obj: u64) -> Option<usize> {
+    let mut t = RESVS.lock();
+    for (i, e) in t.iter().enumerate() {
+        if e.obj == obj { return Some(i); }
+    }
+    for (i, e) in t.iter().enumerate() {
+        if e.obj == 0 {
+            t[i].obj = obj;
+            return Some(i);
+        }
+    }
+    None
+}
+// usage levels: KERNEL=0 < WRITE=1 < READ=2 < BOOKKEEP=3
+fn resv_test_locked(e: &ResvEntry, usage: u32) -> bool {
+    if e.excl != 0 && usage >= 1 && !fence_is_signaled(e.excl as *const u8) {
+        return false;
+    }
+    for i in 0..e.nshared as usize {
+        let s = e.shared[i];
+        if (s.level as u32) <= usage && !fence_is_signaled(s.fence as *const u8) {
+            return false;
+        }
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_resv_reserve_fences(obj: u64, num: u32) -> i32 {
+    if obj == 0 { return -22; }
+    match resv_idx(obj) {
+        Some(i) => {
+            let t = RESVS.lock();
+            if t[i].nshared as u32 + num > MAX_SHARED as u32 { return -12; }
+            0
+        }
+        None => -12,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_resv_add_fence(obj: u64, fence: *mut u8, usage: u32) {
+    if obj == 0 || fence.is_null() { return; }
+    if let Some(i) = resv_idx(obj) {
+        let mut t = RESVS.lock();
+        if usage == 1 {
+            // WRITE: old exclusive demotes to shared (upstream behavior).
+            let old = t[i].excl;
+            if old != 0 && old != fence as u64 && t[i].nshared < MAX_SHARED as u8 {
+                let n = t[i].nshared as usize;
+                t[i].shared[n] = SharedFence { fence: old, level: 1 };
+                t[i].nshared += 1;
+            }
+            t[i].excl = fence as u64;
+        } else if t[i].nshared < MAX_SHARED as u8 {
+            let n = t[i].nshared as usize;
+            t[i].shared[n] = SharedFence { fence: fence as u64, level: usage.min(3) as u8 };
+            t[i].nshared += 1;
+        } else {
+            crate::println!("module: dma_resv shared overflow obj={:#x}", obj);
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_resv_test_signaled(obj: u64, usage: u32) -> bool {
+    if obj == 0 { return true; }
+    match resv_idx(obj) {
+        Some(i) => {
+            let t = RESVS.lock();
+            resv_test_locked(&t[i], usage)
+        }
+        None => true, // unknown object: no fences tracked = signaled
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_resv_wait_timeout(
+    obj: u64, usage: u32, _intr: bool, timeout: i64,
+) -> i64 {
+    if obj == 0 { return timeout; }
+    let t0 = JIFFIES.load(Ordering::Relaxed);
+    let want = if timeout < 0 { 0 } else { timeout as u64 };
+    loop {
+        let done = match resv_idx(obj) {
+            Some(i) => {
+                let t = RESVS.lock();
+                resv_test_locked(&t[i], usage)
+            }
+            None => true,
+        };
+        if done {
+            let el = JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0);
+            return (want.saturating_sub(el)) as i64;
+        }
+        if JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) >= want { return 0; }
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+}
+/* ---- dma-buf: export/attach/pin/map against exporter ops ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_export(info: *const u8) -> u64 {
+    // Minimal export: 232-byte dma_buf, attachments empty, optional
+    // caller-provided resv (else a zeroed 48-byte dma_resv). No file/fd
+    // backend yet — sharing happens via kernel pointers (phase-3 adds
+    // fd + mmap/vmap).
+    if info.is_null() { return 0; }
+    unsafe {
+        let ops = core::ptr::read_unaligned((info as *const u64).add(2));
+        let size = core::ptr::read_unaligned((info as *const u64).add(3));
+        let resv = core::ptr::read_unaligned((info as *const u64).add(5));
+        let priv_ = core::ptr::read_unaligned((info as *const u64).add(6));
+        if ops == 0 || size == 0 { return 0; }
+        let dmabuf = crate::kheap::kzalloc(232);
+        if dmabuf.is_null() { return 0; }
+        core::ptr::write_unaligned(dmabuf as *mut u64, size); // size@0
+        // attachments@16: empty list_head.
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(2), dmabuf.add(16) as u64);
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(3), dmabuf.add(16) as u64);
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(4), ops); // ops@32
+        let name = core::ptr::read_unaligned(info as *const u64);
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(8), name); // exp_name@64
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(14), priv_); // priv@112
+        let r = if resv == 0 {
+            let r = crate::kheap::kzalloc(48);
+            if r.is_null() {
+                crate::kheap::kfree(dmabuf);
+                return 0;
+            }
+            r as u64
+        } else {
+            resv
+        };
+        core::ptr::write_unaligned((dmabuf as *mut u64).add(15), r); // resv@120
+        dmabuf as u64
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_dynamic_attach(
+    dmabuf: *mut u8, dev: u64, importer_ops: u64, importer_priv: u64,
+) -> u64 {
+    if dmabuf.is_null() { return 0; }
+    unsafe {
+        let a = crate::kheap::kzalloc(64);
+        if a.is_null() { return 0; }
+        core::ptr::write_unaligned(a as *mut u64, dmabuf as u64); // dmabuf@0
+        core::ptr::write_unaligned((a as *mut u64).add(1), dev); // dev@8
+        core::ptr::write_unaligned((a as *mut u64).add(5), importer_ops); // @40
+        core::ptr::write_unaligned((a as *mut u64).add(6), importer_priv); // @48
+        // priv@56 stays 0.
+        // Link into dmabuf.attachments@16 (list_add_tail semantics).
+        // NOTE: node (list_head) lives at attach+16 (words 2,3), NOT at +0.
+        let head = dmabuf.add(16);
+        let prev = core::ptr::read_unaligned((head as *mut u64).add(1));
+        core::ptr::write_unaligned((a as *mut u64).add(2), head as u64); // node.next
+        core::ptr::write_unaligned((a as *mut u64).add(3), prev); // node.prev
+        core::ptr::write_unaligned(prev as *mut u64, a.add(16) as u64);
+        core::ptr::write_unaligned((head as *mut u64).add(1), a.add(16) as u64);
+        a as u64
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_detach(_dmabuf: u64, attach: *mut u8) {
+    if attach.is_null() { return; }
+    unsafe {
+        // list_del on node at attach+16 (words 2,3): next.prev = prev; prev.next = next.
+        let next = core::ptr::read_unaligned((attach as *const u64).add(2));
+        let prev = core::ptr::read_unaligned((attach as *const u64).add(3));
+        if next != 0 && prev != 0 {
+            core::ptr::write_unaligned((next as *mut u64).add(1), prev);
+            core::ptr::write_unaligned(prev as *mut u64, next);
+        }
+        crate::kheap::kfree(attach);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_pin(_attach: *mut u8) -> i32 {
+    0 // Coherent x86, no move-notifier backend: permanently pinned.
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_unpin(_attach: *mut u8) {}
+fn dmabuf_exporter_op(attach: *const u8, op_off_words: usize) -> u64 {
+    // attach->dmabuf@0 -> ops@32 -> op slot. 0 if any link is null.
+    unsafe {
+        if attach.is_null() { return 0; }
+        let dmabuf = core::ptr::read_unaligned(attach as *const u64);
+        if dmabuf == 0 { return 0; }
+        let ops = core::ptr::read_unaligned((dmabuf as *const u64).add(4));
+        if ops == 0 { return 0; }
+        core::ptr::read_unaligned((ops as *const u64).add(op_off_words))
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_map_attachment(attach: *mut u8, _dir: u32) -> u64 {
+    // Real path: exporter's map_dma_buf op (dma_buf_ops.map@256bits=word 4).
+    // Without an exporter op there is nothing to map: clean NULL.
+    let op = dmabuf_exporter_op(attach, 4);
+    if op == 0 { return 0; }
+    let f: unsafe extern "sysv64" fn(u64, u64) -> u64 = unsafe { core::mem::transmute(op as usize) };
+    unsafe { f(attach as u64, _dir as u64) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_unmap_attachment(attach: *mut u8, sgt: u64, dir: u32) {
+    // dma_buf_ops.unmap@320bits = word 5.
+    if sgt == 0 { return; }
+    let op = dmabuf_exporter_op(attach, 5);
+    if op == 0 { return; }
+    let f: unsafe extern "sysv64" fn(u64, u64, u64) = unsafe { core::mem::transmute(op as usize) };
+    unsafe { f(attach as u64, sgt, dir as u64) };
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_put(dmabuf: *mut u8) {
+    // Single-ref model (no file backend yet): put frees. Attachments must
+    // be detached first (detach frees them); leaked attachments are freed
+    // here defensively would need list walk — detach contract documented.
+    if dmabuf.is_null() { return; }
+    unsafe {
+        // Free the Slop-allocated resv if it looks like ours (48B kheap
+        // block). Caller-provided resvs are never freed here — but we
+        // cannot tell them apart, so resv is intentionally leaked until
+        // the resv-tracking phase (documented; one 48B page per buffer).
+        crate::kheap::kfree(dmabuf);
     }
 }

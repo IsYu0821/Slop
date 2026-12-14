@@ -243,7 +243,7 @@ fn cstr<'a>(tab: &'a [u8], off: usize) -> Result<&'a str, &'static str> {
 
 /* ---- Kernel symbol exports for .ko undefined symbols ---- */
 struct Export { name: &'static str, addr: u64 }
-fn export_table() -> [Export; 320] {
+fn export_table() -> [Export; 384] {
     use crate::linux_compat as lc;
     // Runtime-fill tables whose entries need non-const fn addresses.
     lc::init_param_ops();
@@ -458,6 +458,26 @@ fn export_table() -> [Export; 320] {
         e("dma_map_resource", lc::dma_map_resource as usize as u64),
         e("dma_unmap_resource", lc::dma_unmap_resource as usize as u64),
         e("dma_buf_export", lc::dma_buf_export as usize as u64),
+        /* virtio-gpu batch 2: dma-fence / dma-resv / dma-buf core. */
+        e("dma_fence_context_alloc", lc::dma_fence_context_alloc as usize as u64),
+        e("dma_fence_init", lc::dma_fence_init as usize as u64),
+        e("dma_fence_match_context", lc::dma_fence_match_context as usize as u64),
+        e("dma_fence_release", lc::dma_fence_release as usize as u64),
+        e("dma_fence_signal_locked", lc::dma_fence_signal_locked as usize as u64),
+        e("dma_fence_unwrap_first", lc::dma_fence_unwrap_first as usize as u64),
+        e("dma_fence_unwrap_next", lc::dma_fence_unwrap_next as usize as u64),
+        e("dma_fence_wait_timeout", lc::dma_fence_wait_timeout as usize as u64),
+        e("dma_resv_reserve_fences", lc::dma_resv_reserve_fences as usize as u64),
+        e("dma_resv_add_fence", lc::dma_resv_add_fence as usize as u64),
+        e("dma_resv_test_signaled", lc::dma_resv_test_signaled as usize as u64),
+        e("dma_resv_wait_timeout", lc::dma_resv_wait_timeout as usize as u64),
+        e("dma_buf_dynamic_attach", lc::dma_buf_dynamic_attach as usize as u64),
+        e("dma_buf_detach", lc::dma_buf_detach as usize as u64),
+        e("dma_buf_map_attachment", lc::dma_buf_map_attachment as usize as u64),
+        e("dma_buf_unmap_attachment", lc::dma_buf_unmap_attachment as usize as u64),
+        e("dma_buf_pin", lc::dma_buf_pin as usize as u64),
+        e("dma_buf_unpin", lc::dma_buf_unpin as usize as u64),
+        e("dma_buf_put", lc::dma_buf_put as usize as u64),
         e("sync_file_create", lc::sync_file_create as usize as u64),
         e("sync_file_get_fence", lc::sync_file_get_fence as usize as u64),
         e("virtio_dma_buf_attach", lc::virtio_dma_buf_attach as usize as u64),
@@ -501,8 +521,13 @@ fn export_table() -> [Export; 320] {
         e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
         e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
         e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
-        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
-        e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
+        e("", 0), e("", 0), e("", 0), e("", 0), e("", 0),
     ]
 }
 fn export_lookup(name: &str) -> Option<u64> {
