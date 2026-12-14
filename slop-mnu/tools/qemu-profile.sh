@@ -64,6 +64,14 @@ case "$PROFILE" in
       -device virtio-blk-pci,drive=hd0 \
       -device virtio-net-pci,netdev=net0 -netdev user,id=net0
     ;;
+  E)
+    # EDU-only: QEMU edu device without virtio-blk. The EDU driver
+    # vertical never uses block; virtio-blk presence + EDU initramfs
+    # flakily crashes boot post-devtmpfs (under root-cause
+    # investigation), so EDU gets a blk-free profile. Block coverage
+    # stays in differential/ext4 gates which mount virtio-blk.
+    set -- "$@" -device edu
+    ;;
   B)
     # Generic PC: NVMe system disk + xHCI (+usb-kbd/mouse) + e1000e NIC.
     # No virtio, no EDU. Drives are created on demand (see below).

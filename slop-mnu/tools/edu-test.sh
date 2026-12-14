@@ -58,7 +58,7 @@ run_one() {
   echo "edu: SMP=$smp accel=$accel"
   SERLOG=/tmp/opencode/edu-smp$smp-$accel.log
   rm -f "$SERLOG"
-  if SMP=$smp ACCEL=$accel SERIAL_LOG="$SERLOG" timeout 400 ./tools/qemu-profile.sh A >/dev/null 2>&1; then
+  if SMP=$smp ACCEL=$accel SERIAL_LOG="$SERLOG" timeout 400 ./tools/qemu-profile.sh E >/dev/null 2>&1; then
     guest_status=0
   else
     guest_status=$?

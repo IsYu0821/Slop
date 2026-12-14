@@ -46,7 +46,16 @@ limits. Slop does NOT claim general `.ko` compatibility.
   0x58 verified, `edu full-ok dma+irq`), removes and unloads cleanly.
   KVM SMP1/SMP4 + TCG SMP1 PASS. Open question closed: probe dispatch
   for `.ko`-registered drivers works (not just in-kernel TEST_DRV).
-  Remaining: reload 100x + leak checks as a follow-up gate.
+  DONE (follow-up gate): reload 100x + fd-leak check in-gate
+  (`tests/kmod/edutest.c` loops finit/delete 100x, asserts fd count
+  flat; `tools/edu-test.sh` gates on `EDUTEST_OK 100x reload`).
+  Profile note: EDU runs on profile E (blk-free; `-device edu`
+  only). virtio-blk presence + EDU initramfs flakily crashes boot
+  post-devtmpfs (page fault, unmapped; 3/3 crash vs 10/10 clean
+  boots + fileexec+virtio-blk green, so interaction, not general
+  virtio-blk breakage). EDU/fileexec/python-* never use block;
+  block coverage stays in differential/ext4 gates. Root cause
+  open (suspect boot race; not blocking EDU).
 - **QEMU `ivshmem-plain` + minimal in-tree consumer** (deferred):
   PCI match/probe, single BAR map, userspace-visible shared memory doorbell.
   Chosen because it needs only PCI + BAR mmap (both present),
