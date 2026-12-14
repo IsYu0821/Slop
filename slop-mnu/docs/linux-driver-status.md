@@ -48,11 +48,16 @@ limits. Slop does NOT claim general `.ko` compatibility.
   with callback dispatch, reservation tables with KERNEL<WRITE<
   READ<BOOKKEEP usage levels, buffer export/attach/pin/map against
   exporter ops (all struct layouts BTF-verified on 7.0.0-38).
-  Remaining 123/277 are ALL drm_* — the DRM GEM/KMS core is now
-  the sole blocker (batch 3). Proof: distro virtio_dma_buf.ko
-  LOADS (rc=0); virtio-gpu.ko fails cleanly on the first DRM
-  symbol (drm_dev_unplug, errno 8/ENOEXEC mapping), guest
-  survives status 33; rng/input KMOD_OK gates stay green.
+  Batch 3 (same day, this commit) closes the link: DRM device
+  lifecycle core is real (alloc/get/put/register/unplug/enter/exit
+  with kref-synced registry, print passthroughs), the remaining
+  GEM/KMS/atomic/vblank/syncobj/mm/EDID/helper/file-op symbols
+  are clean -ENODEV/NULL stubs (probe/runtime paths, never at
+  load). 277/277 undefined symbols resolve (miss=0). Proof:
+  distro virtio-gpu.ko finit rc=0 + delete rc=0, guest survives
+  status 33; rng/input KMOD_OK gates stay green. Next phase is
+  runtime: probe/modeset/DMA bring-up against a real QEMU
+  virtio-gpu device (stubs become the work list).
   Loader hardened in the same batch: __param accepted (defaults
   in effect), depends= warns instead of refusing (upstream finit
   semantics — resolution still fails loudly on truly-missing

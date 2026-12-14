@@ -2494,3 +2494,327 @@ pub unsafe extern "sysv64" fn dma_buf_put(dmabuf: *mut u8) {
         crate::kheap::kfree(dmabuf);
     }
 }
+
+/* ================= virtio-gpu batch 3: DRM link closure =================
+   Final 123 missing symbols. REAL: device lifecycle core (alloc/get/put/
+   register/unplug/enter/exit/printk) plus print/passthrough helpers.
+   STUBS (all probe/runtime paths, never executed at load): GEM, GEM-shmem,
+   KMS (crtc/connector/encoder/plane), atomic helpers, vblank, syncobj,
+   mm allocator, EDID, helpers, fbdev, client, debugfs, ioctl/file ops.
+   All layouts BTF-verified on host 7.0.0-38: drm_device.size=1632,
+   kref@4(u32), parent dev@8, driver@56; drm_printer {printfn@0, puts@8,
+   arg@16}; vm_operations_struct.size=128. With this batch every virtio-gpu
+   undefined symbol resolves, so finit reaches init; init (no HW present)
+   takes the pci_get_device=NULL early path and registers the virtio
+   driver — matching upstream behavior for hardware-less loads. Probe/
+   modeset/DMA bring-up against a real QEMU virtio-gpu device is the
+   next (runtime) phase; until then stubs fail cleanly (-ENODEV/NULL)
+   instead of faulting. */
+/* ---- REAL: drm_device registry (Slop-side, kref field kept in sync) ---- */
+const DRM_DEV_SIZE: usize = 1632;
+const MAX_DRMDEVS: usize = 32;
+const DRM_FLAG_REGISTERED: u8 = 1;
+const DRM_FLAG_UNPLUGGED: u8 = 2;
+#[derive(Clone, Copy)]
+struct DrmDev {
+    dev: u64,
+    refs: u32,
+    flags: u8,
+}
+const NO_DRMDEV: DrmDev = DrmDev { dev: 0, refs: 0, flags: 0 };
+static DRMDEVS: crate::sync::SpinLock<[DrmDev; MAX_DRMDEVS]> =
+    crate::sync::SpinLock::new([NO_DRMDEV; MAX_DRMDEVS]);
+fn drm_find(dev: u64) -> Option<usize> {
+    if dev == 0 { return None; }
+    let t = DRMDEVS.lock();
+    t.iter().position(|e| e.dev == dev)
+}
+fn drm_kref_set(dev: u64, refs: u32) {
+    unsafe { core::ptr::write_unaligned((dev as *mut u8).add(4) as *mut u32, refs) };
+}
+fn drm_put_slot(i: usize) {
+    let (dev, refs) = {
+        let mut t = DRMDEVS.lock();
+        if t[i].refs > 0 { t[i].refs -= 1; }
+        (t[i].dev, t[i].refs)
+    };
+    if refs == 0 {
+        let mut t = DRMDEVS.lock();
+        t[i] = NO_DRMDEV;
+        crate::kheap::kfree(dev as *mut u8);
+    } else {
+        drm_kref_set(dev, refs);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
+    // Real alloc: zeroed drm_device blob, kref=1, driver/parent wired,
+    // tracked in the Slop registry. Matches upstream ownership (last
+    // put frees) for the no-HW load path.
+    let dev = crate::kheap::kzalloc(DRM_DEV_SIZE);
+    if dev.is_null() { return 0; }
+    unsafe {
+        core::ptr::write_unaligned((dev as *mut u64).add(1), parent); // dev@8
+        core::ptr::write_unaligned((dev as *mut u64).add(7), driver); // driver@56
+        core::ptr::write_unaligned(dev.add(4) as *mut u32, 1u32); // kref@4
+    }
+    let mut t = DRMDEVS.lock();
+    match t.iter_mut().find(|e| e.dev == 0) {
+        Some(e) => {
+            *e = DrmDev { dev: dev as u64, refs: 1, flags: 0 };
+            dev as u64
+        }
+        None => {
+            crate::kheap::kfree(dev);
+            0
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_get(dev: u64) {
+    if let Some(i) = drm_find(dev) {
+        let refs = {
+            let mut t = DRMDEVS.lock();
+            t[i].refs = t[i].refs.saturating_add(1);
+            t[i].refs
+        };
+        drm_kref_set(dev, refs);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_put(dev: u64) {
+    if let Some(i) = drm_find(dev) {
+        drm_put_slot(i);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_register(dev: u64, _flags: u64) -> i32 {
+    if let Some(i) = drm_find(dev) {
+        DRMDEVS.lock()[i].flags |= DRM_FLAG_REGISTERED;
+        return 0;
+    }
+    -19
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_unplug(dev: u64) {
+    if let Some(i) = drm_find(dev) {
+        DRMDEVS.lock()[i].flags |= DRM_FLAG_UNPLUGGED;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_enter(dev: u64, idx: *mut i32) -> bool {
+    if let Some(i) = drm_find(dev) {
+        let ok = {
+            let mut t = DRMDEVS.lock();
+            if t[i].flags & DRM_FLAG_UNPLUGGED != 0 {
+                false
+            } else {
+                t[i].refs = t[i].refs.saturating_add(1);
+                true
+            }
+        };
+        if ok {
+            drm_kref_set(dev, DRMDEVS.lock()[i].refs);
+            if !idx.is_null() {
+                unsafe { core::ptr::write_unaligned(idx, i as i32) };
+            }
+            return true;
+        }
+    }
+    false
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_exit(idx: i32) {
+    if idx >= 0 && (idx as usize) < MAX_DRMDEVS {
+        let used = DRMDEVS.lock()[idx as usize].dev != 0;
+        if used {
+            drm_put_slot(idx as usize);
+        }
+    }
+}
+/* ---- REAL: print/passthrough helpers ---- */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_printk(_dev: u64, _level: *const u8, _fmt: *const u8) {
+    crate::println!("module: drm_dev_printk (format rendering is phase-2)");
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __drm_dev_dbg(_desc: u64, _dev: u64, _fmt: *const u8) {
+    crate::println!("module: drm debug (format rendering is phase-2)");
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __drm_err(_fmt: *const u8) {
+    crate::println!("module: drm error (format rendering is phase-2)");
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __drm_printfn_seq_file(p: *mut u8, vaf: *const u8) {
+    // Passthrough: printfn(p, vaf); no va_list handling on our side.
+    if p.is_null() { return; }
+    unsafe {
+        let printfn = core::ptr::read_unaligned(p as *const u64);
+        if printfn == 0 { return; }
+        let f: unsafe extern "sysv64" fn(*mut u8, *const u8) =
+            core::mem::transmute(printfn as usize);
+        f(p, vaf);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __drm_puts_seq_file(p: *mut u8, s: *const u8) {
+    // Passthrough: puts(p, str).
+    if p.is_null() { return; }
+    unsafe {
+        let puts = core::ptr::read_unaligned((p as *const u64).add(1));
+        if puts == 0 { return; }
+        let f: unsafe extern "sysv64" fn(*mut u8, *const u8) =
+            core::mem::transmute(puts as usize);
+        f(p, s);
+    }
+}
+pub static mut drm_gem_shmem_vm_ops: [u64; 16] = [0; 16]; // vm_operations_struct.size=128
+/* ---- STUBS: void (probe/runtime only, never at load) ----
+   Uniform 4-word shape is call-compatible (SysV caller cleans regs);
+   bodies never touch args. -ENODEV/NULL/0/false per family below. */
+macro_rules! drm_void4 {
+    ($($nm:ident),*) => { $(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "sysv64" fn $nm(_a: u64, _b: u64, _c: u64, _d: u64) {}
+    )* };
+}
+drm_void4!(
+    __drm_atomic_helper_plane_duplicate_state,
+    drm_atomic_helper_connector_destroy_state,
+    drm_atomic_helper_connector_reset,
+    drm_atomic_helper_crtc_destroy_state,
+    drm_atomic_helper_crtc_reset,
+    drm_atomic_helper_plane_destroy_state,
+    drm_atomic_helper_plane_reset,
+    drm_atomic_helper_shutdown,
+    drm_client_setup,
+    drm_connector_attach_edid_property,
+    drm_connector_cleanup,
+    drm_connector_unregister,
+    drm_crtc_arm_vblank_event,
+    drm_crtc_cleanup,
+    drm_crtc_send_vblank_event,
+    drm_crtc_vblank_off,
+    drm_crtc_vblank_on,
+    drm_crtc_vblank_helper_disable_vblank_timer,
+    drm_debugfs_create_files,
+    drm_edid_free,
+    drm_gem_dmabuf_release,
+    drm_gem_dmabuf_vunmap,
+    drm_gem_fb_destroy,
+    drm_gem_free_mmap_offset,
+    drm_gem_map_detach,
+    drm_gem_object_free,
+    drm_gem_object_release,
+    drm_gem_private_object_init,
+    drm_gem_shmem_free,
+    drm_gem_shmem_print_info,
+    drm_gem_shmem_unpin_locked,
+    drm_gem_shmem_vunmap_locked,
+    drm_gem_unlock_reservations,
+    drm_gem_unmap_dma_buf,
+    drm_gem_vm_close,
+    drm_gem_vm_open,
+    drm_helper_mode_fill_fb_struct,
+    drm_kms_helper_hotplug_event,
+    drm_mm_init,
+    drm_mm_print,
+    drm_mm_remove_node,
+    drm_mm_takedown,
+    drm_mode_config_reset,
+    drm_mode_probed_add,
+    drm_plane_enable_fb_damage_clips,
+    drm_send_event,
+    drm_set_preferred_mode,
+    drm_syncobj_add_point,
+    drm_syncobj_free,
+    drm_syncobj_replace_fence
+);
+/* ---- STUBS: int/long/ssize_t -> -ENODEV ---- */
+macro_rules! drm_err19_4 {
+    ($($nm:ident),*) => { $(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "sysv64" fn $nm(_a: u64, _b: u64, _c: u64, _d: u64) -> i64 { -19 }
+    )* };
+}
+drm_err19_4!(
+    drm_add_modes_noedid,
+    drm_atomic_helper_check,
+    drm_atomic_helper_check_plane_state,
+    drm_atomic_helper_commit,
+    drm_atomic_helper_dirtyfb,
+    drm_atomic_helper_disable_plane,
+    drm_atomic_helper_page_flip,
+    drm_atomic_helper_set_config,
+    drm_atomic_helper_update_plane,
+    drm_compat_ioctl,
+    drm_connector_attach_encoder,
+    drm_connector_init,
+    drm_connector_register,
+    drm_crtc_init_with_planes,
+    drm_crtc_vblank_get,
+    drm_crtc_vblank_helper_enable_vblank_timer,
+    drm_edid_connector_add_modes,
+    drm_edid_connector_update,
+    drm_event_reserve_init,
+    drm_fbdev_shmem_driver_fbdev_probe,
+    drm_framebuffer_init,
+    drm_gem_create_mmap_offset,
+    drm_gem_dmabuf_mmap,
+    drm_gem_dmabuf_vmap,
+    drm_gem_dumb_map_offset,
+    drm_gem_fb_create_handle,
+    drm_gem_handle_create,
+    drm_gem_lock_reservations,
+    drm_gem_map_attach,
+    drm_gem_mmap,
+    drm_gem_plane_helper_prepare_fb,
+    drm_gem_shmem_mmap,
+    drm_gem_shmem_pin_locked,
+    drm_gem_shmem_vmap_locked,
+    drm_helper_probe_single_connector_modes,
+    drm_ioctl,
+    drm_mm_insert_node_in_range,
+    drm_open,
+    drm_read,
+    drm_release,
+    drm_simple_encoder_init,
+    drm_syncobj_find_fence,
+    drm_vblank_init
+);
+/* ---- STUBS: pointers -> NULL, bool -> false, ulong -> 0 ---- */
+macro_rules! drm_null4 {
+    ($($nm:ident),*) => { $(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "sysv64" fn $nm(_a: u64, _b: u64, _c: u64, _d: u64) -> u64 { 0 }
+    )* };
+}
+drm_null4!(
+    __drmm_universal_plane_alloc,
+    drm_atomic_get_crtc_state,
+    drm_atomic_helper_connector_duplicate_state,
+    drm_atomic_helper_crtc_duplicate_state,
+    drm_cvt_mode,
+    drm_edid_read_custom,
+    drm_gem_get_unmapped_area,
+    drm_gem_map_dma_buf,
+    drm_gem_object_lookup,
+    drm_gem_prime_import,
+    drm_gem_shmem_create,
+    drm_gem_shmem_get_pages_sgt,
+    drm_gem_shmem_get_sg_table,
+    drm_syncobj_find
+);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_poll(_a: u64, _b: u64, _c: u64) -> u32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_atomic_helper_damage_merged(_a: u64, _b: u64, _c: u64, _d: u64) -> bool {
+    false
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_crtc_vblank_helper_get_vblank_timestamp_from_timer(
+    _a: u64, _b: u64, _c: u64, _d: u64,
+) -> bool {
+    false
+}
