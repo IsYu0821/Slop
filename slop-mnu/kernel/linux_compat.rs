@@ -2966,9 +2966,6 @@ pub unsafe extern "sysv64" fn __drm_dev_dbg(_desc: u64, _dev: u64, _fmt: *const 
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn __drm_err(_fmt: *const u8) {
     core::arch::naked_asm!(
-        "mov rax, [rsp]",
-        "lea rcx, [rip + {caller}]",
-        "mov [rcx], rax",
         "push rbx",
         "mov rbx, rsp",
         "and rsp, -16",
@@ -2977,14 +2974,9 @@ pub unsafe extern "sysv64" fn __drm_err(_fmt: *const u8) {
         "pop rbx",
         "ret",
         inner = sym drm_err_inner,
-        caller = sym DRMERR_CALLER,
     )
 }
-static mut DRMERR_CALLER: u64 = 0;
 unsafe fn drm_err_inner(_fmt: *const u8) {
-    unsafe {
-        crate::println!("drm_err called from {:#x}", core::ptr::read_volatile(&raw const DRMERR_CALLER));
-    }
     // DIAG-TMP: print format string to identify the error.
     if !_fmt.is_null() {
         let mut len = 0usize;
