@@ -220,3 +220,19 @@ disable-and-bisect init phases.
 - Stack canary intact (no __stack_chk_fail), so not classic stack smash.
 - Next: static trace init post-find_vqs (find indirect call sites), or
   TCG+GDB with working memory access.
+
+## virtio-gpu -19 status (2026-12-15)
+
+Probe completes cleanly with rc=-19 (ENODEV), guest PASS 33, no crashes.
+find_vqs OK (2 queues), IRQ registered, vbufs allocated, might_resched OK.
+No KICK/USED (driver bails before sending commands), no config reads via
+ops (vt_get never called; num_scanouts=1 verified via direct read).
+-19 cause: QEMU 8.2.2 lacks working 3D (blob=on fails to boot even with
+hostmem; virgl option absent/broken: hw-display-virtio-gpu-gl.so missing
+qemu_egl_display). Driver likely requires VIRGL/BLOB/CONTEXT for full
+bring-up; 2D fallback either absent in this version or needs unimplemented
+GEM/KMS paths. Faking VIRGL bit does not change -19 (not the gate).
+Fetch #PF (has_current_process+0xc1, mid-insn) was fixed by removing
+tail-call in yield_now (jmp->call+ret) and might_resched no-yield workaround.
+Naked RSP-align trampolines verified (no movaps faults). GS per-CPU verified.
+Next: virgl-capable QEMU (different env) for rc=0, or implement 2D KMS path.
