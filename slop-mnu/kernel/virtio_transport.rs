@@ -1090,6 +1090,7 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     }
     crate::console::write_bytes(b"B4\n");
     let probe = unsafe { core::ptr::read_unaligned((driver as *const u64).add(25)) };
+    crate::println!("virtio: probe fn at {:#x}", probe);
     let f: unsafe extern "sysv64" fn(u64) -> i32 =
         unsafe { core::mem::transmute(probe as usize) };
     // DIAG-TMP: misalignment probe. Distro probe prologue keeps RSP%16,
