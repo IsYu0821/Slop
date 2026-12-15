@@ -36,7 +36,10 @@ pub fn kmalloc(size: usize) -> *mut u8 {
                     base.add(HDR)
                 }
             }
-            None => core::ptr::null_mut(),
+            None => {
+                crate::println!("kheap: OOM single size={}", size);
+                core::ptr::null_mut()
+            }
         }
     } else {
         // Multi-page: contiguous frames (direct map => contiguous virt).
@@ -51,12 +54,13 @@ pub fn kmalloc(size: usize) -> *mut u8 {
                     base.add(HDR)
                 }
             }
-            None => core::ptr::null_mut(),
+            None => {
+                crate::println!("kheap: OOM multi size={} pages={}", size, pages);
+                core::ptr::null_mut()
+            }
         }
     }
 }
-
-/* Allocate zeroed memory. */
 pub fn kzalloc(size: usize) -> *mut u8 {
     // kmalloc already zeroes the whole page.
     kmalloc(size)

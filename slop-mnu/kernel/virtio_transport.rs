@@ -446,7 +446,10 @@ pub fn used_advanced(base: &[u16; MAX_VQS]) -> bool {
     for (i, e) in t.iter().enumerate() {
         if e.used && e.used_va != 0 {
             let cur = unsafe { core::ptr::read_volatile((e.used_va + 2) as *const u16) };
-            if cur != base[i] { return true; }
+            if cur != base[i] {
+                crate::console::write_bytes(b"USED\n");
+                return true;
+            }
         }
     }
     false
@@ -508,9 +511,11 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
         write_common64(slot, 32, pa); // queue_desc
         write_common64(slot, 40, pa.wrapping_add(avail_va).wrapping_sub(va as u64)); // queue_driver
         write_common64(slot, 48, pa.wrapping_add(used_va).wrapping_sub(va as u64)); // queue_device
+        crate::println!("virtio: q{} desc_pa={:#x} avail_pa={:#x} used_pa={:#x} size={}", i, pa, pa.wrapping_add(avail_va).wrapping_sub(va as u64), pa.wrapping_add(used_va).wrapping_sub(va as u64), size);
         let notify_off = read_common16(slot, 30) as u64;
         let mult = VRTDEVS.lock()[slot].notify_mult as u64;
         let notify = VRTDEVS.lock()[slot].notify_va + notify_off * mult;
+        crate::println!("virtio: q{} notify_va={:#x} off={} mult={} -> {:#x}", i, VRTDEVS.lock()[slot].notify_va, notify_off, mult, notify);
         write_common16(slot, 28, 1); // queue_enable
         // Opaque driver handle + Slop VQ entry.
         let h = crate::kheap::kzalloc(64);
@@ -1021,6 +1026,26 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     // Reset + ACK + DRIVER.
     set_status(slot, 0);
     set_status(slot, ST_ACK | ST_DRIVER);
+    // Negotiate features (upstream core finalizes before probe): intersect
+    // HW offered with driver table (+VERSION_1), write back, set FEATURES_OK.
+    // Without this QEMU never processes queues (no capsets responses).
+    {
+        let frc = unsafe { vt_finalize_features(vdev) };
+        if frc != 0 {
+            crate::println!("virtio: finalize dev={} rc={}", dev_id, frc);
+            set_status(slot, 0x80);
+            return Err("features rejected");
+        }
+        // vt_finalize_features negotiated (offered & driver mask) into both
+        // the device regs and vdev->features for direct readers.
+        // DIAG-TMP: set DRIVER_OK pre-probe to test if QEMU requires it
+        // for queue processing (spec says after, but probe uses queues).
+        set_status(slot, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+        {
+            let st = status_of(slot);
+            crate::println!("virtio: status readback={:#x}", st);
+        }
+    }
     crate::console::write_bytes(b"B4\n");
     let probe = unsafe { core::ptr::read_unaligned((driver as *const u64).add(25)) };
     let f: unsafe extern "sysv64" fn(u64) -> i32 =
@@ -1072,6 +1097,8 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
         // calls remove + frees. Probe failure is clean, not a crash.
     } else {
         crate::println!("virtio: probe dev={} OK", dev_id);
+        // Driver operational: let QEMU start the queues.
+        set_status(slot, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
         VRTDEVS.lock()[slot].probed = true;
     }
     Ok(())
