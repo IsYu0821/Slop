@@ -1297,7 +1297,8 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
 }
 unsafe fn might_resched_inner() {
     crate::console::write_bytes(b"MR\n");
-    crate::task::yield_now();
+    // DIAG-TMP: skip yield to test if fetch fault is in schedule path.
+    // crate::task::yield_now();
     crate::console::write_bytes(b"MRret\n");
 }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
@@ -2018,6 +2019,7 @@ pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(vdev: u64, fbi
 pub unsafe extern "sysv64" fn __kmem_cache_create_args(
     _name: *const u8, size: u32, _args: *const u8, _flags: u32,
 ) -> u64 {
+    crate::console::write_bytes(b"KCC\n");
     // Real minimal cache: 64B header with object_size@28 (u32, BTF-verified).
     // kmem_cache_alloc reads size@28 and kzallocs via kheap (multi-page OK).
     // No slab reuse yet (each alloc is fresh; destroy is no-op, leaks like

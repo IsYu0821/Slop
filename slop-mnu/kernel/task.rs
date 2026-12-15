@@ -494,7 +494,7 @@ extern "sysv64" fn kernel_thread_trampoline()->!{
   crate::arch::halt();
  }};
  unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}entry();finish_current(0)}
-pub fn yield_now(){crate::console::write_bytes(b"YLD\n");schedule(false)}
+pub fn yield_now(){crate::console::write_bytes(b"YLD\n");schedule(false);crate::console::write_bytes(b"YLD2\n");}
 /* Soft-lockup detector. A CPU that keeps running kernel code without a
    syscall entry or a reschedule for SOFTLOCKUP_TICKS timer ticks is wedged
    (no preemption point is reached); report the last syscall and the futex
@@ -1268,6 +1268,7 @@ fn skip_owned(s:&Scheduler,i:usize,owner:u32)->bool{
  true
 }
 fn schedule(blocked:bool){
+ crate::console::write_bytes(b"SCH\n");
  let cpu=cpu();if cpu<NCPU{LAST_PROGRESS[cpu].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed)}
  let mut sw_old:*mut u64=core::ptr::null_mut();
  let mut sw_new_rsp:u64=0;let mut sw_old_fpu:u64=0;let mut sw_new_fpu:u64=0;
