@@ -888,10 +888,12 @@ pub unsafe extern "sysv64" fn virtqueue_detach_unused_buf(vq: u64) -> u64 {
     tok
 }
 pub unsafe extern "sysv64" fn virtqueue_get_vring_size(vq: u64) -> u32 {
-    match vq_slot(vq) {
+    let r = match vq_slot(vq) {
         Some(i) => VQS.lock()[i].size as u32,
         None => 0,
-    }
+    };
+    crate::println!("get_vring_size vq={:#x} -> {}", vq, r);
+    r
 }
 pub unsafe extern "sysv64" fn virtqueue_enable_cb(vq: u64) -> bool {
     match vq_slot(vq) {

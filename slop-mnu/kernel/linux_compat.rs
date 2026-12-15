@@ -390,7 +390,16 @@ static JIFFIES: AtomicU64 = AtomicU64::new(0);
 pub fn jiffies_addr() -> u64 { &JIFFIES as *const _ as u64 }
 pub fn tick_jiffies() { JIFFIES.fetch_add(1, Ordering::Relaxed); }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn msleep(ms: u32) {
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn msleep(_ms: u32) {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym msleep_inner,
+    )
+}
+unsafe fn msleep_inner(ms: u32) {
     let t0 = JIFFIES.load(Ordering::Relaxed);
     while JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) < ms as u64 {
         core::hint::spin_loop();
@@ -1243,7 +1252,15 @@ pub fn indirect_thunk_rdx_addr() -> u64 { &INDIRECT_JMP_RDX as *const u8 as u64 
 /* Static-call trampoline for might_resched (voluntary preemption point);
    yield the CPU (real, safe to call from .ko sleep loops). */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __SCT__might_resched() { crate::task::yield_now(); }
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn __SCT__might_resched() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym might_resched_inner,
+    )
+}
+unsafe fn might_resched_inner() { crate::task::yield_now(); }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut u8 { crate::kheap::kmalloc(size) }
@@ -1608,9 +1625,35 @@ pub unsafe extern "sysv64" fn __wake_up(head: *mut u8, _mode: u32, _nr: i32, _ke
 }
 /* ---- scheduler: cooperative yield + jiffies sleep ---- */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn schedule() { crate::task::yield_now(); }
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn schedule() {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym schedule_inner,
+    )
+}
+unsafe fn schedule_inner() { crate::task::yield_now(); }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn schedule_timeout(timeout: i64) -> i64 {
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn schedule_timeout(_timeout: i64) -> i64 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym schedule_timeout_inner,
+    )
+}
+unsafe fn schedule_timeout_inner(timeout: i64) -> i64 {
     // HZ=1000, so jiffies == milliseconds. Poll virtqueue used rings for
     // advance (device response) in addition to timeout: lets driver waits
     // (capsets/EDID during probe) complete without IRQ/waitqueue backend.
@@ -1872,7 +1915,15 @@ pub static mut __SCK__tp_func_dma_fence_emit: [u64; 2] = [0; 2]; // static_call 
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __SCT__WARN_trap() {}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() { crate::task::yield_now(); }
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym preempt_schedule_inner,
+    )
+}
+unsafe fn preempt_schedule_inner() { crate::task::yield_now(); }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __SCT__tp_func_dma_fence_emit() {}
 #[unsafe(no_mangle)]
@@ -1922,9 +1973,19 @@ pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(vdev: u64, fbi
 /* ---- slab ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kmem_cache_create_args(
-    _name: *const u8, _size: u32, _args: *const u8, _flags: u32,
+    _name: *const u8, size: u32, _args: *const u8, _flags: u32,
 ) -> u64 {
-    0 // No named slab caches yet; kmalloc path covers load needs.
+    // Real minimal cache: 64B header with object_size@28 (u32, BTF-verified).
+    // kmem_cache_alloc reads size@28 and kzallocs via kheap (multi-page OK).
+    // No slab reuse yet (each alloc is fresh; destroy is no-op, leaks like
+    // never-released devm). Load path never releases.
+    if size == 0 { return 0; }
+    let c = crate::kheap::kzalloc(64);
+    if c.is_null() { return 0; }
+    unsafe {
+        core::ptr::write_unaligned((c.add(28)) as *mut u32, size);
+    }
+    c as u64
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
@@ -2365,7 +2426,21 @@ pub unsafe extern "sysv64" fn dma_fence_unwrap_next(_cursor: *mut u8) -> u64 {
     0 // leaf iteration ends immediately (see above)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_fence_wait_timeout(fence: *const u8, _intr: bool, timeout: i64) -> i64 {
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn dma_fence_wait_timeout(_fence: *const u8, _intr: bool, _timeout: i64) -> i64 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym dma_fence_wait_timeout_inner,
+    )
+}
+unsafe fn dma_fence_wait_timeout_inner(fence: *const u8, _intr: bool, timeout: i64) -> i64 {
     if fence_is_signaled(fence) { return timeout; }
     if timeout <= 0 { return 0; }
     let t0 = JIFFIES.load(Ordering::Relaxed);
