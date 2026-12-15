@@ -314,3 +314,19 @@ future virgl-capable environment.
   Current -19 is clean (no crash), guest PASS 33, finit/delete rc=0.
 - Next: binary trace 0xc1b->0xc3f with working debugger, or accept -19 as
   correct for headless no-3D QEMU (VIRGL/BLOB unavailable; 2D needs KMS).
+
+## Thunk verification + stable -19 (2026-12-15, evening)
+
+- Naked thunk_rax logs all indirect calls: find_vqs (0x80003730),
+  vt_get x2 (0x80015b7a, config reads work, GET printed), unknown
+  0x800134f7 (mid-vring_interrupt per .map? likely stale mapping;
+  no crash, returns cleanly). No other thunks.
+- vdev/config/ops verified correct in find_vqs (vdev==vgdev+8,
+  config==ops table, ops[0]==vt_get). Thunk targets valid.
+- Probe: find_vqs OK, IRQ OK, vbufs OK (kmem_cache real), might_resched x2
+  (no yield, returns cleanly), 2x config reads OK, 4th thunk OK,
+  then clean -19, guest PASS 33. No fetch faults (tail-call + no-yield
+  fixes hold across rebuilds).
+- -19 persists despite VIRGL/BLOB forcing, KMS stubs never called,
+  drm_dev_register never called, no alloc failures. Likely correct
+  refusal for headless no-3D QEMU (needs verification with virgl).
