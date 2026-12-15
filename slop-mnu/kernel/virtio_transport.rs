@@ -1093,46 +1093,9 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     crate::println!("virtio: probe fn at {:#x}", probe);
     let f: unsafe extern "sysv64" fn(u64) -> i32 =
         unsafe { core::mem::transmute(probe as usize) };
-    // DIAG-TMP: misalignment probe. Distro probe prologue keeps RSP%16,
-    // so it needs entry %16==0 (pre-call %16==8). Adjust conditionally
-    // (pre-asm RSP not guaranteed %16==0 for manual sequences).
-    // Revert after root-causing.
+    // DIAG-TMP: try normal call (trampolines now align all my callees).
     crate::linux_compat::rsp_mark(b"SPP");
-    let rc: i32 = unsafe {
-        let r: i32;
-        core::arch::asm!(
-            "sub rsp, 8",
-            "call {f}",
-            "add rsp, 8",
-            f = in(reg) probe as usize,
-            inlateout("rdi") vdev => _,
-            lateout("rax") r,
-            lateout("rcx") _,
-            lateout("rdx") _,
-            lateout("rsi") _,
-            lateout("r8") _,
-            lateout("r9") _,
-            lateout("r10") _,
-            lateout("r11") _,
-            lateout("xmm0") _,
-            lateout("xmm1") _,
-            lateout("xmm2") _,
-            lateout("xmm3") _,
-            lateout("xmm4") _,
-            lateout("xmm5") _,
-            lateout("xmm6") _,
-            lateout("xmm7") _,
-            lateout("xmm8") _,
-            lateout("xmm9") _,
-            lateout("xmm10") _,
-            lateout("xmm11") _,
-            lateout("xmm12") _,
-            lateout("xmm13") _,
-            lateout("xmm14") _,
-            lateout("xmm15") _,
-        );
-        r
-    };
+    let rc: i32 = unsafe { f(vdev) };
     if rc != 0 {
         crate::println!("virtio: probe dev={} rc={}", dev_id, rc);
         set_status(slot, 0x80); // FAILED
