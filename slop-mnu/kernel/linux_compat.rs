@@ -2028,6 +2028,7 @@ pub unsafe extern "sysv64" fn __kmem_cache_create_args(
     _name: *const u8, size: u32, _args: *const u8, _flags: u32,
 ) -> u64 {
     crate::console::write_bytes(b"KCC\n");
+    crate::println!("kmem_cache_create size={}", size);
     // Real minimal cache: 64B header with object_size@28 (u32, BTF-verified).
     // kmem_cache_alloc reads size@28 and kzallocs via kheap (multi-page OK).
     // No slab reuse yet (each alloc is fresh; destroy is no-op, leaks like
@@ -2049,6 +2050,7 @@ pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: u32) -> *mut u8 {
+    crate::console::write_bytes(b"KCA\n");
     // Real size via kmem_cache.object_size@28(u32, BTF-verified). Slop-owned
     // zeroed caches (kmalloc_caches[]) and oversize objects fail NULL.
     if cache.is_null() {
