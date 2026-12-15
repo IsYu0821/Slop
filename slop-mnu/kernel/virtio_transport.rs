@@ -1017,8 +1017,9 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     crate::linux_compat::rsp_mark(b"SPb");
     crate::console::write_bytes(b"B0\n");
     // DIAG-TMP: print function addresses to compute ASLR slide for fault mapping.
-    crate::println!("addrs printk={:#x} find_vqs={:#x} bind={:#x}",
-        crate::linux_compat::printk as usize, vt_find_vqs_tramp as usize, bind_device as usize);
+    crate::println!("addrs printk={:#x} find_vqs={:#x} bind={:#x} hcp={:#x}",
+        crate::linux_compat::printk as usize, vt_find_vqs_tramp as usize, bind_device as usize,
+        crate::task::has_current_process as usize);
     let caps = find_caps(bdf).ok_or("no modern caps")?;
     crate::console::write_bytes(b"B1\n");
     let common_va = map_bar_base(bdf, caps.common_bar);
