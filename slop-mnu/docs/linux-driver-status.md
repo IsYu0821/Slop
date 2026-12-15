@@ -279,3 +279,22 @@ unavailable/broken here) causing capability-based refusal. Next: binary
 trace init 0xc78..0xc3f region (mov-only? verify no hidden branch) or
 accept -19 as correct for headless 2D-less QEMU and focus on GEM/KMS for
 future virgl-capable environment.
+
+## -19 root cause narrowing (2026-12-15, continued)
+
+- KMS inits (drm_crtc/encoder/connector_init) are NOT called during probe
+  (no STUB19 prints; drm_err19_4 macro instrumented). So -19 precedes KMS.
+- drm_mode_config_init returns 0 (real minimal init, BTF-verified layout).
+  No effect on -19 (still -19), so not the blocker (or not reached?).
+- Thunk calls logged: only find_vqs via thunk (0x80003730). No config-read
+  thunk (0xc3f) ever runs => init bails before first config read, OR
+  jumps over it (no branches found in disasm 0xc1b-0xc3f, straight movs).
+- might_resched x2 both return cleanly (no yield since workaround).
+  After 2nd MRret, no my-function calls, no KICK/config/devm/sg, clean -19.
+- Conclusion: -19 comes from pure driver-internal check after 2nd might_resched
+  and before 0xc3f thunk, with no Slop calls in between (impossible per disasm
+  unless branch was missed, or fault-free early bail via r12 (initial -19
+  never overwritten => init never reaches code that sets r12=0? But alloc_vbufs
+  should set r12... unless alloc_vbufs not reached? But KCC (kmem_cache) ran,
+  indicating alloc_vbufs started. Contradiction unresolved; needs binary trace
+  with working debugger).
