@@ -630,6 +630,7 @@ unsafe extern "sysv64" fn vt_del_vqs(vdev: u64) {
     }
 }
 pub unsafe extern "sysv64" fn vring_interrupt(_irq: i32, dev_id: u64) -> i32 {
+    crate::console::write_bytes(b"VIRQ\n");
     let slot = dev_id as usize;
     if slot >= MAX_VRTDEVS { return 0; }
     let (isr_va, used) = {
@@ -717,6 +718,7 @@ fn sg_dma_addr(sg: u64) -> (u64, u32) {
 pub unsafe extern "sysv64" fn virtqueue_add_sgs(
     vq: u64, sgs: *const u64, out_num: u32, in_num: u32, data: u64, _gfp: u32,
 ) -> i32 {
+    crate::console::write_bytes(b"ADDSGS\n");
     let total = (out_num + in_num) as usize;
     if vq == 0 || sgs.is_null() || total == 0 || total > 64 { return -22; }
     let i = match vq_slot(vq) { Some(i) => i, None => return -19 };
