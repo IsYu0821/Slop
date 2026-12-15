@@ -1960,9 +1960,8 @@ pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) ->
     // No devres tracking yet (leaks at device release, like an
     // never-released device); load path never releases. Documented.
     let p = crate::kheap::kmalloc(size);
-    if size > 4096 {
-        crate::println!("drmm_kmalloc large size={} -> {:#x}", size, p as u64);
-    }
+    // DIAG-TMP: trace all (vbufs alloc?).
+    crate::println!("drmm_kmalloc size={} -> {:#x}", size, p as u64);
     p
 }
 #[unsafe(no_mangle)]
@@ -2011,7 +2010,12 @@ pub unsafe extern "sysv64" fn fput(_file: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn flush_work(_work: u64) -> bool { false }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn queue_work_on(_cpu: i32, _wq: u64, _work: u64) -> bool { false }
+pub unsafe extern "sysv64" fn queue_work_on(_cpu: i32, _wq: u64, _work: u64) -> bool {
+    // DIAG-TMP: return true to test if -12 comes from workqueue fail.
+    // Proper: execute work synchronously or queue for worker thread.
+    crate::println!("queue_work_on called (returning true)");
+    true
+}
 pub static mut system_percpu_wq: u64 = 0; // NULL: no workqueue backend yet
 /* ---- scatter-gather (real: sg_table/sg layouts BTF-verified) ---- */
 #[unsafe(no_mangle)]
@@ -2794,7 +2798,20 @@ pub unsafe extern "sysv64" fn __drm_dev_dbg(_desc: u64, _dev: u64, _fmt: *const 
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __drm_err(_fmt: *const u8) {
-    crate::println!("module: drm error (format rendering is phase-2)");
+    // DIAG-TMP: print format string to identify the error.
+    if !_fmt.is_null() {
+        let mut len = 0usize;
+        while len < 200 {
+            if unsafe { core::ptr::read_volatile(_fmt.add(len)) } == 0 { break; }
+            len += 1;
+        }
+        let s = unsafe { core::slice::from_raw_parts(_fmt, len) };
+        crate::console::write_bytes(b"DRMERR:");
+        crate::console::write_bytes(s);
+        crate::console::write_bytes(b"\n");
+    } else {
+        crate::println!("module: drm error (null fmt)");
+    }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __drm_printfn_seq_file(p: *mut u8, vaf: *const u8) {
