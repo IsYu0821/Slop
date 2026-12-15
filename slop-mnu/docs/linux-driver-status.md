@@ -155,3 +155,35 @@ limits. Slop does NOT claim general `.ko` compatibility.
   - Next: place ivshmem on a q35 root port, verify BAR0 tracks the
     memdev size, then implement the Slop driver-core + userspace
     mmap and finally a normal-kbuild Linux consumer `.ko`.
+
+## virtio-gpu runtime bring-up (batch4-17, 2026-12-15)
+
+Distro virtio-gpu.ko (277 undef, batch1-3 resolved all) now loads and
+probes with real execution (no longer clean-fails at link).
+
+- Slop-native virtio bus + modern transport (config/vring/IRQ stubs).
+- PCI 64-bit BAR lo==0 fix (QEMU 0x7000000000).
+- GS per-CPU compat: loader biases GS-prefixed PC32 relocs
+  (__ref_stack_chk_guard, __preempt_count, cpu_number) to Slop
+  PerCpuData fields (linux_canary, linux_preempt, cpu_index).
+  Fixes stack-guard #PF.
+- RSP-align naked trampolines for driver-called vectorized fns
+  (printk, dma_resv_*, vt_find_vqs, schedule/timeout, msleep, etc.).
+  Fixes movaps #GP from driver net-0 prologues (probe/init bodies
+  keep entry alignment; standard entry misaligns their calls).
+- Misaligned-call workaround for probe entry (DIAG-TMP, needs proper fix).
+- kheap multi-page (contiguous frames) for 68KB vgdev; sg_alloc/kcalloc
+  multi-page; kmem_cache_create returns real cache (fixes vbufs -12).
+- vdev.features from HW; FEATURES_OK/DRIVER_OK set; status readback 0xf.
+- find_vqs OK (2 queues, IRQ registered); used never advances (USED=0,
+  KICK=0: driver bails before sending commands).
+- vbufs alloc fixed (was -12 "failed to alloc vbufs" from NULL cache).
+
+Status: finit rc=0, probe runs substantial init, delete rc=0, guest PASS 33
+when IRQ blocked (-22 clean). With IRQ allowed: fetch #PF at
+0x8004a0xx (unmapped, mid-instruction per .o disasm => control-flow
+corruption, not a valid call site). No KICK/ADDSGS/config/devm/sg before
+fault; no OOM/zero-size/large alloc failures. has_current_process runs
+fine (not the fault site despite .map proximity; stub test unchanged).
+Next: identify bad jump (likely uninitialized func ptr or corrupted return;
+GDB memory access fails under KVM, need TCG or static trace).
