@@ -284,6 +284,17 @@ unsafe extern "sysv64" fn vt_get(vdev: u64, offset: u64, buf: *mut u8, len: u32)
     let slot = match vdev_slot(vdev) { Some(s) => s, None => return 0 };
     let va = VRTDEVS.lock()[slot].device_va + offset;
     if buf.is_null() { return 0; }
+    // DIAG-TMP: trace config reads (num_scanouts etc.).
+    if len <= 4 {
+        let v = unsafe {
+            match len {
+                1 => core::ptr::read_volatile(va as *const u8) as u64,
+                2 => core::ptr::read_volatile(va as *const u16) as u64,
+                _ => core::ptr::read_volatile(va as *const u32) as u64,
+            }
+        };
+        crate::println!("virtio: cfg read off={:#x} len={} -> {:#x}", offset, len, v);
+    }
     unsafe {
         match len {
             1 => core::ptr::write(buf, core::ptr::read_volatile(va as *const u8)),

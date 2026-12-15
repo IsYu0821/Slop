@@ -1933,9 +1933,15 @@ pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
 pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: u32) -> *mut u8 {
     // Real size via kmem_cache.object_size@28(u32, BTF-verified). Slop-owned
     // zeroed caches (kmalloc_caches[]) and oversize objects fail NULL.
-    if cache.is_null() { return core::ptr::null_mut(); }
+    if cache.is_null() {
+        crate::println!("kmem_cache_alloc NULL cache");
+        return core::ptr::null_mut();
+    }
     let sz = unsafe { core::ptr::read_unaligned(cache.add(28) as *const u32) } as usize;
-    if sz == 0 || sz > crate::kheap::MAX_KMALLOC { return core::ptr::null_mut(); }
+    if sz == 0 || sz > crate::kheap::MAX_KMALLOC {
+        crate::println!("kmem_cache_alloc bad sz={} (use kheap multi-page instead)", sz);
+        // Fall through to kheap (supports multi-page now).
+    }
     crate::kheap::kzalloc(sz)
 }
 #[unsafe(no_mangle)]
