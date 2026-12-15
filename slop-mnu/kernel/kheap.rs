@@ -25,7 +25,10 @@ pub const GFP_DMA32: u32 = 0;
 
 /* Allocate `size` bytes, page-granular. Returns null on OOM or oversize. */
 pub fn kmalloc(size: usize) -> *mut u8 {
-    if size == 0 { return core::ptr::null_mut(); }
+    if size == 0 {
+        crate::println!("kheap: zero-size alloc");
+        return core::ptr::null_mut();
+    }
     if size <= MAX_KMALLOC {
         match alloc_frame() {
             Some(pa) => {

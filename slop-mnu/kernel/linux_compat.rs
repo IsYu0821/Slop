@@ -350,7 +350,13 @@ pub unsafe extern "sysv64" fn kmalloc(size: usize, _gfp: u32) -> *mut u8 { crate
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kzalloc(size: usize, _gfp: u32) -> *mut u8 { crate::kheap::kzalloc(size) }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kcalloc(n: usize, size: usize, _gfp: u32) -> *mut u8 { crate::kheap::kcalloc(n, size) }
+pub unsafe extern "sysv64" fn kcalloc(n: usize, size: usize, _gfp: u32) -> *mut u8 {
+    let total = n.saturating_mul(size);
+    if total > 4096 {
+        crate::println!("kcalloc large n={} size={} total={}", n, size, total);
+    }
+    crate::kheap::kcalloc(n, size)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kmemdup(src: *const u8, len: usize, _gfp: u32) -> *mut u8 { crate::kheap::kmemdup(src, len) }
 #[unsafe(no_mangle)]

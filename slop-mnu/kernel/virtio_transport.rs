@@ -517,6 +517,10 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
         let notify = VRTDEVS.lock()[slot].notify_va + notify_off * mult;
         crate::println!("virtio: q{} notify_va={:#x} off={} mult={} -> {:#x}", i, VRTDEVS.lock()[slot].notify_va, notify_off, mult, notify);
         write_common16(slot, 28, 1); // queue_enable
+        // Verify MMIO stuck (detects wrong BAR mapping).
+        let rb_desc = read_common64(slot, 32);
+        let rb_en = read_common16(slot, 28);
+        crate::println!("virtio: q{} verify desc={:#x} en={}", i, rb_desc, rb_en);
         // Opaque driver handle + Slop VQ entry.
         let h = crate::kheap::kzalloc(64);
         if h.is_null() {
@@ -791,6 +795,7 @@ pub unsafe extern "sysv64" fn virtqueue_kick_prepare(vq: u64) -> bool {
     }
 }
 pub unsafe extern "sysv64" fn virtqueue_notify(vq: u64) -> bool {
+    crate::console::write_bytes(b"KICK\n");
     match vq_slot(vq) {
         Some(i) => {
             let t = VQS.lock();
