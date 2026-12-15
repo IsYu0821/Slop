@@ -2906,6 +2906,7 @@ pub unsafe extern "sysv64" fn drm_dev_put(dev: u64) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drm_dev_register(dev: u64, _flags: u64) -> i32 {
+    crate::println!("drm_dev_register {:#x}", dev);
     if let Some(i) = drm_find(dev) {
         DRMDEVS.lock()[i].flags |= DRM_FLAG_REGISTERED;
         return 0;
