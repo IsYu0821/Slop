@@ -99,6 +99,8 @@ const NO_VQ: Vq = Vq {
 };
 static VQS: crate::sync::SpinLock<[Vq; MAX_VQS]> =
     crate::sync::SpinLock::new([NO_VQ; MAX_VQS]);
+// DIAG-TMP: vgdev base stash (for post-find_vqs dump to diagnose fetch fault).
+pub static mut VGDEV_DBG: u64 = 0;
 
 fn bdf_of(slot: usize) -> Bdf {
     let t = VRTDEVS.lock();
@@ -231,6 +233,7 @@ fn fabricate_vdev(bdf: Bdf, dev_id: u16, driver: u64) -> Option<(u64, usize)> {
 
     let vdev = crate::kheap::kzalloc(904) as u64;
     if vdev == 0 { return None; }
+    crate::println!("fabricate vdev={:#x}", vdev);
     let dev_struct = vdev + 16; // embedded struct device
     let parent = crate::kheap::kzalloc(808) as u64;
     if parent == 0 {
@@ -281,6 +284,7 @@ fn get_features_hw(slot: usize) -> u64 {
     lo | (hi << 32)
 }
 unsafe extern "sysv64" fn vt_get(vdev: u64, offset: u64, buf: *mut u8, len: u32) -> u32 {
+    crate::console::write_bytes(b"GET\n");
     let slot = match vdev_slot(vdev) { Some(s) => s, None => return 0 };
     let va = VRTDEVS.lock()[slot].device_va + offset;
     if buf.is_null() { return 0; }
@@ -340,6 +344,7 @@ unsafe extern "sysv64" fn vt_set(vdev: u64, offset: u64, buf: *const u8, len: u3
     len
 }
 unsafe extern "sysv64" fn vt_get_status(vdev: u64) -> u8 {
+    crate::console::write_bytes(b"GST\n");
     match vdev_slot(vdev) {
         Some(s) => status_of(s),
         None => 0,
@@ -498,6 +503,11 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
 ) -> i32 {
     crate::console::write_bytes(b"VQ\n");
     unsafe {
+        let cfg = core::ptr::read_unaligned((vdev as *const u64).add(104));
+        let f0 = core::ptr::read_unaligned(cfg as *const u64);
+        crate::println!("vdev={:#x} config={:#x} ops0={:#x} vt_get={:#x} ops={:#x}", vdev, cfg, f0, vt_get as usize, core::ptr::addr_of!(VIRTIO_CONFIG_OPS) as u64);
+    }
+    unsafe {
         let caller = core::ptr::read_volatile(&raw const VT_CALLER);
         crate::println!("vt_find_vqs called from {:#x}", caller);
         // DIAG-TMP: dump caller bytes (call site + what follows in init).
@@ -630,6 +640,17 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
         }
         VRTDEVS.lock()[slot].irq_vec = v;
         VRTDEVS.lock()[slot].pdev = mem as u64;
+    }
+    // DIAG-TMP: dump vgdev[0..64] to see vgdev+8 (used by init post-find_vqs).
+    unsafe {
+        let vg = core::ptr::read_volatile(&raw const VGDEV_DBG);
+        if vg != 0 {
+            let mut buf = [0u64; 8];
+            for i in 0..8 {
+                buf[i] = core::ptr::read_volatile((vg as *const u64).add(i));
+            }
+            crate::println!("vgdev {:#x}: {:#x?}", vg, buf);
+        }
     }
     0
 }

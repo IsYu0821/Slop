@@ -1263,7 +1263,10 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
         inner = sym might_resched_inner,
     )
 }
-unsafe fn might_resched_inner() { crate::task::yield_now(); }
+unsafe fn might_resched_inner() {
+    crate::console::write_bytes(b"MR\n");
+    crate::task::yield_now();
+}
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut u8 { crate::kheap::kmalloc(size) }
@@ -2030,6 +2033,10 @@ pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) ->
     let p = crate::kheap::kmalloc(size);
     // DIAG-TMP: trace all (vbufs alloc?).
     crate::println!("drmm_kmalloc size={} -> {:#x}", size, p as u64);
+    // DIAG-TMP: stash vgdev (68KB) base for post-find_vqs dump.
+    if size == 67528 {
+        unsafe { crate::virtio_transport::VGDEV_DBG = p as u64; }
+    }
     p
 }
 #[unsafe(no_mangle)]
