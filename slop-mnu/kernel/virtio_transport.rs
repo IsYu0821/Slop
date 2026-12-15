@@ -1000,6 +1000,7 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     let cur = Cam.read32(bdf, 4) as u16;
     Cam.write32(bdf, 4, (cur | 0x6) as u32);
     crate::console::write_bytes(b"B2\n");
+    crate::println!("virtio: bars common={} notify={} isr={} dev={} cmn_va={:#x} ntf_va={:#x}", caps.common_bar, caps.notify_bar, caps.isr_bar, caps.device_bar, common_va, notify_va);
     let (vdev, _) = fabricate_vdev(bdf, dev_id, driver).ok_or("vdev alloc")?;
     crate::console::write_bytes(b"B3\n");
     let slot = {
