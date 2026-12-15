@@ -204,3 +204,19 @@ no my-function calls before fault). Suspect bad indirect call/return
 classic stack smash). GDB memory access fails under KVM (need TCG
 or static trace). Next: identify jump site via binary trace or
 disable-and-bisect init phases.
+
+## Fetch fault follow-up (2026-12-15)
+
+- has_current_process runs fine 3578x (hot path, usercopy/idt); stub test
+  unchanged fault addr, so NOT the fault site (.map proximity misleading).
+- Trampolines verified correct (align math + restore); schedule movaps gone.
+- No STO/SCHED/VIRQ/KICK/ADDSGS before fault (no waits/yields/IRQs/cmds).
+- USED=0, KICK=0 persist (driver bails before sending; no QEMU response needed).
+- Fault 0x8004axxx stable across rebuilds (mid-instruction per .o => control
+  corruption, not valid call). IRQ block avoids it (clean -22), so fault is
+  post-IRQ-registration init code (pure driver-internal, no my-calls).
+- GDB memory access fails under KVM (cannot inspect; need TCG or static trace).
+- INDIRECT thunks are plain jmp (in .rdata, but direct map has no NX so OK).
+- Stack canary intact (no __stack_chk_fail), so not classic stack smash.
+- Next: static trace init post-find_vqs (find indirect call sites), or
+  TCG+GDB with working memory access.
