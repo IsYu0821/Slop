@@ -1298,6 +1298,7 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
 unsafe fn might_resched_inner() {
     crate::console::write_bytes(b"MR\n");
     crate::task::yield_now();
+    crate::console::write_bytes(b"MRret\n");
 }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
