@@ -471,12 +471,16 @@ fn vq_slot(vq: u64) -> Option<usize> {
     let t = VQS.lock();
     t.iter().position(|e| e.used && e.vq == vq)
 }
+static mut VT_CALLER: u64 = 0;
 #[unsafe(naked)]
 unsafe extern "sysv64" fn vt_find_vqs_tramp(
     _vdev: u64, _nvqs: u32, _vqs_out: *mut u64, _cbs: *const u64, _names: *const u64,
     _ctx: u64, _desc: u64,
 ) -> i32 {
     core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "lea rcx, [rip + {caller}]",
+        "mov [rcx], rax",
         "push rbx",
         "mov rbx, rsp",
         "and rsp, -16",
@@ -485,6 +489,7 @@ unsafe extern "sysv64" fn vt_find_vqs_tramp(
         "pop rbx",
         "ret",
         inner = sym vt_find_vqs_inner,
+        caller = sym VT_CALLER,
     )
 }
 unsafe extern "sysv64" fn vt_find_vqs_inner(
@@ -492,6 +497,16 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
     _ctx: u64, _desc: u64,
 ) -> i32 {
     crate::console::write_bytes(b"VQ\n");
+    unsafe {
+        let caller = core::ptr::read_volatile(&raw const VT_CALLER);
+        crate::println!("vt_find_vqs called from {:#x}", caller);
+        // DIAG-TMP: dump caller bytes (call site + what follows in init).
+        let mut buf = [0u8; 128];
+        for i in 0..128 {
+            buf[i] = core::ptr::read_volatile((caller.wrapping_sub(10).wrapping_add(i as u64)) as *const u8);
+        }
+        crate::println!("caller bytes: {:02x?}", buf);
+    }
     let slot = match vdev_slot(vdev) { Some(s) => s, None => return -22 };
     if nvqs == 0 || nvqs > 8 || vqs_out.is_null() { return -22; }
     for i in 0..nvqs as usize {

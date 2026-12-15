@@ -829,7 +829,7 @@ pub unsafe extern "sysv64" fn request_threaded_irq(irq: u32, handler: u64, threa
 fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
     if irq >= 256 || handler == 0 { return -22; }
     let ret_addr: u64;
-    unsafe { core::arch::asm!("mov {}, [rsp]", out(reg) ret_addr, options(nostack, preserves_flags, readonly)); }
+    unsafe { core::arch::asm!("mov {}, [rsp]", out(reg)ret_addr, options(nostack, preserves_flags, readonly)); }
     crate::println!("linux_request_irq irq={} handler={:#x} flags={:#x} from={:#x}", irq, handler, flags, ret_addr);
     let mut nm = [0u8; 32];
     if !name.is_null() {
@@ -862,6 +862,7 @@ fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id
         }
         return r;
     }
+    crate::println!("linux_request_irq irq={} OK", irq);
     0
 }
 #[unsafe(no_mangle)]
