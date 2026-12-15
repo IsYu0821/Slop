@@ -421,7 +421,7 @@ pub fn init_config_ops() {
             VIRTIO_CONFIG_OPS[3] = vt_get_status as usize as u64;
             VIRTIO_CONFIG_OPS[4] = vt_set_status as usize as u64;
             VIRTIO_CONFIG_OPS[5] = vt_reset as usize as u64;
-            VIRTIO_CONFIG_OPS[6] = vt_find_vqs as usize as u64;
+            VIRTIO_CONFIG_OPS[6] = vt_find_vqs_tramp as usize as u64;
             VIRTIO_CONFIG_OPS[7] = vt_del_vqs as usize as u64;
             VIRTIO_CONFIG_OPS[9] = vt_get_features as usize as u64;
             VIRTIO_CONFIG_OPS[11] = vt_finalize_features as usize as u64;
@@ -435,7 +435,23 @@ fn vq_slot(vq: u64) -> Option<usize> {
     let t = VQS.lock();
     t.iter().position(|e| e.used && e.vq == vq)
 }
-unsafe extern "sysv64" fn vt_find_vqs(
+#[unsafe(naked)]
+unsafe extern "sysv64" fn vt_find_vqs_tramp(
+    _vdev: u64, _nvqs: u32, _vqs_out: *mut u64, _cbs: *const u64, _names: *const u64,
+    _ctx: u64, _desc: u64,
+) -> i32 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym vt_find_vqs_inner,
+    )
+}
+unsafe extern "sysv64" fn vt_find_vqs_inner(
     vdev: u64, nvqs: u32, vqs_out: *mut u64, cbs: *const u64, names: *const u64,
     _ctx: u64, _desc: u64,
 ) -> i32 {
@@ -457,7 +473,10 @@ unsafe extern "sysv64" fn vt_find_vqs(
         let total = (used_off + 8 + 8 * size as u64) as usize;
         let (va, pa) = match crate::dma::alloc_coherent(total) {
             Some(x) => x,
-            None => return -12,
+            None => {
+                crate::println!("virtio: vring alloc fail q={} max={} total={}", i, max, total);
+                return -12;
+            }
         };
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, total) };
         let desc_va = va;
@@ -539,6 +558,7 @@ unsafe extern "sysv64" fn vt_find_vqs(
             crate::println!("virtio: no IRQ vector ({})", r);
             return r;
         }
+        crate::println!("virtio: find_vqs OK nvqs={}", nvqs);
         let v = unsafe { crate::linux_compat::pci_irq_vector(pd, 0) } as u8;
         let nm = b"virtio-slop\0";
         let rc = unsafe {
@@ -970,6 +990,12 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
             None => return Err("no device slots"),
         }
     };
+    // Upstream core populates vdev->features before probe (driver reads it
+    // directly). Offer real HW features so VERSION_1 etc. are visible.
+    unsafe {
+        let hw = get_features_hw(slot);
+        core::ptr::write_unaligned((vdev as *mut u64).add(109), hw);
+    }
     // Reset + ACK + DRIVER.
     set_status(slot, 0);
     set_status(slot, ST_ACK | ST_DRIVER);
@@ -978,8 +1004,10 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     let f: unsafe extern "sysv64" fn(u64) -> i32 =
         unsafe { core::mem::transmute(probe as usize) };
     // DIAG-TMP: misalignment probe. Distro probe prologue keeps RSP%16,
-    // so call it with pre-call RSP%16==8 (entry %16==0) to keep its
-    // downstream calls aligned. Revert after root-causing.
+    // so it needs entry %16==0 (pre-call %16==8). Adjust conditionally
+    // (pre-asm RSP not guaranteed %16==0 for manual sequences).
+    // Revert after root-causing.
+    crate::linux_compat::rsp_mark(b"SPP");
     let rc: i32 = unsafe {
         let r: i32;
         core::arch::asm!(
@@ -987,7 +1015,7 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
             "call {f}",
             "add rsp, 8",
             f = in(reg) probe as usize,
-            in("rdi") vdev,
+            inlateout("rdi") vdev => _,
             lateout("rax") r,
             lateout("rcx") _,
             lateout("rdx") _,

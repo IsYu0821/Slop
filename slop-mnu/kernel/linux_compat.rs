@@ -310,8 +310,25 @@ pub fn rsp_mark(tag: &[u8; 3]) {
     crate::console::write_bytes(&b[..21]);
 }
 
+/* Distro .ko (net-0 prologues) may call with RSP%16==0. This naked
+   trampoline force-aligns RSP to 16 before calling the real impl, so
+   vectorized spills (movaps) never fault. Stack args beyond regs are
+   not forwarded (driver printks use <=6 args; 7th+ would be garbage). */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn printk(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn printk(_fmt: *const u8, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym printk_inner,
+    )
+}
+unsafe fn printk_inner(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
     crate::console::write_bytes(b"PK\n");
     rsp_mark(b"SPp");
     let mut out = [0u8; 512];
@@ -1748,6 +1765,7 @@ pub unsafe extern "sysv64" fn __dma_sync_sg_for_device(
 pub unsafe extern "sysv64" fn __devm_request_region(
     _dev: u64, _parent: u64, start: u64, len: u64, name: *const u8,
 ) -> u64 {
+    crate::println!("devm_request_region start={:#x} len={:#x}", start, len);
     // Real reservation record (struct resource 64B, BTF-verified:
     // start@0 end@8 name@16). Overlap refuses NULL; devm lifetime ==
     // driver lifetime (freed at remove/unload — tracked for that).
@@ -1812,8 +1830,9 @@ pub unsafe extern "sysv64" fn dma_max_mapping_size(_dev: u64) -> usize {
     rsp_mark(b"SPm");
     crate::console::write_bytes(b"MM\n");
     // Slop imposes no IOMMU segment cap at this layer; real limits surface
-    // at allocation time. usize::MAX = "no Slop-side limit".
-    usize::MAX
+    // at allocation time. Avoid usize::MAX: distro drivers test low32 for
+    // -1/0 as error sentinels (virtio-gpu probe bails on both).
+    usize::MAX - 1
 }
 /* ---- CPU / platform data + query stubs ---- */
 pub static mut __cpu_online_mask: [u64; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1911,7 +1930,11 @@ pub unsafe extern "sysv64" fn kmem_cache_free(_s: u64, obj: *mut u8) {
 pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) -> *mut u8 {
     // No devres tracking yet (leaks at device release, like an
     // never-released device); load path never releases. Documented.
-    crate::kheap::kmalloc(size)
+    let p = crate::kheap::kmalloc(size);
+    if size > 4096 {
+        crate::println!("drmm_kmalloc large size={} -> {:#x}", size, p as u64);
+    }
+    p
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drmm_kfree(_dev: u64, ptr: *mut u8) { crate::kheap::kfree(ptr); }
@@ -1969,7 +1992,7 @@ pub unsafe extern "sysv64" fn sg_alloc_table(table: *mut u8, nents: u32, _gfp: u
     if table.is_null() || nents == 0 { return -22; }
     let bytes = (nents as usize).checked_mul(32);
     let sgl = match bytes {
-        Some(b) if b <= crate::kheap::MAX_KMALLOC => crate::kheap::kcalloc(1, b),
+        Some(b) if b != 0 => crate::kheap::kcalloc(1, b),
         _ => core::ptr::null_mut(),
     };
     if sgl.is_null() { return -12; }
@@ -2401,7 +2424,21 @@ pub unsafe extern "sysv64" fn dma_resv_add_fence(obj: u64, fence: *mut u8, usage
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_resv_test_signaled(obj: u64, usage: u32) -> bool {
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn dma_resv_test_signaled(_obj: u64, _usage: u32) -> bool {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym dma_resv_test_signaled_inner,
+    )
+}
+unsafe fn dma_resv_test_signaled_inner(obj: u64, usage: u32) -> bool {
+    crate::console::write_bytes(b"RS\n");
     if obj == 0 { return true; }
     match resv_idx(obj) {
         Some(i) => {
@@ -2412,7 +2449,22 @@ pub unsafe extern "sysv64" fn dma_resv_test_signaled(obj: u64, usage: u32) -> bo
     }
 }
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 pub unsafe extern "sysv64" fn dma_resv_wait_timeout(
+    _obj: u64, _usage: u32, _intr: bool, _timeout: i64,
+) -> i64 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym dma_resv_wait_timeout_inner,
+    )
+}
+unsafe fn dma_resv_wait_timeout_inner(
     obj: u64, usage: u32, _intr: bool, timeout: i64,
 ) -> i64 {
     if obj == 0 { return timeout; }
