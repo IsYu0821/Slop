@@ -505,7 +505,7 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
     unsafe {
         let cfg = core::ptr::read_unaligned((vdev as *const u64).add(104));
         let f0 = core::ptr::read_unaligned(cfg as *const u64);
-        crate::println!("vdev={:#x} config={:#x} ops0={:#x} vt_get={:#x} ops={:#x}", vdev, cfg, f0, vt_get as usize, core::ptr::addr_of!(VIRTIO_CONFIG_OPS) as u64);
+        crate::println!("vdev={:#x} config={:#x} ops0={:#x} vt_get={:#x} ops={:#x} del_vqs={:#x}", vdev, cfg, f0, vt_get as usize, core::ptr::addr_of!(VIRTIO_CONFIG_OPS) as u64, vt_del_vqs as usize);
     }
     unsafe {
         let caller = core::ptr::read_volatile(&raw const VT_CALLER);
