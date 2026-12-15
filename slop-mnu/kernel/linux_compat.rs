@@ -355,6 +355,10 @@ pub unsafe extern "sysv64" fn kcalloc(n: usize, size: usize, _gfp: u32) -> *mut 
     if total > 4096 {
         crate::println!("kcalloc large n={} size={} total={}", n, size, total);
     }
+    match n.checked_mul(size) {
+        Some(_) => {},
+        None => crate::println!("kcalloc OVERFLOW n={} size={}", n, size),
+    }
     crate::kheap::kcalloc(n, size)
 }
 #[unsafe(no_mangle)]
@@ -813,6 +817,7 @@ pub unsafe extern "sysv64" fn request_threaded_irq(irq: u32, handler: u64, threa
 }
 fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
     if irq >= 256 || handler == 0 { return -22; }
+    crate::println!("linux_request_irq irq={} handler={:#x} flags={:#x}", irq, handler, flags);
     let mut nm = [0u8; 32];
     if !name.is_null() {
         for i in 0..31 {
