@@ -1039,6 +1039,9 @@ fn bind_device(bdf: Bdf, dev_id: u16, driver: u64) -> Result<(), &'static str> {
     unsafe {
         let hw = get_features_hw(slot);
         core::ptr::write_unaligned((vdev as *mut u64).add(109), hw);
+        // DIAG-TMP: read device config (num_scanouts@8) to verify QEMU setup.
+        let nscan = core::ptr::read_volatile((device_va + 8) as *const u32);
+        crate::println!("virtio: device config num_scanouts={}", nscan);
     }
     // Reset + ACK + DRIVER.
     set_status(slot, 0);

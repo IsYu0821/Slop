@@ -352,6 +352,8 @@ pub unsafe extern "sysv64" fn kzalloc(size: usize, _gfp: u32) -> *mut u8 { crate
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kcalloc(n: usize, size: usize, _gfp: u32) -> *mut u8 {
     let total = n.saturating_mul(size);
+    // DIAG-TMP: trace all (to distinguish alloc-fail vs check-fail after VQ).
+    crate::println!("kcalloc n={} size={}", n, size);
     if total > 4096 {
         crate::println!("kcalloc large n={} size={} total={}", n, size, total);
     }
@@ -1913,7 +1915,9 @@ pub unsafe extern "sysv64" fn aperture_remove_conflicting_pci_devices(
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(vdev: u64, fbit: u32) -> bool {
     // Real: test the negotiated vdev->features (set at finalize).
-    crate::virtio_transport::check_offered(vdev, fbit)
+    let r = crate::virtio_transport::check_offered(vdev, fbit);
+    crate::println!("check_feature bit={} -> {}", fbit, r as u8);
+    r
 }
 /* ---- slab ---- */
 #[unsafe(no_mangle)]
