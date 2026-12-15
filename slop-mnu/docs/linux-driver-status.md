@@ -187,3 +187,20 @@ fault; no OOM/zero-size/large alloc failures. has_current_process runs
 fine (not the fault site despite .map proximity; stub test unchanged).
 Next: identify bad jump (likely uninitialized func ptr or corrupted return;
 GDB memory access fails under KVM, need TCG or static trace).
+
+## Fetch #PF at 0x8004axxx (current blocker, 2026-12-15)
+
+After vbufs fix (kmem_cache real), init proceeds past vbufs alloc,
+find_vqs OK (2 queues), IRQ 88 registered, then fetch #PF at
+0x8004a0xx (unmapped, mid-instruction per .o disasm => control-flow
+corruption, not a valid call site). No KICK/ADDSGS/config/devm/sg;
+no OOM/zero-size/large alloc failures; no STO/SCHED/VIRQ (no waits/
+yields/IRQs). has_current_process runs fine 3578x (not the fault site
+despite .map proximity; stub test unchanged). Trampolines verified
+correct (align math + restore). IRQ block avoids fault (clean -22),
+so fault is post-IRQ-registration init code (pure driver-internal,
+no my-function calls before fault). Suspect bad indirect call/return
+(uninitialized func ptr or corrupted stack; canary intact so not
+classic stack smash). GDB memory access fails under KVM (need TCG
+or static trace). Next: identify jump site via binary trace or
+disable-and-bisect init phases.
