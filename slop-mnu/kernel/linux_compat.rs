@@ -1260,6 +1260,7 @@ pub unsafe extern "sysv64" fn indirect_thunk_rax() {
         "push r9",
         "push r10",
         "push r11",
+        "mov rsi, [rsp + 72]",  // caller return address (9 pushes*8=72).
         "mov rdi, r10",
         "call {log}",
         "pop r11",
@@ -1275,8 +1276,8 @@ pub unsafe extern "sysv64" fn indirect_thunk_rax() {
         log = sym log_thunk_target,
     )
 }
-unsafe extern "sysv64" fn log_thunk_target(t: u64) {
-    crate::println!("thunk_rax -> {:#x}", t);
+unsafe extern "sysv64" fn log_thunk_target(t: u64, caller: u64) {
+    crate::println!("thunk_rax -> {:#x} from {:#x}", t, caller);
 }
 static INDIRECT_JMP_RAX: [u8; 2] = [0xFF, 0xE0]; // jmp *%rax (legacy, unused now)
 pub fn indirect_thunk_rax_addr() -> u64 { indirect_thunk_rax as usize as u64 }
