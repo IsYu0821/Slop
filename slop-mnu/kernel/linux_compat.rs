@@ -1290,13 +1290,21 @@ pub fn indirect_thunk_rdx_addr() -> u64 { &INDIRECT_JMP_RDX as *const u8 as u64 
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn __SCT__might_resched() {
     core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "lea rcx, [rip + {caller}]",
+        "mov [rcx], rax",
         "push rbx", "mov rbx, rsp", "and rsp, -16",
         "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
         inner = sym might_resched_inner,
+        caller = sym MIGHT_CALLER,
     )
 }
+static mut MIGHT_CALLER: u64 = 0;
 unsafe fn might_resched_inner() {
     crate::console::write_bytes(b"MR\n");
+    unsafe {
+        crate::println!("might_resched from {:#x}", core::ptr::read_volatile(&raw const MIGHT_CALLER));
+    }
     // DIAG-TMP: skip yield to test if fetch fault is in schedule path.
     // crate::task::yield_now();
     crate::console::write_bytes(b"MRret\n");
