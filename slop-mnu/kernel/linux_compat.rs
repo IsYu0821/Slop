@@ -296,8 +296,24 @@ fn format_into(out: &mut [u8], fmt: *const u8, args_in: [u64; 6]) -> usize {
     if n < out.len() { out[n] = 0; }
     total
 }
+
+pub fn rsp_mark(tag: &[u8; 3]) {
+    let sp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nostack, preserves_flags)) };
+    let mut b = [0u8; 22];
+    b[0] = tag[0]; b[1] = tag[1]; b[2] = tag[2]; b[3] = b'=';
+    for i in 0..16 {
+        let n = ((sp >> (60 - i * 4)) & 0xf) as u8;
+        b[4 + i] = if n < 10 { b'0' + n } else { b'a' + n - 10 };
+    }
+    b[20] = b'\n';
+    crate::console::write_bytes(&b[..21]);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn printk(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
+    crate::console::write_bytes(b"PK\n");
+    rsp_mark(b"SPp");
     let mut out = [0u8; 512];
     let n_full = format_into(&mut out, fmt, [a, b, c, d, e, f]);
     let n = core::cmp::min(n_full, 511);
@@ -1105,11 +1121,27 @@ pub unsafe extern "sysv64" fn dma_sync_single_for_device(_dev: u64, bus: u64, si
     crate::dma::sync_single(bus, size, dir);
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_map_sg(_dev: u64, _sgl: u64, _nents: u32, _dir: u32) -> i32 {
-    // Scatter-gather needs exact struct scatterlist layout pinning
-    // (CONFIG_NEED_SG_DMA_* dependent); fail safe until then.
-    crate::println!("dma: map_sg not yet wired (needs sg layout); returning 0");
-    0
+pub unsafe extern "sysv64" fn dma_map_sg(dev: u64, sgl: u64, nents: u32, dir: u32) -> i32 {
+    // Real for coherent x86: dma_address = phys(page)+offset per entry
+    // (struct scatterlist BTF-verified: page_link@0 offset@8 length@12
+    // dma_address@16 dma_length@24). Returns entries mapped.
+    if sgl == 0 || nents == 0 { return 0; }
+    let _ = (dev, dir);
+    let mut n = 0u32;
+    for k in 0..nents {
+        let e = unsafe { (sgl as *mut u8).add(k as usize * 32) };
+        let page_link = unsafe { core::ptr::read_unaligned((e as *const u64).add(0)) };
+        let off = unsafe { core::ptr::read_unaligned((e as *const u32).add(2)) } as u64;
+        let len = unsafe { core::ptr::read_unaligned((e as *const u32).add(3)) } as u64;
+        if len == 0 { break; }
+        let pa = (page_link & !0xfff) + (off & 0xfff);
+        unsafe {
+            core::ptr::write_unaligned((e as *mut u64).add(2), pa);
+            core::ptr::write_unaligned((e as *mut u32).add(6), len as u32);
+        }
+        n += 1;
+    }
+    n as i32
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_unmap_sg(_dev: u64, _sgl: u64, _nents: u32, _dir: u32) {}
@@ -1333,6 +1365,8 @@ struct VirtioDrv { used: bool, device: u32 }
 static VIRTIO_DRVS: crate::sync::SpinLock<[VirtioDrv; 8]> = crate::sync::SpinLock::new([VirtioDrv { used: false, device: 0 }; 8]);
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __register_virtio_driver(drv: u64) -> i32 {
+    rsp_mark(b"SPr");
+
     // struct virtio_driver id_table is at a fixed offset; read device ID
     // of first entry. Layout (7.0 64-bit): owner, device list head...
     // Instead of fragile offsets: match-all for now (probe checks ID).
@@ -1340,25 +1374,37 @@ pub unsafe extern "sysv64" fn __register_virtio_driver(drv: u64) -> i32 {
     let _ = drv;
     let mut v = VIRTIO_DRVS.lock();
     match v.iter_mut().find(|d| !d.used) {
-        Some(d) => { d.used = true; d.device = 0; 0 }
+        Some(d) => {
+            d.used = true;
+            d.device = 0;
+            // Slop-native bus: bind to real QEMU virtio-pci devices now
+            // (no hotplug yet, solate binding would never fire).
+            crate::virtio_transport::init_config_ops();
+            let _ = crate::virtio_transport::register_driver_binding(drv);
+            0
+        }
         None => -12,
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn unregister_virtio_driver(_drv: u64) {
+pub unsafe extern "sysv64" fn unregister_virtio_driver(drv: u64) {
+    if drv == 0 { return; }
+    crate::virtio_transport::unregister_driver_binding(drv);
     let mut v = VIRTIO_DRVS.lock();
     if let Some(d) = v.iter_mut().find(|d| d.used) { d.used = false; d.device = 0; }
 }
 /* Virtqueue data path: unimplemented until hardware + full backend exist.
    Fail cleanly (no crash, no fake success) if a probed device calls in. */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtio_reset_device(_vdev: u64) -> i32 { -19 }
+pub unsafe extern "sysv64" fn virtio_reset_device(vdev: u64) -> i32 {
+    // Real reset through the Slop virtio transport (status -> 0).
+    crate::virtio_transport::vt_reset(vdev);
+    0
+}
+/* Virtqueue ops now live in virtio_transport (real split-ring backend);
+   the Redirects below keep virtio-input working through the same core. */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_add_inbuf(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_get_buf(_vq: u64, _len: *mut u32) -> u64 { 0 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_kick(_vq: u64) -> bool { false }
+pub unsafe extern "sysv64" fn virtqueue_add_inbuf_cache_clean(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
 /* Input core: unimplemented (no HW probe in load gate, so never called).
    Fail cleanly if hardware is added later; functional input (evdev bridge)
    is future work. */
@@ -1378,31 +1424,6 @@ pub unsafe extern "sysv64" fn input_set_abs_params(_dev: u64, _axis: u32, _min: 
 pub unsafe extern "sysv64" fn input_alloc_absinfo(_dev: u64) -> i32 { -19 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn input_mt_init_slots(_dev: u64, _slots: u32, _flags: u32) -> i32 { -19 }
-/* Virtqueue variants used by virtio-input (same unimplemented status). */
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_add_inbuf_cache_clean(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_add_outbuf(_vq: u64, _sg: u64, _num: u32, _data: u64, _gfp: u32) -> i32 { -19 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_detach_unused_buf(_vq: u64) -> u64 { 0 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_get_vring_size(_vq: u64) -> u32 { 0 }
-/* Virtqueue RUNTIME variants (probe paths, never called at load): stubs
-   until the vring backend lands (batch 2). Clean errors, guest survives. */
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_add_sgs(
-    _vq: u64, _sgs: u64, _out: u32, _inn: u32, _data: u64, _gfp: u32,
-) -> i32 {
-    -19
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_disable_cb(_vq: u64) {}
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_enable_cb(_vq: u64) -> bool { false }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_kick_prepare(_vq: u64) -> bool { false }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtqueue_notify(_vq: u64) -> bool { false }
 
 /* ================= virtio-gpu batch 1: generic driver infrastructure =================
    First slice of the ~251 missing virtio-gpu.ko symbols: dependency-free
@@ -1725,10 +1746,49 @@ pub unsafe extern "sysv64" fn __dma_sync_sg_for_device(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __devm_request_region(
-    _dev: u64, _parent: u64, _start: u64, _len: u64, _name: *const u8,
+    _dev: u64, _parent: u64, start: u64, len: u64, name: *const u8,
 ) -> u64 {
-    0 // No devres-managed regions yet (probe-phase work); clean NULL.
+    // Real reservation record (struct resource 64B, BTF-verified:
+    // start@0 end@8 name@16). Overlap refuses NULL; devm lifetime ==
+    // driver lifetime (freed at remove/unload — tracked for that).
+    if len == 0 { return 0; }
+    let end = match start.checked_add(len - 1) {
+        Some(e) => e,
+        None => return 0,
+    };
+    {
+        let t = DEVREGIONS.lock();
+        for r in t.iter() {
+            if r.used && start <= r.end && r.start <= end {
+                crate::println!("module: devm region overlap {:#x}-{:#x}", start, end);
+                return 0;
+            }
+        }
+    }
+    let mem = crate::kheap::kzalloc(64);
+    if mem.is_null() { return 0; }
+    unsafe {
+        core::ptr::write_unaligned(mem as *mut u64, start);
+        core::ptr::write_unaligned((mem as *mut u64).add(1), end);
+        core::ptr::write_unaligned((mem as *mut u64).add(2), name as u64);
+    }
+    let mut t = DEVREGIONS.lock();
+    match t.iter_mut().find(|r| !r.used) {
+        Some(r) => {
+            *r = DevRegion { used: true, start, end, res: mem as u64 };
+            mem as u64
+        }
+        None => {
+            crate::kheap::kfree(mem);
+            0
+        }
+    }
 }
+#[derive(Clone, Copy)]
+struct DevRegion { used: bool, start: u64, end: u64, res: u64 }
+const NO_DEVREGION: DevRegion = DevRegion { used: false, start: 0, end: 0, res: 0 };
+static DEVREGIONS: crate::sync::SpinLock<[DevRegion; 32]> =
+    crate::sync::SpinLock::new([NO_DEVREGION; 32]);
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn remap_pfn_range(
     _vma: u64, _addr: u64, _pfn: u64, _size: usize, _prot: u64,
@@ -1749,6 +1809,8 @@ pub unsafe extern "sysv64" fn cachemode2protval(_pcm: u32) -> u64 { 0 }
 pub unsafe extern "sysv64" fn vmalloc_to_page(_addr: u64) -> u64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_max_mapping_size(_dev: u64) -> usize {
+    rsp_mark(b"SPm");
+    crate::console::write_bytes(b"MM\n");
     // Slop imposes no IOMMU segment cap at this layer; real limits surface
     // at allocation time. usize::MAX = "no Slop-side limit".
     usize::MAX
@@ -1775,6 +1837,9 @@ pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() { crate::task::y
 pub unsafe extern "sysv64" fn __SCT__tp_func_dma_fence_emit() {}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn video_firmware_drivers_only() -> bool {
+    rsp_mark(b"SPv");
+
+    crate::console::write_bytes(b"V0\n");
     false // Slop has no nomodeset-style policy; native drivers are allowed.
 }
 #[unsafe(no_mangle)]
@@ -1808,8 +1873,9 @@ pub unsafe extern "sysv64" fn aperture_remove_conflicting_pci_devices(
     0 // No firmware framebuffers tracked: nothing to remove (success).
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(_vdev: u64, _fbit: u32) -> bool {
-    false // Slop virtio backend offers no feature bits yet.
+pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(vdev: u64, fbit: u32) -> bool {
+    // Real: test the negotiated vdev->features (set at finalize).
+    crate::virtio_transport::check_offered(vdev, fbit)
 }
 /* ---- slab ---- */
 #[unsafe(no_mangle)]
@@ -2548,6 +2614,8 @@ fn drm_put_slot(i: usize) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
+    rsp_mark(b"SPa");
+    crate::console::write_bytes(b"ALLOC\n");
     // Real alloc: zeroed drm_device blob, kref=1, driver/parent wired,
     // tracked in the Slop registry. Matches upstream ownership (last
     // put frees) for the no-HW load path.
@@ -2562,6 +2630,7 @@ pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
     match t.iter_mut().find(|e| e.dev == 0) {
         Some(e) => {
             *e = DrmDev { dev: dev as u64, refs: 1, flags: 0 };
+            crate::console::write_bytes(b"ALRET\n");
             dev as u64
         }
         None => {

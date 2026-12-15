@@ -380,10 +380,12 @@ pub fn ioremap_bar(bdf: Bdf, nr: u8) -> u64 {
     let acc = Cam;
     let off = CFG_BAR0 + 4 * (nr as u16);
     let lo = acc.read32(bdf, off);
-    if lo == 0 { return 0; }
     if lo & 1 != 0 { return 0; } // I/O BARs use port I/O, not MMIO
-    // Base + size (handles 64-bit pairs).
+    // Base + size (handles 64-bit pairs). A 64-bit BAR may legitimately
+    // have a zero low dword (e.g. QEMU places big BARs at 0x7000000000);
+    // only reject when the full base is zero (checked per kind below).
     let kind = (lo >> 1) & 3;
+    if kind != 2 && lo == 0 { return 0; } // unassigned 32-bit BAR
     let (mut base, size) = if kind == 2 {
         if nr >= 5 { return 0; }
         let hi = acc.read32(bdf, off + 4);

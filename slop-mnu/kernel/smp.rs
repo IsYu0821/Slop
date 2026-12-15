@@ -664,6 +664,11 @@ pub struct PerCpuData {
        switches like user_rsp so migration is safe. */
     pub fpu_parked: u8,
     pub _pad3: [u8; 7],
+    /* Linux-compat per-CPU for distro .ko (accessed via %gs).
+       Slop never touches these; loader biases GS relocs here.
+       Appended at end so existing offsets are unchanged. */
+    pub linux_canary: u64,
+    pub linux_preempt: u64,
 }
 
 impl PerCpuData {
@@ -687,6 +692,8 @@ impl PerCpuData {
             _pad2: [0; 7],
             fpu_parked: 0,
             _pad3: [0; 7],
+            linux_canary: 0x5a5a5a5a5a5a5a5a,
+            linux_preempt: 0,
         }
     }
 }

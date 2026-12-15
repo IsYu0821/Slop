@@ -247,6 +247,7 @@ struct Export { name: &'static str, addr: u64 }
 const EXPORT_TABLE_SIZE: usize = 1024;
 fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
     use crate::linux_compat as lc;
+    use crate::virtio_transport as vt;
     // Runtime-fill tables whose entries need non-const fn addresses.
     lc::init_param_ops();
     // Exports resolve to the high-half alias so normal `-mcmodel=kernel`
@@ -363,9 +364,9 @@ fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
         e("__register_virtio_driver", lc::__register_virtio_driver as usize as u64),
         e("unregister_virtio_driver", lc::unregister_virtio_driver as usize as u64),
         e("virtio_reset_device", lc::virtio_reset_device as usize as u64),
-        e("virtqueue_add_inbuf", lc::virtqueue_add_inbuf as usize as u64),
-        e("virtqueue_get_buf", lc::virtqueue_get_buf as usize as u64),
-        e("virtqueue_kick", lc::virtqueue_kick as usize as u64),
+        e("virtqueue_add_inbuf", vt::virtqueue_add_inbuf as usize as u64),
+        e("virtqueue_get_buf", vt::virtqueue_get_buf as usize as u64),
+        e("virtqueue_kick", vt::virtqueue_kick as usize as u64),
         e("__SCT__might_resched", lc::__SCT__might_resched as usize as u64),
         e("__kmalloc_noprof", lc::__kmalloc_noprof as usize as u64),
         e("__x86_indirect_thunk_r8", lc::indirect_thunk_r8_addr()),
@@ -381,14 +382,14 @@ fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
         e("input_set_abs_params", lc::input_set_abs_params as usize as u64),
         e("input_unregister_device", lc::input_unregister_device as usize as u64),
         e("virtqueue_add_inbuf_cache_clean", lc::virtqueue_add_inbuf_cache_clean as usize as u64),
-        e("virtqueue_add_outbuf", lc::virtqueue_add_outbuf as usize as u64),
-        e("virtqueue_detach_unused_buf", lc::virtqueue_detach_unused_buf as usize as u64),
-        e("virtqueue_get_vring_size", lc::virtqueue_get_vring_size as usize as u64),
-        e("virtqueue_add_sgs", lc::virtqueue_add_sgs as usize as u64),
-        e("virtqueue_disable_cb", lc::virtqueue_disable_cb as usize as u64),
-        e("virtqueue_enable_cb", lc::virtqueue_enable_cb as usize as u64),
-        e("virtqueue_kick_prepare", lc::virtqueue_kick_prepare as usize as u64),
-        e("virtqueue_notify", lc::virtqueue_notify as usize as u64),
+        e("virtqueue_add_outbuf", vt::virtqueue_add_outbuf as usize as u64),
+        e("virtqueue_detach_unused_buf", vt::virtqueue_detach_unused_buf as usize as u64),
+        e("virtqueue_get_vring_size", vt::virtqueue_get_vring_size as usize as u64),
+        e("virtqueue_add_sgs", vt::virtqueue_add_sgs as usize as u64),
+        e("virtqueue_disable_cb", vt::virtqueue_disable_cb as usize as u64),
+        e("virtqueue_enable_cb", vt::virtqueue_enable_cb as usize as u64),
+        e("virtqueue_kick_prepare", vt::virtqueue_kick_prepare as usize as u64),
+        e("virtqueue_notify", vt::virtqueue_notify as usize as u64),
         /* virtio-gpu batch 1: generic driver infrastructure (see linux_compat). */
         e("_raw_spin_lock", lc::_raw_spin_lock as usize as u64),
         e("_raw_spin_lock_irq", lc::_raw_spin_lock_irq as usize as u64),
@@ -927,7 +928,41 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                     module_write_bytes(base, &frames, loc, &(v as u32).to_le_bytes());
                 }
                 R_PC32 | R_PLT32 => {
-                    let v = (sva as i64).wrapping_add(addend).wrapping_sub(p as i64);
+                    // Linux per-CPU (%gs) compat: distro .ko accesses per-cpu
+                    // vars (canary, preempt_count, cpu_number) via GS. Slop's
+                    // GS_BASE points at its own per-CPU, so resolve GS sites
+                    // to Linux-compat fields inside Slop per-CPU (SMP-safe).
+                    // Non-GS sites to the same symbol use the normal global.
+                    let mut sva_eff = sva;
+                    if let Ok(nm) = cstr(strs, sname as usize) {
+                        let k: Option<usize> = match nm {
+                            "__ref_stack_chk_guard" => Some(core::mem::offset_of!(crate::smp::PerCpuData, linux_canary)),
+                            "__preempt_count" => Some(core::mem::offset_of!(crate::smp::PerCpuData, linux_preempt)),
+                            "cpu_number" => Some(core::mem::offset_of!(crate::smp::PerCpuData, cpu_index)),
+                            _ => None,
+                        };
+                        if let Some(ko) = k {
+                            // Detect GS prefix: disp at loc, prefix 4 (8B insn)
+                            // or 3 (7B insn) bytes before. Check REX+modrm.
+                            let mut is_gs = false;
+                            if offset >= 4 {
+                                let w = module_read_u64(base, &frames, loc.wrapping_sub(4));
+                                let b0 = (w & 0xff) as u8;
+                                let b1 = ((w >> 8) & 0xff) as u8;
+                                let b3 = ((w >> 24) & 0xff) as u8;
+                                // 8B: [65][REX][op][modrm=..101]; 7B: [..][65][op][modrm]
+                                if (b0 == 0x65 && (b1 & 0xf0) == 0x40 && (b3 & 0xc7) == 0x05)
+                                    || (b1 == 0x65 && (b3 & 0xc7) == 0x05) {
+                                    is_gs = true;
+                                }
+                            }
+                            if is_gs {
+                                // Effective = GS_BASE + K. S_bias = K - A - 4.
+                                sva_eff = (ko as i64).wrapping_sub(addend).wrapping_sub(4) as u64;
+                            }
+                        }
+                    }
+                    let v = (sva_eff as i64).wrapping_add(addend).wrapping_sub(p as i64);
                     if v < -0x8000_0000 || v > 0x7fff_ffff {
                         let nm = cstr(strs, sname as usize).unwrap_or("?");
                         crate::println!("module: PC32 overflow sym='{}' delta={:#x}", nm, v as u64);
@@ -1061,6 +1096,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     let rc: i32 = if no_init {
         0
     } else {
+        crate::console::write_bytes(b"IC\n");
         unsafe {
             let f: unsafe extern "C" fn() -> i32 = core::mem::transmute(init as usize);
             f()

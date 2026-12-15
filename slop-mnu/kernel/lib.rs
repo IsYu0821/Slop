@@ -42,6 +42,7 @@ pub mod vdso;
 pub mod kheap;
 pub mod module;
 pub mod linux_compat;
+pub mod virtio_transport;
 pub mod irq;
 pub mod dma;
 pub mod slop_stats;
