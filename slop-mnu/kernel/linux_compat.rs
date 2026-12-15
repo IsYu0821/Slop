@@ -3010,7 +3010,6 @@ drm_void4!(
     drm_gem_vm_open,
     drm_helper_mode_fill_fb_struct,
     drm_kms_helper_hotplug_event,
-    drm_mm_init,
     drm_mm_print,
     drm_mm_remove_node,
     drm_mm_takedown,
@@ -3027,8 +3026,31 @@ drm_void4!(
 macro_rules! drm_err19_4 {
     ($($nm:ident),*) => { $(
         #[unsafe(no_mangle)]
-        pub unsafe extern "sysv64" fn $nm(_a: u64, _b: u64, _c: u64, _d: u64) -> i64 { -19 }
+        pub unsafe extern "sysv64" fn $nm(_a: u64, _b: u64, _c: u64, _d: u64) -> i64 {
+            // DIAG-TMP: trace which -19 stub is hit during probe.
+            crate::console::write_bytes(b"STUB19:");
+            crate::console::write_bytes(stringify!($nm).as_bytes());
+            crate::console::write_bytes(b"\n");
+            -19
+        }
     )* };
+}
+/* ---- DRM MM allocator (real minimal: empty init for probe; full alloc/free next) ---- */
+// struct drm_mm (BTF-verified via bpftool): color_adjust@0(8),
+// hole_stack@8(16: next,prev), head_node@24(136), interval_tree@160(16),
+// holes_size@176(16), holes_addr@192(8), scan_active@200(8). Total 208.
+// Probe only inits (no allocs yet); GEM path will add insert/remove.
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_mm_init(mm: *mut u8, start: u64, size: u64) -> i32 {
+    if mm.is_null() { return -22; }
+    unsafe {
+        core::ptr::write_bytes(mm, 0, 208);
+        let hs = mm.add(8) as *mut u64;
+        core::ptr::write_unaligned(hs, hs as u64);
+        core::ptr::write_unaligned(hs.add(1), hs as u64);
+        let _ = (start, size);
+    }
+    0
 }
 drm_err19_4!(
     drm_add_modes_noedid,
