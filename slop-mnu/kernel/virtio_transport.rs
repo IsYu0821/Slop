@@ -430,6 +430,28 @@ pub fn init_config_ops() {
     }
 }
 
+/* ---- used-ring polling for schedule_timeout (device response) ---- */
+pub fn snapshot_used() -> [u16; MAX_VQS] {
+    let t = VQS.lock();
+    let mut out = [0u16; MAX_VQS];
+    for (i, e) in t.iter().enumerate() {
+        if e.used && e.used_va != 0 {
+            out[i] = unsafe { core::ptr::read_volatile((e.used_va + 2) as *const u16) };
+        }
+    }
+    out
+}
+pub fn used_advanced(base: &[u16; MAX_VQS]) -> bool {
+    let t = VQS.lock();
+    for (i, e) in t.iter().enumerate() {
+        if e.used && e.used_va != 0 {
+            let cur = unsafe { core::ptr::read_volatile((e.used_va + 2) as *const u16) };
+            if cur != base[i] { return true; }
+        }
+    }
+    false
+}
+
 /* ---- vring backend ---- */
 fn vq_slot(vq: u64) -> Option<usize> {
     let t = VQS.lock();

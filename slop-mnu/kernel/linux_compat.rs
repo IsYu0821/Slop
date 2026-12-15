@@ -1598,15 +1598,23 @@ pub unsafe extern "sysv64" fn __wake_up(head: *mut u8, _mode: u32, _nr: i32, _ke
 pub unsafe extern "sysv64" fn schedule() { crate::task::yield_now(); }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn schedule_timeout(timeout: i64) -> i64 {
-    // HZ=1000, so jiffies == milliseconds. Sleep the full timeout and
-    // report 0 remaining (no signal interruption in module context).
+    // HZ=1000, so jiffies == milliseconds. Poll virtqueue used rings for
+    // advance (device response) in addition to timeout: lets driver waits
+    // (capsets/EDID during probe) complete without IRQ/waitqueue backend.
+    // Spurious wakes are harmless (driver re-checks condition and re-waits).
     if timeout <= 0 { return 0; }
+    let base = crate::virtio_transport::snapshot_used();
     let t0 = JIFFIES.load(Ordering::Relaxed);
-    while JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) < timeout as u64 {
+    loop {
+        let el = JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0);
+        if el >= timeout as u64 { return 0; }
+        if crate::virtio_transport::used_advanced(&base) {
+            return (timeout as u64).saturating_sub(el) as i64;
+        }
         core::hint::spin_loop();
-        crate::task::yield_now();
+        // Yield periodically to avoid starving the device/IRQ path.
+        if el & 0x3 == 0 { crate::task::yield_now(); }
     }
-    0
 }
 /* ---- usercopy ---- */
 #[unsafe(no_mangle)]
@@ -1991,6 +1999,7 @@ pub unsafe extern "sysv64" fn sg_alloc_table(table: *mut u8, nents: u32, _gfp: u
     // scatterlist 32 bytes. DMA fields stay zero (coherent: PA==DMA).
     if table.is_null() || nents == 0 { return -22; }
     let bytes = (nents as usize).checked_mul(32);
+    crate::println!("sg_alloc_table nents={} bytes={:?}", nents, bytes);
     let sgl = match bytes {
         Some(b) if b != 0 => crate::kheap::kcalloc(1, b),
         _ => core::ptr::null_mut(),
