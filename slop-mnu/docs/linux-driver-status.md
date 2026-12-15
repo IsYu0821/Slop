@@ -255,3 +255,27 @@ Next: virgl-capable QEMU (different env) for rc=0, or implement 2D KMS path.
 - Status: infrastructure complete and correct (clean load/probe/unload,
   no crashes, proper error propagation). rc=0 needs virgl/blob QEMU
   (environment) or 2D GEM/KMS implementation (future work).
+
+## -19 root-cause exclusion (2026-12-15)
+
+Probe returns clean -19 (ENODEV) after find_vqs OK + IRQ OK + vbufs OK +
+might_resched x2 (no fetch fault with yield skipped). Ruled out:
+- VIRGL missing: forcing bit0=1 via check_offered still -19 (not VIRGL-gated).
+- KMS -19 stubs (drm_crtc/encoder/connector_init etc.): never called
+  (no STUB19 prints), so -19 precedes KMS init.
+- drm_dev_register: never called (no print), so not -19 source.
+- vt_get (config reads): never called (no GET prints); num_scanouts=1
+  verified via direct MMIO read, but driver never queries it via ops.
+  Thunk at 0xc3f (config read) never runs (no thunk log beyond find_vqs).
+- Alloc failures: none (no OOM/zero-size/large/kcalloc prints; kmem_cache
+  real, sg multi-page, kheap multi-page all working).
+- might_resched x2 both return cleanly (MR+MRret, no yield thanks to
+  no-yield workaround; YLD never runs post-find_vqs).
+Conclusion: -19 comes from driver-internal check after 2nd might_resched,
+before first config read/KICK, without calling any Slop function.
+Likely candidates (unverified): num_vbufs==0 check (but vbufs alloc'd?),
+VIRGL-independent capability check, or QEMU without 3D (blob/virgl
+unavailable/broken here) causing capability-based refusal. Next: binary
+trace init 0xc78..0xc3f region (mov-only? verify no hidden branch) or
+accept -19 as correct for headless 2D-less QEMU and focus on GEM/KMS for
+future virgl-capable environment.
