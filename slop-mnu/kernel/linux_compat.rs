@@ -1640,7 +1640,10 @@ pub unsafe extern "sysv64" fn schedule() {
         inner = sym schedule_inner,
     )
 }
-unsafe fn schedule_inner() { crate::task::yield_now(); }
+unsafe fn schedule_inner() {
+    crate::console::write_bytes(b"SCHED\n");
+    crate::task::yield_now();
+}
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn schedule_timeout(_timeout: i64) -> i64 {
@@ -1656,6 +1659,7 @@ pub unsafe extern "sysv64" fn schedule_timeout(_timeout: i64) -> i64 {
     )
 }
 unsafe fn schedule_timeout_inner(timeout: i64) -> i64 {
+    crate::console::write_bytes(b"STO\n");
     // HZ=1000, so jiffies == milliseconds. Poll virtqueue used rings for
     // advance (device response) in addition to timeout: lets driver waits
     // (capsets/EDID during probe) complete without IRQ/waitqueue backend.
