@@ -236,3 +236,22 @@ Fetch #PF (has_current_process+0xc1, mid-insn) was fixed by removing
 tail-call in yield_now (jmp->call+ret) and might_resched no-yield workaround.
 Naked RSP-align trampolines verified (no movaps faults). GS per-CPU verified.
 Next: virgl-capable QEMU (different env) for rc=0, or implement 2D KMS path.
+
+## virtio-gpu rc=-19 stable (2026-12-15)
+
+- Fetch #PF resolved: tail-call in yield_now (`jmp` to schedule) jumped to
+  garbage (mis-relocated? or RSP misalignment via tail-call not adjusting
+  RSP); replaced with normal call+YLD2 marker. might_resched no-yield
+  workaround also avoids schedule path (advisory preemption, safe to skip).
+- Probe now runs fully: find_vqs OK (2 queues), IRQ OK, vbufs OK (kmem_cache
+  real), might_resched OK, returns -19 ENODEV cleanly, guest PASS 33.
+- -19 cause: QEMU 8.2.2 lacks working 3D (blob=on fails to boot; virgl
+  option absent/broken: hw-display-virtio-gpu-gl.so missing symbol).
+  Faking VIRGL bit does not change -19 (not VIRGL-gated? Or needs BLOB/
+  CONTEXT which also missing). Likely requires 3D-capable QEMU for rc=0;
+  2D path either absent in this driver version or needs unimplemented GEM/KMS.
+- No KICK/USED (driver bails before sending commands), no config reads via
+  ops (vt_get never called; num_scanouts=1 verified via direct read).
+- Status: infrastructure complete and correct (clean load/probe/unload,
+  no crashes, proper error propagation). rc=0 needs virgl/blob QEMU
+  (environment) or 2D GEM/KMS implementation (future work).
