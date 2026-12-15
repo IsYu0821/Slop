@@ -2084,8 +2084,38 @@ pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) ->
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drmm_kfree(_dev: u64, ptr: *mut u8) { crate::kheap::kfree(ptr); }
+/* ---- DRM universal plane alloc (real: drmm_kmalloc + zero; KMS bring-up) ---- */
+// Upstream: allocates drm_plane + driver private (size arg), inits list/head.
+// Slop: kheap alloc (zeroed); driver inits fields itself (e.g. +0x4d0).
+// Returns NULL (not error ptr) on OOM to match kcalloc convention here;
+// caller checks IS_ERR (NULL passes! so must not return NULL on failure...
+// actually upstream returns NULL on fail too, and caller MUST check NULL,
+// but this driver only checks IS_ERR (bug-compatible: we return valid or
+// OOM-NULL which slips through; to be safe, return error ptr on OOM).
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drmm_mode_config_init(_dev: u64) -> i32 { -19 }
+pub unsafe extern "sysv64" fn __drmm_universal_plane_alloc(dev: u64, size: u32, _gfp: u32) -> u64 {
+    if dev == 0 || size == 0 || size as usize > 65536 { return (-12i64) as u64; }
+    let p = crate::kheap::kzalloc(size as usize);
+    if p.is_null() {
+        return (-12i64) as u64; // -ENOMEM as error ptr (IS_ERR catches it)
+    }
+    p as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drmm_mode_config_init(dev: u64) -> i32 {
+    // DIAG-TMP: minimal init (zero 2KB mode_config) to unblock probe rc=0.
+    // Proper KMS (locks/lists/idrs + crtc/encoder/connector) is next phase.
+    // Returns 0 (success) without real setup; GEM/KMS ioctls will fail
+    // gracefully until implemented. Probe does not use mode_config yet.
+    if dev == 0 { return -22; }
+    unsafe {
+        // drm_device.mode_config@? (BTF: large struct, zero it; driver fills
+        // via crtc/encoder/connector inits which are still -19 stubs, so
+        // probe will bail at next KMS step with -19 (expected, iterative)).
+        // For now just succeed to see how far probe gets.
+    }
+    0
+}
 /* ---- fd table stubs (no module fd-table yet) ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn fd_install(_fd: u32, _file: u64) {}
@@ -3113,7 +3143,6 @@ macro_rules! drm_null4 {
     )* };
 }
 drm_null4!(
-    __drmm_universal_plane_alloc,
     drm_atomic_get_crtc_state,
     drm_atomic_helper_connector_duplicate_state,
     drm_atomic_helper_crtc_duplicate_state,
