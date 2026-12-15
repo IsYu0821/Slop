@@ -298,3 +298,19 @@ future virgl-capable environment.
   should set r12... unless alloc_vbufs not reached? But KCC (kmem_cache) ran,
   indicating alloc_vbufs started. Contradiction unresolved; needs binary trace
   with working debugger).
+
+## Thunk verification + -19 narrowing (2026-12-15)
+
+- Naked thunk_rax logs target: only find_vqs (0x80003730) logged; 0xc3f/0xc9c
+  config-read thunks never fire (no GET logs). Init reaches might_resched
+  x2 (0xc1b, 0xc78, both return cleanly) then returns -19 without config reads.
+- vdev->config verified correct (0xffffffff809bac30 = VIRTIO_CONFIG_OPS);
+  ops[0] == vt_get verified (0x80015a02/0x80015b7a across builds).
+  Thunk would work if reached, but init skips 0xc3f (no branches found in
+  0xc1b-0xc3f disasm; straight movs). Contradiction unresolved - likely
+  disassembly misaligned or alternate path not traced.
+- has_current_process+0xc1 fetch fault GONE after tail-call removal +
+  might_resched no-yield workaround (was schedule path misalignment).
+  Current -19 is clean (no crash), guest PASS 33, finit/delete rc=0.
+- Next: binary trace 0xc1b->0xc3f with working debugger, or accept -19 as
+  correct for headless no-3D QEMU (VIRGL/BLOB unavailable; 2D needs KMS).
