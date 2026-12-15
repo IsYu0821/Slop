@@ -1246,8 +1246,40 @@ pub static mut __stack_chk_guard: u64 = 0x5a5a5a5a5a5a5a5a;
 pub static __ref_stack_chk_guard: u64 = 0x5a5a5a5a5a5a5a5a;
 /// Indirect-branch thunk (CFI/retpoline object files); plain jmp is
 /// functionally correct on Slop (no SRSO microcode, direct map has no NX).
-static INDIRECT_JMP_RAX: [u8; 2] = [0xFF, 0xE0]; // jmp *%rax
-pub fn indirect_thunk_rax_addr() -> u64 { &INDIRECT_JMP_RAX as *const u8 as u64 }
+/// DIAG-TMP: naked version logs target to catch garbage jumps.
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn indirect_thunk_rax() {
+    core::arch::naked_asm!(
+        "mov r10, rax",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "mov rdi, r10",
+        "call {log}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "jmp rax",
+        log = sym log_thunk_target,
+    )
+}
+unsafe extern "sysv64" fn log_thunk_target(t: u64) {
+    crate::println!("thunk_rax -> {:#x}", t);
+}
+static INDIRECT_JMP_RAX: [u8; 2] = [0xFF, 0xE0]; // jmp *%rax (legacy, unused now)
+pub fn indirect_thunk_rax_addr() -> u64 { indirect_thunk_rax as usize as u64 }
 static INDIRECT_JMP_R8: [u8; 3] = [0x41, 0xFF, 0xE0]; // jmp *%r8
 pub fn indirect_thunk_r8_addr() -> u64 { &INDIRECT_JMP_R8 as *const u8 as u64 }
 static INDIRECT_JMP_RDX: [u8; 2] = [0xFF, 0xE2]; // jmp *%rdx
