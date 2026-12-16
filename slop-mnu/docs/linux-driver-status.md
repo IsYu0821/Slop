@@ -21,22 +21,28 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - Arbitrary third-party `.ko` (out-of-tree, proprietary, version-skewed):
   load is attempted only if vermagic/symbols match the Slop profile;
   otherwise clean refusal (no fake success). Demonstrated: 21 MB
-  distro nvidia.ko finit returns clean errno (EFBIG on staging
-  limit) with guest alive — loader survives hostile input.
-- NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): assessed
-  2026-12, NOT feasible in this venue. Counts (distro 7.0.0-38):
-  nvidia.ko 450 undef / 401 missing, nvidia-drm.ko 259 / 236,
-  nvidia-uvm.ko 328 / 297, nvidia-modeset.ko 106 / 77 —
-  roughly 1000 missing symbols spanning DRM GEM/KMS-atomic,
+  distro nvidia.ko now passes the staging/large-section-loader path in a
+  no-NVIDIA-device QEMU guest, then finit returns clean `ENOEXEC` on the
+  first missing export (`__tracepoint_sched_set_state_tp`); guest exits
+  normally. This validates bounded input handling, not driver support.
+- NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): not currently
+  supported or hardware-validated. Current 595.91.07 / 7.0.0-38
+  relocation inventory against Slop's exported names (weak imports
+  excluded; module-to-module exports not counted): nvidia.ko 450 undef /
+  325 missing, nvidia-drm.ko 259 / 144, nvidia-uvm.ko 328 / 254,
+  nvidia-modeset.ko 106 / 61, nvidia-peermem.ko 3 / 0 — hundreds of
+  missing symbols spanning DRM GEM/KMS-atomic,
   MM/RCU/workqueue, DMA/IOMMU/firmware loader, procfs/sysfs,
   driver model. No QEMU NVIDIA device exists, so probe/DMA/IRQ/
-  modeset are untestable without VFIO passthrough of real HW;
-  this host's RTX 4060 (laptop/Optimus, no outputs) is not a
-  passthrough candidate, and Slop has no guest IOMMU/VFIO stack.
+  modeset are untestable without VFIO passthrough of real HW. The
+  host RTX 4060 is bound to the host NVIDIA stack; it was not detached
+  or passed through. Slop has no guest IOMMU/VFIO stack.
   Same verdict for nouveau (needs the same subsystems + GSP
   firmware loader + real HW).
-- DRM/KMS, GPU, sound, Wi-Fi, USB function/class drivers beyond xHCI
-  host + evdev mouse: ENOSYS / not present.
+- Proprietary NVIDIA GPU support is not present. QEMU virtio-gpu.ko has
+  reached probe success, but its GEM/KMS runtime remains incomplete and
+  this is not a GPU-acceleration claim. Sound, Wi-Fi and USB function/class
+  drivers beyond xHCI host + evdev mouse are also not present.
 - Module signing enforcement, livepatch, parameters beyond the EDU path.
 - Credible GPU path for a VM OS is virtio-gpu (QEMU
   virtio-gpu-pci/-gl present, in-tree virtio-gpu.ko exists):
@@ -52,22 +58,21 @@ limits. Slop does NOT claim general `.ko` compatibility.
   lifecycle core is real (alloc/get/put/register/unplug/enter/exit
   with kref-synced registry, print passthroughs), the remaining
   GEM/KMS/atomic/vblank/syncobj/mm/EDID/helper/file-op symbols
-  are clean -ENODEV/NULL stubs (probe/runtime paths, never at
-  load). 277/277 undefined symbols resolve (miss=0). Proof:
-  distro virtio-gpu.ko finit rc=0 + delete rc=0, guest survives
-  status 33; rng/input KMOD_OK gates stay green. Next phase is
-  runtime: probe/modeset/DMA bring-up against a real QEMU
-  virtio-gpu device (stubs become the work list).
+  are clean -ENODEV/NULL stubs except for the minimal KMS successes
+  needed to get through probe. 277/277 undefined symbols resolve
+  (miss=0). Current QEMU `virtio-gpu-pci` test reaches
+  `virtio: probe dev=16 OK`, services the first control-queue request,
+  and unloads cleanly (isa-debug-exit 33). Full GEM rendering, atomic
+  modesetting, scanout and accelerated userspace are not verified; the
+  stubs remain the work list.
   Loader hardened in the same batch: __param accepted (defaults
   in effect), depends= warns instead of refusing (upstream finit
   semantics — resolution still fails loudly on truly-missing
   symbols), R_X86_64_PC64 applied, init-less library modules load.
-  Proof: distro virtio_dma_buf.ko LOADS (rc=0); virtio-gpu.ko
-  proceeds through depends/__param/relocs and fails cleanly on
-  the first DRM symbol (drm_dev_unplug, errno 8/ENOEXEC mapping),
-  guest survives status 33. Bounded and testable in QEMU with no
-  host HW dependency — proposed as the actual next mountain after
-  small-driver expansion, not NVIDIA.
+  History: virtio_dma_buf.ko LOADS (rc=0); the first virtio-gpu.ko
+  attempt originally failed cleanly on `drm_dev_unplug` before the
+  symbol/KMS work. The later probe success is QEMU-testable with no
+  host GPU dependency.
 
 ## Test mapping
 
@@ -82,6 +87,35 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - QEMU/KVM only; no bare-metal verification.
 - Single published module profile; symbols outside it are refused.
 - No power management, no suspend/resume, no hotplug.
+
+## NVIDIA bring-up checkpoint (2026-12-16)
+
+- Test artifact: `/tmp/opencode/kos/nvidia.ko`, NVIDIA 595.91.07,
+  vermagic `7.0.0-38-generic SMP preempt mod_unload modversions `, 21,073,412 bytes.
+- The old 4 MiB staging ceiling rejected it before ELF inspection. Module
+  staging now grows on demand to a bounded 32 MiB-minus-one-page buffer;
+  the section-to-frame table is sized from `SHF_ALLOC` pages instead of a
+  fixed 256-entry array. Failed relocation now rolls mapped section pages
+  back rather than indexing past that array or leaking them.
+- Safe QEMU test contained no NVIDIA PCI device and did not detach host
+  hardware. `finit_module` read/staged the full file, then correctly
+  refused at the first unresolved export, `__tracepoint_sched_set_state_tp`,
+  with `ENOEXEC`; test process exited 0 and QEMU exit was 33. Log:
+  `/tmp/slop-nvidia-stage.log`. This is loader robustness only, not driver
+  load/probe support.
+- `modinfo` lists GSP firmware `nvidia/595.91.07/gsp_ga10x.bin` and
+  `gsp_tu10x.bin`. The companion `nvidia-modeset`, `nvidia-drm`, and
+  `nvidia-uvm` modules form a dependency stack; Slop has neither
+  `request_firmware` support nor inter-module export resolution yet.
+- A follow-up virtio-gpu QEMU regression still probes and unloads cleanly
+  after the larger staging / dynamic frame-map changes
+  (`/tmp/slop-nvidia-vgpu-regression.log`, exit 33).
+- Remaining blocker is not the module file size: the proprietary stack has
+  hundreds of unresolved kernel symbols across tracepoints, DRM, memory,
+  DMA/IOMMU, firmware, driver model and userspace interfaces, plus real
+  hardware bring-up. Do not add dummy exports to make `finit_module` appear
+  successful. The host RTX 4060 remains bound to the host NVIDIA driver;
+  no VFIO passthrough was attempted.
 
 ## Done: QEMU `edu` + normal-kbuild PCI `.ko` (via `tools/edu-test.sh`)
 

@@ -32,9 +32,11 @@ listed here as limited is expected to work per the Stable lists.
 - **No external network** in sandbox: HTTPS is loopback-only by design;
   external inaccessibility is not a Slop failure.
 - **Drivers**: only the EDU vertical + in-tree virtio-blk/net, e1000,
-  AHCI, NVMe, xHCI are verified. Arbitrary `.ko` are refused unless
-  they match the published profile. No GPU, sound, Wi-Fi,
-  USB function drivers. QEMU/KVM only; no bare-metal verification.
+  AHCI, NVMe, xHCI are fully verified. The distro virtio-gpu.ko reaches
+  probe success in QEMU, but GEM/KMS runtime and acceleration are
+  incomplete. Proprietary NVIDIA drivers are not supported; arbitrary
+  `.ko` are refused unless they match the published profile. No sound,
+  Wi-Fi or USB function drivers. QEMU/KVM only; no bare-metal verification.
 - **GUI**: DRM/KMS UAPI subset only (`/dev/dri/card0`, dumb buffers,
   modeset, page-flip events; software copy to the GOP scanout, no
   vsync/tearing protection); no Wayland/X11 *servers* in the kernel

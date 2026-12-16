@@ -34,11 +34,11 @@ pub fn alloc_frame()->Option<u64>{
 
 pub fn free_frame(pa:u64)->Result<(),i64>{if pa&(PAGE_SIZE-1)!=0{return Err(crate::errno::EINVAL)}let mut s=ALLOC.lock();if s.free_len==RECYCLED{return Err(crate::errno::ENOMEM)}if s.free[..s.free_len].contains(&pa){return Err(crate::errno::EINVAL)}let i=s.free_len;s.free[i]=pa;s.free_len+=1;Ok(())}
 
-/* Contiguous physical run for coherent DMA (Slop DMA core). Bump-allocated
-   from range tails so the frames are guaranteed consecutive; freed pages go
-   back to the general free list (reuse need not stay contiguous). */
+/* Contiguous physical run for coherent DMA and bounded large kernel buffers.
+   Bump-allocated from range tails so the frames are guaranteed consecutive;
+   freed pages go back to the general free list (reuse need not stay contiguous). */
 pub fn alloc_contiguous(pages: usize)->Option<u64>{
- if pages==0||pages>1024{return None}
+ if pages==0||pages>8192{return None}
  let mut base=None;
  {
   let mut s=ALLOC.lock();

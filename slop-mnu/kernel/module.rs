@@ -164,7 +164,7 @@ fn cur_cr3() -> u64 {
 /* Translate a module VA to a direct-map pointer for the write path.
    Reads/writes go through the RW alias; execution uses the RX mapping,
    so fetch never observes a partially-written instruction stream. */
-fn module_write_ptr(base: u64, frames: &[u64; 256], va: u64) -> *mut u8 {
+fn module_write_ptr(base: u64, frames: &[u64], va: u64) -> *mut u8 {
     let off = va.wrapping_sub(base);
     let pi = (off / 4096) as usize;
     let po = (off % 4096) as usize;
@@ -175,7 +175,7 @@ fn module_write_ptr(base: u64, frames: &[u64; 256], va: u64) -> *mut u8 {
    page's direct-map address would overflow into unrelated physical memory
    (and leave later pages unwritten). All multi-byte accesses go through
    these page-by-page helpers. */
-fn module_write_bytes(base: u64, frames: &[u64; 256], mut va: u64, buf: &[u8]) {
+fn module_write_bytes(base: u64, frames: &[u64], mut va: u64, buf: &[u8]) {
     let mut o = 0usize;
     while o < buf.len() {
         let po = (va & 4095) as usize;
@@ -186,7 +186,7 @@ fn module_write_bytes(base: u64, frames: &[u64; 256], mut va: u64, buf: &[u8]) {
         o += chunk;
     }
 }
-fn module_zero(base: u64, frames: &[u64; 256], mut va: u64, mut len: u64) {
+fn module_zero(base: u64, frames: &[u64], mut va: u64, mut len: u64) {
     while len > 0 {
         let po = (va & 4095) as usize;
         let chunk = core::cmp::min(4096 - po, len as usize);
@@ -196,7 +196,7 @@ fn module_zero(base: u64, frames: &[u64; 256], mut va: u64, mut len: u64) {
         len -= chunk as u64;
     }
 }
-fn module_read_u64(base: u64, frames: &[u64; 256], va: u64) -> u64 {
+fn module_read_u64(base: u64, frames: &[u64], va: u64) -> u64 {
     let mut b = [0u8; 8];
     let mut o = 0usize;
     let mut v = va;
@@ -209,6 +209,35 @@ fn module_read_u64(base: u64, frames: &[u64; 256], va: u64) -> u64 {
         o += chunk;
     }
     u64::from_le_bytes(b)
+}
+
+/* Roll back partially allocated module text/data on every parse or relocation
+   error. The frame-index table is temporary; successful modules are later
+   unloaded by walking their virtual range. */
+struct PendingModulePages {
+    root: u64,
+    base: u64,
+    frames: *mut u64,
+    allocated: usize,
+    mapped: usize,
+    committed: bool,
+}
+impl Drop for PendingModulePages {
+    fn drop(&mut self) {
+        let root = PageTableRoot { pml4: self.root };
+        let acc = Identity;
+        if !self.committed {
+            for i in 0..self.mapped {
+                let va = self.base + (i * 4096) as u64;
+                if let Ok(pa) = root.unmap_page(&acc, va) { let _ = free_frame(pa); }
+            }
+            for i in self.mapped..self.allocated {
+                let pa = unsafe { core::ptr::read_unaligned(self.frames.add(i)) };
+                let _ = free_frame(pa);
+            }
+        }
+        if !self.frames.is_null() { crate::kheap::kfree(self.frames as *mut u8); }
+    }
 }
 
 /* Read a section header field block. shoff/shentsize/shnum/shstrndx drive it. */
@@ -800,14 +829,19 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     }
     let base = MODULE_NEXT.fetch_add((total_pages * 4096) as u64, Ordering::SeqCst);
     if base + (total_pages * 4096) as u64 > MODULE_END { return Err("module area exhausted"); }
+    let frame_bytes = total_pages.checked_mul(core::mem::size_of::<u64>()).ok_or("frame table overflow")?;
+    let frame_map = crate::kheap::kzalloc(frame_bytes) as *mut u64;
+    if frame_map.is_null() { return Err("oom frame table"); }
+    let root = PageTableRoot { pml4: cur_cr3() };
+    let mut pending = PendingModulePages {
+        root: root.pml4, base, frames: frame_map, allocated: 0, mapped: 0, committed: false,
+    };
     // Map with final perms immediately (RX text, RW data). All writes go
     // through the direct-map alias, never through the executable mapping,
     // so there is no self-modifying-code window for fetch staleness.
-    let root = PageTableRoot { pml4: cur_cr3() };
     let acc = Identity;
     let mut va = base;
-    let mut frames: [u64; 256] = [0; 256];
-    let mut nframes = 0usize;
+    let frames_mut = unsafe { core::slice::from_raw_parts_mut(frame_map, total_pages) };
     let mut is_text = [false; 128];
     for i in 0..shnum {
         if !secs[i].used { continue; }
@@ -817,12 +851,15 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         let pages = (secs[i].size / 4096) as usize;
         for _ in 0..pages {
             let pa = alloc_frame().ok_or("oom")?;
-            if nframes < 256 { frames[nframes] = pa; nframes += 1; }
+            frames_mut[pending.allocated] = pa;
+            pending.allocated += 1;
             let flags = PRESENT | if rx { 0 } else { WRITABLE | NX };
             root.map_page(&acc, va, pa, flags).map_err(|_| "map failed")?;
+            pending.mapped += 1;
             va += 4096;
         }
     }
+    let frames = unsafe { core::slice::from_raw_parts(frame_map, total_pages) };
     // Assign VAs in order (recompute cleanly).
 
     let mut cur = base;
@@ -834,11 +871,11 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         // Copy content via direct map (NOBITS stays zeroed; frames may be dirty).
         // Page-by-page: frames are scattered, a spanning copy would corrupt
         // unrelated physical memory past the first page.
-        module_zero(base, &frames, secs[i].va, secs[i].size);
+        module_zero(base, frames, secs[i].va, secs[i].size);
         let sh = read_shdr(img, shoff, shentsize, i)?;
         if sh.stype != SHT_NOBITS && sh.size > 0 {
             let src = sec_bytes(img, &sh)?;
-            module_write_bytes(base, &frames, secs[i].va, src);
+            module_write_bytes(base, frames, secs[i].va, src);
         }
     }
     // Apply RELA sections. Relocations against non-allocated sections
@@ -908,10 +945,10 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
             match typ {
                 R_64 => {
                     let v = sva.wrapping_add(addend as u64);
-                    module_write_bytes(base, &frames, loc, &v.to_le_bytes());
+                    module_write_bytes(base, frames, loc, &v.to_le_bytes());
                     // Read-back verification: catches mapping/aliasing bugs
                     // where the write lands elsewhere than the fetch path.
-                    let back = module_read_u64(base, &frames, loc);
+                    let back = module_read_u64(base, frames, loc);
                     if back != v {
                         crate::println!("module: RELOC MISMATCH loc={:#x} wrote={:#x} read={:#x}", loc, v, back);
                         return Err("reloc verify failed");
@@ -924,7 +961,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                         crate::println!("module: R_32 overflow sym='{}' value={:#x} (needs high alias or large model)", nm, v);
                         return Err("reloc overflow");
                     }
-                    module_write_bytes(base, &frames, loc, &(v as u32).to_le_bytes());
+                    module_write_bytes(base, frames, loc, &(v as u32).to_le_bytes());
                 }
                 R_32S => {
                     let v = (sva as i64).wrapping_add(addend);
@@ -933,7 +970,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                         crate::println!("module: R_32S overflow sym='{}' value={:#x} (needs high alias)", nm, v as u64);
                         return Err("reloc overflow");
                     }
-                    module_write_bytes(base, &frames, loc, &(v as u32).to_le_bytes());
+                    module_write_bytes(base, frames, loc, &(v as u32).to_le_bytes());
                 }
                 R_PC32 | R_PLT32 => {
                     // Linux per-CPU (%gs) compat: distro .ko accesses per-cpu
@@ -954,7 +991,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                             // or 3 (7B insn) bytes before. Check REX+modrm.
                             let mut is_gs = false;
                             if offset >= 4 {
-                                let w = module_read_u64(base, &frames, loc.wrapping_sub(4));
+                                let w = module_read_u64(base, frames, loc.wrapping_sub(4));
                                 let b0 = (w & 0xff) as u8;
                                 let b1 = ((w >> 8) & 0xff) as u8;
                                 let b3 = ((w >> 24) & 0xff) as u8;
@@ -976,12 +1013,12 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                         crate::println!("module: PC32 overflow sym='{}' delta={:#x}", nm, v as u64);
                         return Err("reloc overflow");
                     }
-                    module_write_bytes(base, &frames, loc, &(v as u32).to_le_bytes());
+                    module_write_bytes(base, frames, loc, &(v as u32).to_le_bytes());
                 }
                 R_PC64 => {
                     let v = (sva as i64).wrapping_add(addend).wrapping_sub(p as i64);
-                    module_write_bytes(base, &frames, loc, &v.to_le_bytes());
-                    let back = module_read_u64(base, &frames, loc);
+                    module_write_bytes(base, frames, loc, &v.to_le_bytes());
+                    let back = module_read_u64(base, frames, loc);
                     if back != v as u64 {
                         crate::println!("module: RELOC MISMATCH loc={:#x} wrote={:#x} read={:#x}", loc, v as u64, back);
                         return Err("reloc verify failed");
@@ -1041,7 +1078,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         let sh = read_shdr(img, shoff, shentsize, i)?;
         if let Ok(nm) = cstr(shstrtab, sh.name as usize) {
             if nm == ".init.text" {
-                let basep = module_write_ptr(base, &frames, secs[i].va) as *const u8;
+                let basep = module_write_ptr(base, frames, secs[i].va) as *const u8;
                 let mut hb = [0u8; 32];
                 for k in 0..32 {
                     hb[k] = unsafe { core::ptr::read_volatile(basep.add(k)) };
@@ -1057,7 +1094,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         let sh = read_shdr(img, shoff, shentsize, i)?;
         if let Ok(nm) = cstr(shstrtab, sh.name as usize) {
             if nm == ".data" {
-                let basep = module_write_ptr(base, &frames, secs[i].va) as *const u64;
+                let basep = module_write_ptr(base, frames, secs[i].va) as *const u64;
                 for k in 0..2usize {
                     let v = unsafe { core::ptr::read_unaligned(basep.add(k)) };
                     crate::println!("module: .data[{}]={:#x}", k, v);
@@ -1084,7 +1121,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                     crate::println!("module: .data VA-OK {:#x}", v);
                 }
                 // Also compare direct-map read at same PA (alias coherence).
-                let wptr = module_write_ptr(base, &frames, secs[i].va);
+                let wptr = module_write_ptr(base, frames, secs[i].va);
                 let w = unsafe { core::ptr::read_volatile(wptr as *const u64) };
                 if w != v {
                     crate::println!("module: ALIAS MISMATCH va={:#x} vs direct={:#x}", v, w);
@@ -1119,12 +1156,12 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         // failed init registered (exit won't run, so no normal cleanup).
         crate::linux_compat::force_unregister_all_irqs();
         crate::linux_compat::force_unregister_all_pci();
-        unload_pages(base, total_pages);
         let mut mods = MODS.lock();
         mods[slot] = EMPTY_MOD;
         crate::println!("module: {} init failed rc={}", modname, rc);
         return Err("init failed");
     }
+    pending.committed = true;
     crate::println!("module: {} loaded @ {:#x} ({} pages)", modname, base, total_pages);
     Ok(())
 }
@@ -1176,40 +1213,67 @@ pub fn unload(name: &str) -> Result<(), i64> {
 }
 
 /* ---- Syscall entry points (bytes from user) ---- */
-/* Staging buffer for .ko files (no global allocator in-kernel yet).
-   Serialized by lock; 256 KiB cap keeps real-world test drivers loadable
-   while large vendor drivers fail cleanly until demand paging lands. */
-/* Staging buffer for the incoming .ko image. Unstripped distro modules
-   with debug info are megabytes; refuse only absurd sizes. */
-const STAGE_MAX: usize = 4 * 1024 * 1024;
-static mut STAGE: [u8; STAGE_MAX] = [0; STAGE_MAX];
+/* Bounded, dynamically-grown staging for incoming .ko files. The pinned
+   NVIDIA 595.91.07 nvidia.ko is about 20.1 MiB; cap at just under 32 MiB
+   (the contiguous-kmalloc ceiling) while avoiding a permanent BSS tax. */
+const STAGE_INITIAL: usize = 64 * 1024;
+const STAGE_MAX: usize = 32 * 1024 * 1024 - crate::kheap::PAGE;
 static STAGE_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
 fn stage_load(mut read: impl FnMut(&mut [u8]) -> Result<usize, i64>) -> Result<usize, i64> {
     let _g = STAGE_LOCK.lock();
+    let mut stage = crate::kheap::kmalloc(STAGE_INITIAL);
+    if stage.is_null() { return Err(crate::errno::ENOMEM); }
+    let mut capacity = STAGE_INITIAL;
     let mut total = 0usize;
-    loop {
-        if total >= STAGE_MAX { return Err(crate::errno::EFBIG); }
-        let buf = unsafe { &mut STAGE[total..] };
+    let staged = loop {
+        if total == capacity {
+            if capacity == STAGE_MAX {
+                let mut extra = [0u8; 1];
+                match read(&mut extra) {
+                    Ok(0) => break Ok(total),
+                    Ok(_) => break Err(crate::errno::EFBIG),
+                    Err(e) if total == 0 => break Err(e),
+                    Err(_) => break Ok(total),
+                }
+            }
+            let next_capacity = capacity.saturating_mul(2).min(STAGE_MAX);
+            let next = crate::kheap::kmalloc(next_capacity);
+            if next.is_null() { break Err(crate::errno::ENOMEM); }
+            unsafe { core::ptr::copy_nonoverlapping(stage, next, total); }
+            crate::kheap::kfree(stage);
+            stage = next;
+            capacity = next_capacity;
+        }
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(stage.add(total), capacity - total)
+        };
         match read(buf) {
-            Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(0) => break Ok(total),
+            Ok(n) if n <= capacity - total => total += n,
+            Ok(_) => break Err(crate::errno::EIO),
             Err(e) => {
-                if total == 0 { return Err(e); }
-                break;
+                if total == 0 { break Err(e); }
+                break Ok(total);
             }
         }
-    }
-    if total < 64 { return Err(crate::errno::EINVAL); }
-    // Copy out? No: parse + load synchronously under the lock (brief).
-    let r = load_ko(unsafe { &STAGE[..total] });
-    match r {
-        Ok(()) => Ok(0),
-        Err(e) => {
-            crate::println!("module: load failed: {}", e);
-            Err(crate::errno::ENOEXEC)
+    };
+    let result = match staged {
+        Ok(n) if n >= 64 => {
+            let image = unsafe { core::slice::from_raw_parts(stage, n) };
+            match load_ko(image) {
+                Ok(()) => Ok(0),
+                Err(e) => {
+                    crate::println!("module: load failed: {}", e);
+                    Err(crate::errno::ENOEXEC)
+                }
+            }
         }
-    }
+        Ok(_) => Err(crate::errno::EINVAL),
+        Err(e) => Err(e),
+    };
+    crate::kheap::kfree(stage);
+    result
 }
 
 /* finit_module(fd, uargs, flags): read the .ko from fd, load it. */
@@ -1232,9 +1296,10 @@ pub fn sys_finit_module(fd: usize, _uargs: usize, _flags: u64) -> i64 {
 
 /* init_module(image, len): legacy; image is a user pointer. */
 pub fn sys_init_module(image: usize, len: usize) -> i64 {
-    if image == 0 || len == 0 || len > STAGE_MAX {
+    if image == 0 || len == 0 {
         return crate::errno::neg(crate::errno::EINVAL);
     }
+    if len > STAGE_MAX { return crate::errno::neg(crate::errno::EFBIG); }
     let mut done = 0usize;
     let r = stage_load(|buf| {
         let n = core::cmp::min(buf.len(), len - done);
