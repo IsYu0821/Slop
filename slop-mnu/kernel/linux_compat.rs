@@ -8,6 +8,7 @@
 //! drivers must poll), no full `struct pci_dev` (vendor/device filled, the
 //! rest zeroed; real HW drivers needing irq/resource fields come later).
 use crate::sync::IrqSpinLock;
+use crate::driver::pci::ConfigAccess;
 use core::sync::atomic::{AtomicU64, Ordering};
 /* Naked stack-aligning export wrappers for functions whose compiled body
    contains SSE stack spills: Linux .ko callers may enter with RSP%16==0
@@ -703,34 +704,71 @@ pub struct PciDriver {
     pub remove: Option<unsafe extern "sysv64" fn(*mut PciDev)>,
     // (further fields ignored: suspend/remove/shutdown/... not called by us)
 }
-// Minimal pci_dev: real prefix (bus_list/bus/subordinate/sysdata/procent/
-// slot/devfn/vendor/device/...) then Slop-private area. Offsets vendor@60
-// device@62 verified against host headers; irq/resource left for future HW
-// drivers. Bytes 64.. hold Slop's BDF + drvdata (never read by Linux ABI).
+// Linux 7.0.0-38 struct pci_dev layout (BTF size 2768): key fields at
+// bus@0x10, devfn@0x38, vendor@0x3c/device@0x3e, subsystem@0x40/0x42,
+// class@0x44, revision@0x48, hdr_type@0x49, embedded struct device@0xd0
+// (driver_data@0x148), cfg_size@0x3f8, irq@0x3fc, resource[17]@0x400.
+// Slop-private bookkeeping lives past the Linux ABI end so module code
+// never sees foreign fields at Linux-visible offsets.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LinuxResource {
+    pub start: u64,
+    pub end: u64,
+    pub name: u64,
+    pub flags: u64,
+    pub desc: u64,
+    pub parent: u64,
+    pub sibling: u64,
+    pub child: u64,
+}
+const NO_LINUX_RESOURCE: LinuxResource = LinuxResource {
+    start: 0, end: 0, name: 0, flags: 0, desc: 0, parent: 0, sibling: 0, child: 0,
+};
 #[repr(C)]
 pub struct PciDev {
-    _pad0: [u8; 60],
-    pub vendor: u16,
-    pub device: u16,
-    pub bdf: u32,      // bus<<16 | dev<<8 | func (Slop-private)
-    pub msi_base: u8,  // MSI pool base vector (0 if none)
-    pub msi_count: u8, // MSI vectors allocated
-    pub intx_vec: u8,  // INTx vector (0 if none; level-triggered via IOAPIC)
-    pub _pad1: u8,
-    pub drvdata: u64,  // Slop-private (pci_set/get_drvdata)
-    _rest: [u8; 432],
+    _pad0: [u8; 0x10],
+    pub bus: u64,                 // fake struct pci_bus pointer
+    _pad18: [u8; 0x20],           // 0x18..0x38
+    pub devfn: u32,               // 0x38
+    pub vendor: u16,              // 0x3c
+    pub device: u16,              // 0x3e
+    pub subsystem_vendor: u16,    // 0x40
+    pub subsystem_device: u16,    // 0x42
+    pub class: u32,               // 0x44 (class<<16|subclass<<8|progif)
+    pub revision: u8,             // 0x48
+    pub hdr_type: u8,             // 0x49
+    _pad4a: [u8; 0x3ae],          // 0x4a..0x3f8 (embedded dev starts 0xd0)
+    pub cfg_size: u32,            // 0x3f8
+    pub irq: u32,                 // 0x3fc
+    pub resource: [LinuxResource; 17], // 0x400..0x840
+    _pad840: [u8; 0x290],         // 0x840..0xad0 (Linux end)
+    // Slop-private tail (after struct pci_dev end):
+    pub slop_bdf: u32,
+    pub slop_msi_base: u8,
+    pub slop_msi_count: u8,
+    pub slop_intx_vec: u8,
+    _slop_pad: u8,
+    pub slop_bus_alloc: u64,
 }
-const _: () = assert!(core::mem::size_of::<PciDev>() == 512);
+const _: () = assert!(core::mem::size_of::<PciDev>() == 2784);
+const _: () = assert!(core::mem::offset_of!(PciDev, vendor) == 60);
+const _: () = assert!(core::mem::offset_of!(PciDev, cfg_size) == 0x3f8);
+const _: () = assert!(core::mem::offset_of!(PciDev, irq) == 0x3fc);
+const _: () = assert!(core::mem::offset_of!(PciDev, resource) == 0x400);
 impl PciDev {
     fn bdf_of(&self) -> crate::driver::pci::Bdf {
         crate::driver::pci::Bdf {
             segment: 0,
-            bus: ((self.bdf >> 16) & 0xff) as u8,
-            device: ((self.bdf >> 8) & 0xff) as u8,
-            function: (self.bdf & 0xff) as u8,
+            bus: ((self.slop_bdf >> 16) & 0xff) as u8,
+            device: ((self.slop_bdf >> 8) & 0xff) as u8,
+            function: (self.slop_bdf & 0xff) as u8,
         }
     }
 }
+const PCI_CLASS_DISPLAY: u32 = 0x03;
+const PCI_SUBCLASS_VGA: u32 = 0x00;
+const PCI_CLASS_3D: u32 = 0x0302;
 
 fn drv_name(drv: u64) -> [u8; 48] {
     let mut n = [0u8; 48];
@@ -805,6 +843,113 @@ fn track_linux_pci_drv(drv: u64) {
     if t.iter().any(|&d| d == drv) { return; }
     if let Some(s) = t.iter_mut().find(|s| **s == 0) { *s = drv; }
 }
+/* Fill the Linux-visible pci_dev fields from real PCI config space. The
+   Slop PCI core enumerates config directly; this materializes the stable
+   pci_dev view Linux drivers expect (resources, class/subsystem, irq). */
+static PCI_SYSDATA_ZERO: [u8; 40] = [0; 40];
+fn init_linux_pci_dev(pd: *mut PciDev, bdf: crate::driver::pci::Bdf, vendor: u16, device: u16) {
+    if pd.is_null() { return; }
+    unsafe {
+        (*pd).devfn = ((bdf.device as u32) << 3) | (bdf.function as u32);
+        (*pd).vendor = vendor;
+        (*pd).device = device;
+        (*pd).cfg_size = 256;
+        (*pd).resource = [NO_LINUX_RESOURCE; 17];
+    }
+    let sub = pci_cfg_read32(pd, 0x2c);
+    let cls = pci_cfg_read32(pd, 0x08);
+    let hdr = pci_cfg_read32(pd, 0x0c);
+    unsafe {
+        (*pd).subsystem_vendor = (sub & 0xffff) as u16;
+        (*pd).subsystem_device = ((sub >> 16) & 0xffff) as u16;
+        (*pd).revision = (cls & 0xff) as u8;
+        (*pd).class = cls & 0xffff_ff00;
+        (*pd).hdr_type = ((hdr >> 16) & 0xff) as u8;
+        if let Some(gsi) = crate::driver::pci::legacy_gsi(bdf) {
+            (*pd).irq = gsi;
+        }
+    }
+    // Linux pci_dev capability offsets used directly by drivers/tests:
+    // pm_cap@0xac, ctrl/msi/msix/pcie offsets at 0x6f/0x70/0x6e.
+    let (pm, msi, pcie, msix) = unsafe {
+        (pci_find_capability(pd, 0x01), pci_find_capability(pd, 0x05),
+         pci_find_capability(pd, 0x10), pci_find_capability(pd, 0x11))
+    };
+    unsafe {
+        let base = pd as *mut u8;
+        if pm != 0 { core::ptr::write_volatile(base.add(0xac), pm); }
+        if pcie != 0 { core::ptr::write_volatile(base.add(0x6e), pcie); }
+        if msi != 0 { core::ptr::write_volatile(base.add(0x6f), msi); }
+        if msix != 0 { core::ptr::write_volatile(base.add(0x70), msix); }
+    }
+    // Fake pci_bus (size 1112): sysdata@0xc8 -> pci_sysdata{domain=0},
+    // number@0xd8, primary/secondary/subordinate@0xd9..0xdb.
+    let busmem = crate::kheap::kzalloc(1112);
+    if !busmem.is_null() {
+        unsafe {
+            core::ptr::write_volatile(busmem.add(0xc8) as *mut u64,
+                core::ptr::addr_of!(PCI_SYSDATA_ZERO) as u64);
+            core::ptr::write_volatile(busmem.add(0xd8), bdf.bus);
+            core::ptr::write_volatile(busmem.add(0xd9), bdf.bus);
+            core::ptr::write_volatile(busmem.add(0xda), bdf.bus);
+            core::ptr::write_volatile(busmem.add(0xdb), bdf.bus);
+            (*pd).bus = busmem as u64;
+            (*pd).slop_bus_alloc = busmem as u64;
+        }
+    }
+    // Embedded struct device (pci_dev+0xd0): bus pointer identifies it as a
+    // PCI device (dev_is_pci), and dma_mask points at pci_dev->dma_mask@0x88.
+    unsafe {
+        let base = pd as *mut u8;
+        core::ptr::write_volatile(base.add(0xd0 + 0x60) as *mut u64,
+            core::ptr::addr_of_mut!(pci_bus_type) as u64); // dev.bus@0x130
+        core::ptr::write_volatile(base.add(0x88) as *mut u64, 0xffff_ffff_ffff_ffff);
+        core::ptr::write_volatile(base.add(0xd0 + 0x258) as *mut u64, base.add(0x88) as u64);
+        core::ptr::write_volatile(base.add(0xd0 + 0x260) as *mut u64, 0xffff_ffff_ffff_ffff);
+    }
+    // Populate BAR resources with real base/size/flags read from config.
+    const IORESOURCE_IO: u64 = 0x100;
+    const IORESOURCE_MEM: u64 = 0x200;
+    const IORESOURCE_PREFETCH: u64 = 0x2000;
+    const IORESOURCE_MEM_64: u64 = 0x0010_0000;
+    let mut i = 0u8;
+    while i < 6 {
+        let off = 0x10u16 + 4 * (i as u16);
+        let lo = pci_cfg_read32(pd, off);
+        if lo == 0 || lo == 0xffff_ffff { i += 1; continue; }
+        let is_io = lo & 1 != 0;
+        let kind = (lo >> 1) & 3;
+        let is64 = !is_io && kind == 2;
+        let size = crate::driver::pci::bar_size(&crate::driver::pci::Cam, bdf, i);
+        if is_io {
+            let base = (lo & 0xffff_fffc) as u64;
+            if size != 0 && base != 0 {
+                unsafe { (*pd).resource[i as usize] = LinuxResource {
+                    start: base, end: base + size - 1, name: 0,
+                    flags: IORESOURCE_IO, desc: 0, parent: 0, sibling: 0, child: 0,
+                }; }
+            }
+            i += 1;
+            continue;
+        }
+        let mut base = (lo & 0xffff_fff0) as u64;
+        if is64 && i < 5 {
+            let hi = pci_cfg_read32(pd, off + 4);
+            base |= (hi as u64) << 32;
+        }
+        if size != 0 && base != 0 {
+            let mut flags = IORESOURCE_MEM;
+            if lo & 8 != 0 { flags |= IORESOURCE_PREFETCH; }
+            if is64 { flags |= IORESOURCE_MEM_64; }
+            unsafe { (*pd).resource[i as usize] = LinuxResource {
+                start: base, end: base + size - 1, name: 0,
+                flags, desc: 0, parent: 0, sibling: 0, child: 0,
+            }; }
+        }
+        // A 64-bit BAR consumes the next config slot as its upper half.
+        i += if is64 { 2 } else { 1 };
+    }
+}
 fn slop_pci_probe_shim(bdf: crate::driver::pci::Bdf, vendor: u16, device: u16, opaque: u64) -> i32 {
     if opaque == 0 { return -22; }
     let lp = unsafe { &*(opaque as *const PciDriver) };
@@ -814,22 +959,20 @@ fn slop_pci_probe_shim(bdf: crate::driver::pci::Bdf, vendor: u16, device: u16, o
     if !lp.id_table.is_null() {
         for k in 0..64 {
             let e = unsafe { &*lp.id_table.add(k) };
-            if e.vendor == 0 && e.device == 0 && e.subvendor == 0 && e.subdevice == 0 && e.class == 0 { break; }
-            let vm = e.vendor == 0xffff_ffff || e.vendor == 0xffff || (e.vendor as u16) == vendor || e.vendor == 0;
-            let dm = e.device == 0xffff_ffff || e.device == 0xffff || (e.device as u16) == device || e.device == 0;
-            if vm && dm { matched = e as *const PciDeviceId; break; }
+            if e.vendor == 0 && e.device == 0 && e.subvendor == 0 && e.subdevice == 0
+                && e.class == 0 && e.class_mask == 0 { break; }
+            if pci_id_matches(e, bdf, vendor, device) { matched = e as *const PciDeviceId; break; }
         }
     }
     if matched.is_null() { return -19; } // -ENODEV
-    // Compat pci_dev on the heap (512B, real vendor/device/BDF prefix).
-    let mem = crate::kheap::kzalloc(512);
+    // Compat pci_dev on the heap with the real Linux 2768-byte layout.
+    let mem = crate::kheap::kzalloc(core::mem::size_of::<PciDev>());
     if mem.is_null() { return -12; }
     let pd = mem as *mut PciDev;
     unsafe {
-        (*pd).vendor = vendor;
-        (*pd).device = device;
-        (*pd).bdf = ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32);
+        (*pd).slop_bdf = ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32);
     }
+    init_linux_pci_dev(pd, bdf, vendor, device);
     let rc = unsafe { probe(pd, matched) };
     if rc != 0 {
         crate::println!("pci: linux probe {:04x}:{:04x} rc={}", vendor, device, rc);
@@ -868,11 +1011,18 @@ fn unbind_linux_pci_dev(dev: u64) {
     // Free MSI vectors owned by this device (disables MSI at the device).
     let pd = dev as *mut PciDev;
     let bdf = unsafe {
-        let b = (*pd).bdf;
+        let b = (*pd).slop_bdf;
         crate::driver::pci::Bdf { segment: 0, bus: ((b >> 16) & 0xff) as u8, device: ((b >> 8) & 0xff) as u8, function: (b & 0xff) as u8 }
     };
     crate::driver::pci::msi_free_vector(bdf);
-    unsafe { (*pd).msi_base = 0; (*pd).msi_count = 0; }
+    unsafe {
+        (*pd).slop_msi_base = 0;
+        (*pd).slop_msi_count = 0;
+        if (*pd).slop_bus_alloc != 0 {
+            crate::kheap::kfree((*pd).slop_bus_alloc as *mut u8);
+            (*pd).slop_bus_alloc = 0;
+        }
+    }
     crate::kheap::kfree(dev as *mut u8);
 }
 
@@ -1000,12 +1150,13 @@ pub unsafe extern "sysv64" fn pci_clear_master(dev: *mut PciDev) {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_set_drvdata(dev: *mut PciDev, data: u64) {
     if dev.is_null() { return; }
-    unsafe { (*dev).drvdata = data; }
+    // pci_dev.dev (struct device @0xd0) .driver_data @0x78 => pci_dev+0x148.
+    unsafe { core::ptr::write_unaligned((dev as *mut u8).add(0x148) as *mut u64, data); }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_get_drvdata(dev: *mut PciDev) -> u64 {
     if dev.is_null() { return 0; }
-    unsafe { (*dev).drvdata }
+    unsafe { core::ptr::read_unaligned((dev as *const u8).add(0x148) as *const u64) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_ioremap_bar(dev: *mut PciDev, nr: u64) -> u64 {
@@ -1021,15 +1172,13 @@ pub unsafe extern "sysv64" fn pci_iounmap(_dev: *mut PciDev, addr: u64) {
 
 /* ================= MMIO ================= */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn ioremap(phys: u64, _size: u64) -> u64 {
-    // Direct-map aliases are WB-cached RAM mappings; using them for MMIO
-    // silently corrupts device interaction. Until the Slop PCI/DMA core
-    // provides real UC mappings, fail closed so drivers error out cleanly.
-    crate::println!("mmio: ioremap {:#x} denied (no UC mapping yet)", phys);
-    0
+pub unsafe extern "sysv64" fn ioremap(phys: u64, size: u64) -> u64 {
+    crate::driver::pci::ioremap_pa(phys, size)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn iounmap(_addr: u64) {}
+pub unsafe extern "sysv64" fn iounmap(addr: u64) {
+    crate::driver::pci::iounmap_bar(addr);
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn ioread8(addr: u64) -> u8 { unsafe { core::ptr::read_volatile(addr as *const u8) } }
 #[unsafe(no_mangle)]
@@ -1048,15 +1197,39 @@ pub unsafe extern "sysv64" fn iowrite32(v: u32, addr: u64) { unsafe { core::ptr:
 // Linux irq_handler_t: fn(int irq, void *dev_id) -> irqreturn_t (1=HANDLED).
 // Slop core takes fn(u8, u64)->bool. This trampoline bridges them via a
 // side table keyed by (vector, dev_id); shared IRQs share the vector entry.
-struct LinuxIrq { used: bool, vec: u8, handler: u64, dev_id: u64 }
-const NO_LINUX_IRQ: LinuxIrq = LinuxIrq { used: false, vec: 0, handler: 0, dev_id: 0 };
+struct LinuxIrq { used: bool, vec: u8, handler: u64, dev_id: u64, thread_fn: u64, thread_pid: u64 }
+const NO_LINUX_IRQ: LinuxIrq = LinuxIrq { used: false, vec: 0, handler: 0, dev_id: 0, thread_fn: 0, thread_pid: 0 };
 static LINUX_IRQS: IrqSpinLock<[LinuxIrq; 32]> = IrqSpinLock::new([NO_LINUX_IRQ; 32]);
+static IRQ_THREAD_PENDING: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+fn default_irq_primary(_irq: i32, _dev_id: u64) -> i32 { 2 } // IRQ_WAKE_THREAD
+
+unsafe extern "sysv64" fn irq_thread_entry(index: u64) -> i32 {
+    let i = index as usize;
+    if i >= 32 { return 0; }
+    loop {
+        if IRQ_THREAD_PENDING[i].swap(0, Ordering::AcqRel) == 0 {
+            crate::task::block_current();
+            continue;
+        }
+        let (vec, dev, fnptr, active) = {
+            let t = LINUX_IRQS.lock();
+            let r = &t[i];
+            if r.used && r.thread_fn != 0 {
+                (r.vec, r.dev_id, r.thread_fn, true)
+            } else { (0, 0, 0, false) }
+        };
+        if !active { return 0; }
+        let f: unsafe extern "sysv64" fn(i32, u64) -> i32 = unsafe { core::mem::transmute(fnptr as usize) };
+        let _ = unsafe { f(vec as i32, dev) };
+    }
+}
 
 fn linux_irq_trampoline(vec: u8, dev_id: u64) -> bool {
-    let h = {
+    let (h, tidx, tpid) = {
         let t = LINUX_IRQS.lock();
-        match t.iter().find(|r| r.used && r.vec == vec && r.dev_id == dev_id) {
-            Some(r) => r.handler,
+        match t.iter().enumerate().find(|(_, r)| r.used && r.vec == vec && r.dev_id == dev_id) {
+            Some((i, r)) => (r.handler, i, r.thread_pid),
             None => {
                 crate::println!("irq: trampoline MISS vec={} dev={:#x}", vec, dev_id);
                 return false;
@@ -1068,6 +1241,13 @@ fn linux_irq_trampoline(vec: u8, dev_id: u64) -> bool {
         let f: unsafe extern "sysv64" fn(i32, u64) -> i32 = core::mem::transmute(h as usize);
         f(vec as i32, dev_id)
     };
+    if r == 2 { // IRQ_WAKE_THREAD
+        IRQ_THREAD_PENDING[tidx].store(1, Ordering::Release);
+        if tpid != 0 {
+            crate::task::wake_pid_status(tpid as u32);
+        }
+        return true;
+    }
     r == 1 // IRQ_HANDLED
 }
 
@@ -1080,7 +1260,7 @@ pub const PCI_IRQ_LEGACY: u32 = 1 << 0;
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_alloc_irq_vectors(dev: *mut PciDev, min_vecs: u32, max_vecs: u32, flags: u32) -> i32 {
     if dev.is_null() || min_vecs == 0 || max_vecs == 0 || min_vecs > max_vecs { return -22; }
-    if unsafe { (*dev).msi_base } != 0 || unsafe { (*dev).msi_count } != 0 { return -16; }
+    if unsafe { (*dev).slop_msi_base } != 0 || unsafe { (*dev).slop_msi_count } != 0 { return -16; }
     let bdf = unsafe { (*dev).bdf_of() };
     // MSI first (single vector); INTx legacy via IOAPIC if requested.
     if flags & PCI_IRQ_MSI != 0 {
@@ -1090,7 +1270,7 @@ pub unsafe extern "sysv64" fn pci_alloc_irq_vectors(dev: *mut PciDev, min_vecs: 
             if min_vecs != 1 { return -22; }
             let v = crate::driver::pci::msi_alloc_vector(bdf);
             if v < 0 { return v as i32; }
-            unsafe { (*dev).msi_base = v as u8; (*dev).msi_count = 1; }
+            unsafe { (*dev).slop_msi_base = v as u8; (*dev).slop_msi_count = 1; }
             return 1;
         }
     }
@@ -1100,16 +1280,16 @@ pub unsafe extern "sysv64" fn pci_alloc_irq_vectors(dev: *mut PciDev, min_vecs: 
     if min_vecs != 1 { return -22; }
     const INTX_VECTOR: u8 = 0x58;
     if crate::driver::pci::legacy_route(bdf, INTX_VECTOR).is_err() { return -19; }
-    unsafe { (*dev).intx_vec = INTX_VECTOR; }
+    unsafe { (*dev).slop_intx_vec = INTX_VECTOR; }
     1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_irq_vector(dev: *mut PciDev, n: u32) -> u32 {
     if dev.is_null() { return 0; }
-    let base = unsafe { (*dev).msi_base };
-    let cnt = unsafe { (*dev).msi_count };
+    let base = unsafe { (*dev).slop_msi_base };
+    let cnt = unsafe { (*dev).slop_msi_count };
     if base != 0 && n < cnt as u32 { return base.wrapping_add(n as u8) as u32; }
-    let iv = unsafe { (*dev).intx_vec };
+    let iv = unsafe { (*dev).slop_intx_vec };
     if iv != 0 && n == 0 { return iv as u32; }
     0
 }
@@ -1118,25 +1298,28 @@ pub unsafe extern "sysv64" fn pci_free_irq_vectors(dev: *mut PciDev) {
     if dev.is_null() { return; }
     let bdf = unsafe { (*dev).bdf_of() };
     crate::driver::pci::msi_free_vector(bdf);
-    if unsafe { (*dev).intx_vec } != 0 {
+    if unsafe { (*dev).slop_intx_vec } != 0 {
         crate::driver::pci::legacy_unroute(bdf);
-        unsafe { (*dev).intx_vec = 0; }
+        unsafe { (*dev).slop_intx_vec = 0; }
     }
-    unsafe { (*dev).msi_base = 0; (*dev).msi_count = 0; }
+    unsafe { (*dev).slop_msi_base = 0; (*dev).slop_msi_count = 0; }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
-    linux_request_irq(irq, handler, flags, name, dev_id)
+    linux_request_irq(irq, handler, 0, flags, name, dev_id)
 }
-/// Real Linux entry: threaded handler unsupported (fail safe if non-NULL);
-/// NULL thread_fn behaves exactly like request_irq.
+/// Threaded IRQ: primary handler runs in hard IRQ context; returning
+/// IRQ_WAKE_THREAD (2) queues thread_fn on a dedicated kernel task so it
+/// can block (NVIDIA MSI-X uses this for its kthread bottom half).
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn request_threaded_irq(irq: u32, handler: u64, thread_fn: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
-    if thread_fn != 0 { return -22; }
-    linux_request_irq(irq, handler, flags, name, dev_id)
+    linux_request_irq(irq, handler, thread_fn, flags, name, dev_id)
 }
-fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
+fn linux_request_irq(irq: u32, handler: u64, thread_fn: u64, flags: u64, name: *const u8, dev_id: u64) -> i32 {
+    let handler = if handler == 0 && thread_fn != 0 {
+        default_irq_primary as usize as u64
+    } else { handler };
     if irq >= 256 || handler == 0 { return -22; }
     let ret_addr: u64;
     unsafe { core::arch::asm!("mov {}, [rsp]", out(reg)ret_addr, options(nostack, preserves_flags, readonly)); }
@@ -1150,7 +1333,7 @@ fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id
         }
     }
     let shared = (flags & IRQF_SHARED) != 0;
-    {
+    let slot = {
         let mut t = LINUX_IRQS.lock();
         // Duplicate (vec, dev_id) registration without SHARED is -EBUSY.
         for r in t.iter() {
@@ -1158,19 +1341,36 @@ fn linux_request_irq(irq: u32, handler: u64, flags: u64, name: *const u8, dev_id
                 return -16;
             }
         }
-        match t.iter_mut().find(|r| !r.used) {
-            Some(r) => { r.used = true; r.vec = irq as u8; r.handler = handler; r.dev_id = dev_id; }
+        match t.iter_mut().position(|r| !r.used) {
+            Some(i) => {
+                let r = &mut t[i];
+                r.used = true; r.vec = irq as u8; r.handler = handler;
+                r.dev_id = dev_id; r.thread_fn = thread_fn; r.thread_pid = 0;
+                i
+            }
             None => return -12,
         }
-    }
+    };
     // Register the Slop trampoline (shared iff driver asked shared).
     let r = crate::irq::register(irq as u8, linux_irq_trampoline, dev_id, &nm, shared);
     if r != 0 {
-        let mut t = LINUX_IRQS.lock();
-        for e in t.iter_mut() {
-            if e.used && e.vec == irq as u8 && e.dev_id == dev_id { *e = NO_LINUX_IRQ; }
-        }
+        LINUX_IRQS.lock()[slot] = NO_LINUX_IRQ;
         return r;
+    }
+    if thread_fn != 0 {
+        match crate::task::spawn_kernel_arg(irq_thread_entry, slot as u64) {
+            Ok(pid) => {
+                LINUX_IRQS.lock()[slot].thread_pid = pid as u64;
+                // Wake once after pid publication: closes the race where the
+                // worker blocks before an early interrupt could see the pid.
+                crate::task::wake_pid_status(pid);
+            }
+            Err(e) => {
+                let _ = crate::irq::unregister(irq as u8, dev_id);
+                LINUX_IRQS.lock()[slot] = NO_LINUX_IRQ;
+                return e as i32;
+            }
+        }
     }
     crate::println!("linux_request_irq irq={} OK", irq);
     0
@@ -1180,9 +1380,19 @@ pub unsafe extern "sysv64" fn free_irq(irq: u32, dev_id: u64) {
     if irq >= 256 { return; }
     // Slop core waits out in-flight handlers (safe unload).
     let _ = crate::irq::unregister(irq as u8, dev_id);
-    let mut t = LINUX_IRQS.lock();
-    for r in t.iter_mut() {
-        if r.used && r.vec == irq as u8 && r.dev_id == dev_id { *r = NO_LINUX_IRQ; }
+    let mut wake: Option<(usize, u64)> = None;
+    {
+        let mut t = LINUX_IRQS.lock();
+        for (i, r) in t.iter_mut().enumerate() {
+            if r.used && r.vec == irq as u8 && r.dev_id == dev_id {
+                if r.thread_pid != 0 { wake = Some((i, r.thread_pid)); }
+                *r = NO_LINUX_IRQ;
+            }
+        }
+    }
+    if let Some((i, pid)) = wake {
+        IRQ_THREAD_PENDING[i].store(1, Ordering::Release);
+        crate::task::wake_pid_status(pid as u32);
     }
 }
 #[unsafe(no_mangle)]
@@ -1469,7 +1679,7 @@ pub fn selftest_linux_irq() {
 // dma_mask is u64 max (device-specific masks are future work with real BARs).
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_alloc_coherent(_dev: u64, size: usize, dma_handle: *mut u64, _gfp: u32) -> *mut u8 {
-    if dma_handle.is_null() || size == 0 || size > 4 * 1024 * 1024 { return core::ptr::null_mut(); }
+    if dma_handle.is_null() || size == 0 || size > 64 * 1024 * 1024 { return core::ptr::null_mut(); }
     match crate::dma::alloc_coherent(size) {
         Some((va, pa)) => {
             unsafe { core::ptr::write_unaligned(dma_handle, pa) };
@@ -1517,7 +1727,11 @@ pub unsafe extern "sysv64" fn dma_map_sg(dev: u64, sgl: u64, nents: u32, dir: u3
         let off = unsafe { core::ptr::read_unaligned((e as *const u32).add(2)) } as u64;
         let len = unsafe { core::ptr::read_unaligned((e as *const u32).add(3)) } as u64;
         if len == 0 { break; }
-        let pa = (page_link & !0xfff) + (off & 0xfff);
+        let page = page_link & !3u64;
+        let pa = match page_ptr_to_phys(page) {
+            Some(p) => p + off,
+            None => break,
+        };
         unsafe {
             core::ptr::write_unaligned((e as *mut u64).add(2), pa);
             core::ptr::write_unaligned((e as *mut u32).add(6), len as u32);
@@ -1701,7 +1915,7 @@ pub unsafe extern "sysv64" fn sg_init_one(sg: *mut SgEntry, buf: *const u8, len:
     // touching sg), revisited with HW virtqueue backend.
     let pa = crate::arch::x86_64::phys::virt_to_phys(buf as usize as u64);
     unsafe {
-        (*sg).page_link = (pa & !0xfff) as u64;
+        (*sg).page_link = page_token_from_phys(pa & !0xfff);
         (*sg).offset = (pa & 0xfff) as u32;
         (*sg).length = len;
         (*sg).dma_address = 0;
@@ -2414,7 +2628,10 @@ pub unsafe extern "sysv64" fn pgprot_writecombine(prot: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn cachemode2protval(_pcm: u32) -> u64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vmalloc_to_page(_addr: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn vmalloc_to_page(addr: u64) -> u64 {
+    let pa = crate::arch::x86_64::phys::virt_to_phys_full(addr);
+    if pa == 0 { 0 } else { page_token_from_phys(pa & !0xfff) }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_max_mapping_size(_dev: u64) -> usize {
     rsp_mark(b"SPm");
@@ -2431,6 +2648,8 @@ pub static mut this_cpu_off: u64 = 0; // no per-CPU offset area yet (phase-2)
 pub static mut __preempt_count: u32 = 0; // non-preemptive init context
 pub static mut const_current_task: u64 = 0; // no task_struct yet (phase-2)
 pub static VMEMMAP_BASE_VAL: u64 = 0xffff_ea00_0000_0000;
+pub const LINUX_STRUCT_PAGE_SIZE: u64 = 64;
+fn page_token_from_phys(pa: u64) -> u64 { VMEMMAP_BASE_VAL + ((pa >> 12) * LINUX_STRUCT_PAGE_SIZE) }
 pub static mut boot_cpu_data: [u8; 336] = [0; 336]; // cpuinfo_x86.size=336 (BTF)
 pub static mut iomem_resource: [u8; 64] = [0; 64]; // resource.size=64 (BTF)
 pub static mut pci_bus_type: [u8; 168] = [0; 168]; // bus_type.size=168 (BTF)
@@ -2493,16 +2712,90 @@ pub unsafe extern "sysv64" fn cc_mkdec(val: u64) -> u64 {
     val // No confidential-compute memory encryption on Slop: identity.
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn is_vmalloc_addr(_x: u64) -> bool {
-    false // No vmalloc area exists; every module address is kheap/direct-map.
+pub unsafe extern "sysv64" fn is_vmalloc_addr(x: u64) -> bool {
+    x >= VMAP_BASE && x < VMAP_END
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn is_virtio_device(_dev: u64) -> bool {
     false // No virtio bus instance is registered yet (bus-model phase).
 }
+/* ---- PCI device lookup cache (pci_get_*): stable compat pci_dev objects
+   for enumerated devices, filled from config space like probe devices. ---- */
+#[derive(Clone, Copy)]
+struct LookupPci { dev: u64, bdf: u32 }
+const NO_LOOKUP_PCI: LookupPci = LookupPci { dev: 0, bdf: 0 };
+static PCI_LOOKUP: IrqSpinLock<[LookupPci; 64]> = IrqSpinLock::new([NO_LOOKUP_PCI; 64]);
+
+fn lookup_pci_dev(bdf: crate::driver::pci::Bdf) -> u64 {
+    let packed = ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32);
+    {
+        let t = PCI_LOOKUP.lock();
+        if let Some(e) = t.iter().find(|e| e.dev != 0 && e.bdf == packed) { return e.dev; }
+    }
+    let acc = crate::driver::pci::Cam;
+    let w = acc.read32(bdf, 0);
+    if w & 0xffff == 0xffff || w & 0xffff == 0 { return 0; }
+    let vendor = (w & 0xffff) as u16;
+    let device = ((w >> 16) & 0xffff) as u16;
+    let mem = crate::kheap::kzalloc(core::mem::size_of::<PciDev>());
+    if mem.is_null() { return 0; }
+    let pd = mem as *mut PciDev;
+    unsafe { (*pd).slop_bdf = packed; }
+    init_linux_pci_dev(pd, bdf, vendor, device);
+    let mut t = PCI_LOOKUP.lock();
+    if let Some(e) = t.iter().find(|e| e.dev != 0 && e.bdf == packed) {
+        let dev = e.dev;
+        drop(t);
+        unsafe {
+            if (*pd).slop_bus_alloc != 0 { crate::kheap::kfree((*pd).slop_bus_alloc as *mut u8); }
+            crate::kheap::kfree(pd as *mut u8);
+        }
+        return dev;
+    }
+    if let Some(e) = t.iter_mut().find(|e| e.dev == 0) {
+        *e = LookupPci { dev: pd as u64, bdf: packed };
+        return pd as u64;
+    }
+    drop(t);
+    unsafe {
+        if (*pd).slop_bus_alloc != 0 { crate::kheap::kfree((*pd).slop_bus_alloc as *mut u8); }
+        crate::kheap::kfree(pd as *mut u8);
+    }
+    0
+}
+fn pci_lookup_next<F: Fn(crate::driver::pci::Bdf, u16, u16) -> bool>(from: u64, f: F) -> u64 {
+    let acc = crate::driver::pci::Cam;
+    let from_packed = if from != 0 {
+        unsafe { (*(from as *const PciDev)).slop_bdf }
+    } else { 0 };
+    let any = from != 0; // start strictly after `from` when provided
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            let b0 = crate::driver::pci::Bdf { segment: 0, bus, device: dev, function: 0 };
+            if acc.read32(b0, 0) & 0xffff == 0xffff { continue; }
+            let multif = (acc.read32(b0, 0x0c) >> 16) & 0x80 != 0;
+            let last = if multif { 8u8 } else { 1u8 };
+            for func in 0..last {
+                let bdf = crate::driver::pci::Bdf { segment: 0, bus, device: dev, function: func };
+                let packed = ((bus as u32) << 16) | ((dev as u32) << 8) | (func as u32);
+                if any && packed <= from_packed { continue; }
+                let w = acc.read32(bdf, 0);
+                if w & 0xffff == 0xffff || w & 0xffff == 0 { continue; }
+                let v = (w & 0xffff) as u16;
+                let d = ((w >> 16) & 0xffff) as u16;
+                if f(bdf, v, d) { return lookup_pci_dev(bdf); }
+            }
+        }
+    }
+    0
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_get_device(_vendor: u32, _device: u32, _from: u64) -> u64 {
-    0 // No PCI bus walk yet (bus-model phase); clean NULL.
+pub unsafe extern "sysv64" fn pci_get_device(vendor: u32, device: u32, from: u64) -> u64 {
+    let v_any = vendor == 0xffff_ffff || vendor == 0xffff || vendor == 0;
+    let d_any = device == 0xffff_ffff || device == 0xffff || device == 0;
+    pci_lookup_next(from, |_bdf, v, d| {
+        (v_any || vendor == v as u32) && (d_any || device == d as u32)
+    })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_dev_put(_pdev: u64) {}
@@ -4795,7 +5088,11 @@ pub unsafe extern "sysv64" fn pci_write_config_dword(dev: *mut PciDev, where_: i
 pub unsafe extern "sysv64" fn pcie_capability_read_word(dev: *mut PciDev, pos: i32, val: *mut u16) -> i32 {
     if dev.is_null() || val.is_null() { return -22; }
     if pos < 0 || pos > 0xffe { return -22; }
-    unsafe { core::ptr::write_unaligned(val, pci_cfg_read16(dev, pos as u16)); }
+    let cap = unsafe { core::ptr::read_volatile((dev as *const u8).add(0x6e)) } as u16;
+    if cap == 0 { return -22; }
+    let off = cap + pos as u16;
+    if off > 0xfff { return -22; }
+    unsafe { core::ptr::write_unaligned(val, pci_cfg_read16(dev, off)); }
     0
 }
 #[unsafe(no_mangle)]
@@ -4851,42 +5148,138 @@ pub unsafe extern "sysv64" fn pci_restore_state(dev: *mut PciDev) {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_enable_msi(dev: *mut PciDev) -> i32 {
     if dev.is_null() { return -22; }
-    if unsafe { (*dev).msi_base } != 0 || unsafe { (*dev).msi_count } != 0 { return -16; }
+    if unsafe { (*dev).slop_msi_base } != 0 || unsafe { (*dev).slop_msi_count } != 0 { return -16; }
     let bdf = unsafe { (*dev).bdf_of() };
     if crate::driver::pci::find_msi(bdf).is_none() { return -19; }
     let v = crate::driver::pci::msi_alloc_vector(bdf);
     if v < 0 { return v as i32; }
-    unsafe { (*dev).msi_base = v as u8; (*dev).msi_count = 1; }
+    unsafe {
+        (*dev).slop_msi_base = v as u8;
+        (*dev).slop_msi_count = 1;
+        (*dev).irq = v as u32;
+    }
     0
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_disable_msi(dev: *mut PciDev) {
     if dev.is_null() { return; }
-    if unsafe { (*dev).msi_base } != 0 {
+    if unsafe { (*dev).slop_msi_base } != 0 {
         crate::driver::pci::msi_free_vector(unsafe { (*dev).bdf_of() });
-        unsafe { (*dev).msi_base = 0; (*dev).msi_count = 0; }
+        unsafe { (*dev).slop_msi_base = 0; (*dev).slop_msi_count = 0; }
     }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_enable_msix_range(dev: *mut PciDev, entries: u64, min_vecs: i32, max_vecs: i32) -> i32 {
-    let _ = entries;
-    if dev.is_null() || min_vecs <= 0 || max_vecs < min_vecs { return -22; }
-    // Slop's MSI-X allocation is not wired yet; fail cleanly.
-    -38 // -ENOSYS
+    if dev.is_null() || entries == 0 || min_vecs <= 0 || max_vecs < min_vecs { return -22; }
+    if unsafe { (*dev).slop_msi_base } != 0 || unsafe { (*dev).slop_msi_count } != 0 { return -16; }
+    let bdf = unsafe { (*dev).bdf_of() };
+    let (base, count) = match crate::driver::pci::msix_alloc_vectors(bdf, max_vecs as usize) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if count < min_vecs as usize {
+        crate::driver::pci::msix_free_vector(bdf);
+        return -28; // -ENOSPC
+    }
+    if crate::driver::pci::msix_enable(bdf).is_err() {
+        crate::driver::pci::msix_free_vector(bdf);
+        return -19;
+    }
+    // struct msix_entry { u32 vector; u16 entry; } (8-byte stride); only
+    // vector@0 is written by the kernel, entry@4 is driver-provided.
+    for i in 0..count {
+        let p = (entries as *mut u8).wrapping_add(i * 8);
+        unsafe { core::ptr::write_volatile(p as *mut u32, base as u32 + i as u32) };
+    }
+    unsafe {
+        (*dev).slop_msi_base = base;
+        (*dev).slop_msi_count = count as u8;
+    }
+    crate::println!("pci: msix {} vectors base={:#x}", count, base);
+    count as i32
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_disable_msix(_dev: *mut PciDev) {}
+pub unsafe extern "sysv64" fn pci_disable_msix(dev: *mut PciDev) {
+    if dev.is_null() { return; }
+    let bdf = unsafe { (*dev).bdf_of() };
+    crate::driver::pci::msix_disable(bdf);
+    crate::driver::pci::msix_free_vector(bdf);
+    unsafe { (*dev).slop_msi_base = 0; (*dev).slop_msi_count = 0; }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_find_host_bridge(_bus: u64) -> u64 {
     static mut HOST_BRIDGE: [u8; 1024] = [0; 1024];
     unsafe { core::ptr::addr_of_mut!(HOST_BRIDGE) as u64 }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_get_class(_class: u32, _from: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn pci_get_class(class: u32, from: u64) -> u64 {
+    pci_lookup_next(from, |bdf, _v, _d| {
+        let acc = crate::driver::pci::Cam;
+        let cc = (acc.read32(bdf, 0x08) >> 8) & 0x00ff_ffff;
+        cc == (class & 0x00ff_ffff)
+    })
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_get_domain_bus_and_slot(_domain: u32, _bus: u32, _slot: u32) -> u64 { 0 }
+pub unsafe extern "sysv64" fn pci_get_domain_bus_and_slot(domain: u32, bus: u32, slot: u32) -> u64 {
+    if domain != 0 || bus > 255 || slot > 255 { return 0; }
+    let dev = (slot >> 3) & 0x1f;
+    let func = slot & 7;
+    let bdf = crate::driver::pci::Bdf {
+        segment: 0, bus: bus as u8, device: dev as u8, function: func as u8,
+    };
+    let acc = crate::driver::pci::Cam;
+    let w = acc.read32(bdf, 0);
+    if w & 0xffff == 0xffff || w & 0xffff == 0 { return 0; }
+    lookup_pci_dev(bdf)
+}
+fn pci_id_matches(id: &PciDeviceId, bdf: crate::driver::pci::Bdf, vendor: u16, device: u16) -> bool {
+    let acc = crate::driver::pci::Cam;
+    let sub = acc.read32(bdf, 0x2c);
+    let sv = (sub & 0xffff) as u32;
+    let sd = ((sub >> 16) & 0xffff) as u32;
+    let cc = (acc.read32(bdf, 0x08) >> 8) & 0x00ff_ffff;
+    let v_any = id.vendor == 0xffff_ffff || id.vendor == 0xffff || id.vendor == 0;
+    let d_any = id.device == 0xffff_ffff || id.device == 0xffff || id.device == 0;
+    let sv_any = id.subvendor == 0xffff_ffff || id.subvendor == 0xffff || id.subvendor == 0;
+    let sd_any = id.subdevice == 0xffff_ffff || id.subdevice == 0xffff || id.subdevice == 0;
+    if !(v_any || id.vendor == vendor as u32) { return false; }
+    if !(d_any || id.device == device as u32) { return false; }
+    if !(sv_any || id.subvendor == sv) { return false; }
+    if !(sd_any || id.subdevice == sd) { return false; }
+    let mask = id.class_mask & 0x00ff_ffff;
+    if mask != 0 && ((cc ^ id.class) & mask) != 0 { return false; }
+    true
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_dev_present(_ids: u64) -> bool { false }
+pub unsafe extern "sysv64" fn pci_dev_present(ids: u64) -> bool {
+    if ids == 0 { return false; }
+    let acc = crate::driver::pci::Cam;
+    let mut found = false;
+    // Scan devices once and test every supplied ID entry.
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            let b0 = crate::driver::pci::Bdf { segment: 0, bus, device: dev, function: 0 };
+            if acc.read32(b0, 0) & 0xffff == 0xffff { continue; }
+            let multif = (acc.read32(b0, 0x0c) >> 16) & 0x80 != 0;
+            let last = if multif { 8u8 } else { 1u8 };
+            for func in 0..last {
+                let bdf = crate::driver::pci::Bdf { segment: 0, bus, device: dev, function: func };
+                let w = acc.read32(bdf, 0);
+                if w & 0xffff == 0xffff || w & 0xffff == 0 { continue; }
+                let v = (w & 0xffff) as u16;
+                let d = ((w >> 16) & 0xffff) as u16;
+                for k in 0..64usize {
+                    let id = unsafe { &*((ids as *const PciDeviceId).add(k)) };
+                    if id.vendor == 0 && id.device == 0 && id.subvendor == 0
+                        && id.subdevice == 0 && id.class == 0 && id.class_mask == 0 { break; }
+                    if pci_id_matches(id, bdf, v, d) { found = true; break; }
+                }
+                if found { return true; }
+            }
+        }
+    }
+    false
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pci_ats_supported(_dev: *mut PciDev) -> bool { false }
 #[unsafe(no_mangle)]
@@ -5192,24 +5585,41 @@ pub unsafe extern "sysv64" fn iov_iter_kvec(_i: u64, _dir: u32, _kvec: u64, _nr:
 
 /* ================= memory / vmalloc / page / DMA-surface ABI ================= */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __alloc_pages_noprof(_gfp: u32, _order: u32) -> u64 {
-    // Slop has no struct page / vmemmap backing; callers receive NULL and
-    // handle allocation failure instead of dereferencing a fabricated page.
-    0
+pub unsafe extern "sysv64" fn __alloc_pages_noprof(gfp: u32, order: u32) -> u64 {
+    if order > 13 { return 0; }
+    let pages = 1usize << order;
+    let pa = match crate::memory::alloc_contiguous(pages) { Some(p) => p, None => return 0 };
+    if gfp & LINUX_GFP_ZERO != 0 {
+        let va = crate::arch::x86_64::phys::phys_to_virt(pa);
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, pages * 4096) };
+    }
+    page_token_from_phys(pa)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn get_free_pages_noprof(_gfp: u32, order: u32) -> u64 {
-    if order > 10 { return 0; }
-    let size = 4096usize << order;
-    let p = crate::kheap::kcalloc(1, size);
-    p as u64
+pub unsafe extern "sysv64" fn get_free_pages_noprof(gfp: u32, order: u32) -> u64 {
+    if order > 13 { return 0; }
+    let pages = 1usize << order;
+    let pa = match crate::memory::alloc_contiguous(pages) { Some(p) => p, None => return 0 };
+    if gfp & LINUX_GFP_ZERO != 0 {
+        let va = crate::arch::x86_64::phys::phys_to_virt(pa);
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, pages * 4096) };
+    }
+    crate::arch::x86_64::phys::phys_to_virt(pa)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn free_pages(addr: u64, _order: u32) {
-    if addr != 0 { crate::kheap::kfree(addr as *mut u8); }
+pub unsafe extern "sysv64" fn free_pages(addr: u64, order: u32) {
+    if addr == 0 { return; }
+    let pa = crate::arch::x86_64::phys::virt_to_phys_full(addr);
+    if pa == 0 { return; }
+    let pages = 1usize << order.min(13);
+    for k in 0..pages { let _ = crate::memory::release_frame(pa + (k as u64) * 4096); }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __free_pages(_page: u64, _order: u32) {}
+pub unsafe extern "sysv64" fn __free_pages(page: u64, order: u32) {
+    let pa = match page_ptr_to_phys(page) { Some(p) => p, None => return };
+    let pages = 1usize << order.min(13);
+    for k in 0..pages { let _ = crate::memory::release_frame(pa + (k as u64) * 4096); }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __folio_put(_folio: u64) {}
 #[unsafe(no_mangle)]
@@ -5228,10 +5638,70 @@ pub unsafe extern "sysv64" fn vmalloc_noprof(size: usize) -> u64 {
 pub unsafe extern "sysv64" fn vfree(addr: u64) {
     if addr != 0 { crate::kheap::kfree(addr as *mut u8); }
 }
+/* vmap/vunmap: map an array of struct pages into a kernel virtual window
+   (NVIDIA uses vmap for multi-page RM allocations). 8 GiB window; page
+   tables are ordinary 4 KiB mappings. */
+const VMAP_BASE: u64 = crate::arch::x86_64::phys::KIMAGE_BASE + 0x8_0000_0000;
+const VMAP_END: u64 = VMAP_BASE + 0x2_0000_0000;
+static VMAP_NEXT: AtomicU64 = AtomicU64::new(VMAP_BASE);
+#[derive(Clone, Copy)]
+struct VmapRec { used: bool, va: u64, len: u64 }
+const NO_VMAP: VmapRec = VmapRec { used: false, va: 0, len: 0 };
+static VMAP_RECS: IrqSpinLock<[VmapRec; 64]> = IrqSpinLock::new([NO_VMAP; 64]);
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vmap(_pages: u64, _count: u32, _flags: u64, _prot: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn vmap(pages: u64, count: u32, _flags: u64, _prot: u64) -> u64 {
+    if pages == 0 || count == 0 || count > (1 << 20) { return 0; }
+    let len = (count as u64) * 4096;
+    let va = VMAP_NEXT.fetch_add(len, Ordering::SeqCst);
+    if va < VMAP_BASE || va.checked_add(len).map(|e| e > VMAP_END).unwrap_or(true) {
+        return 0;
+    }
+    let root = crate::arch::x86_64::paging::PageTableRoot::current();
+    let acc = crate::arch::x86_64::phys::Identity;
+    for i in 0..count as usize {
+        let page = unsafe { core::ptr::read_volatile((pages as *const u64).add(i)) };
+        let pa = match page_ptr_to_phys(page) { Some(p) => p, None => {
+            let mut k = 0usize;
+            while k < i { let _ = root.unmap_page(&acc, va + (k as u64) * 4096); k += 1; }
+            return 0;
+        } };
+        if root.map_page(&acc, va + (i as u64) * 4096, pa & !4095u64,
+            crate::arch::x86_64::paging::PRESENT | crate::arch::x86_64::paging::WRITABLE | crate::arch::x86_64::paging::NX).is_err()
+        {
+            let mut k = 0usize;
+            while k < i { let _ = root.unmap_page(&acc, va + (k as u64) * 4096); k += 1; }
+            return 0;
+        }
+    }
+    let mut t = VMAP_RECS.lock();
+    match t.iter_mut().find(|r| !r.used) {
+        Some(r) => { *r = VmapRec { used: true, va, len }; }
+        None => {
+            drop(t);
+            let mut k = 0usize;
+            while k < count as usize { let _ = root.unmap_page(&acc, va + (k as u64) * 4096); k += 1; }
+            return 0;
+        }
+    }
+    va
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vunmap(_addr: u64) {}
+pub unsafe extern "sysv64" fn vunmap(addr: u64) {
+    if addr == 0 { return; }
+    let rec = {
+        let mut t = VMAP_RECS.lock();
+        match t.iter_mut().find(|r| r.used && r.va == addr) {
+            Some(r) => { let v = (r.va, r.len); *r = NO_VMAP; Some(v) }
+            None => None,
+        }
+    };
+    if let Some((va, len)) = rec {
+        let root = crate::arch::x86_64::paging::PageTableRoot::current();
+        let acc = crate::arch::x86_64::phys::Identity;
+        let mut off = 0u64;
+        while off < len { let _ = root.unmap_page(&acc, va + off); off += 4096; }
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kfree_sensitive(ptr: *mut u8) {
     if ptr.is_null() { return; }
@@ -5249,11 +5719,17 @@ pub unsafe extern "sysv64" fn devm_kmalloc(_dev: u64, size: usize, gfp: u32) -> 
     alloc_with_gfp(size, gfp) as u64
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn devm_ioremap(_dev: u64, _offset: u64, _size: usize) -> u64 { 0 }
+pub unsafe extern "sysv64" fn devm_ioremap(_dev: u64, offset: u64, size: usize) -> u64 {
+    crate::driver::pci::ioremap_pa(offset, size as u64)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn ioremap_cache(_phys: u64, _size: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn ioremap_cache(phys: u64, size: u64) -> u64 {
+    crate::driver::pci::ioremap_pa(phys, size)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn ioremap_wc(_phys: u64, _size: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn ioremap_wc(phys: u64, size: u64) -> u64 {
+    crate::driver::pci::ioremap_pa(phys, size)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn set_memory_decrypted(_addr: u64, _numpages: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
@@ -5261,11 +5737,11 @@ pub unsafe extern "sysv64" fn set_memory_encrypted(_addr: u64, _numpages: i32) -
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn set_memory_wb(_addr: u64, _numpages: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn set_memory_uc(_addr: u64, _numpages: i32) -> i32 { -95 }
+pub unsafe extern "sysv64" fn set_memory_uc(_addr: u64, _numpages: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn set_pages_array_wb(_pages: u64, _n: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn set_pages_array_uc(_pages: u64, _n: i32) -> i32 { -95 }
+pub unsafe extern "sysv64" fn set_pages_array_uc(_pages: u64, _n: i32) -> i32 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn set_page_dirty_lock(_page: u64) {}
 #[unsafe(no_mangle)]
@@ -5308,7 +5784,7 @@ pub unsafe extern "sysv64" fn mod_node_page_state(_node: i32, _item: i32, _delta
 
 /* DMA mapping surface for coherent x86: page -> phys uses the exported
    vmemmap_base value (struct page size 64). No IOMMU, so bus == phys. */
-fn page_ptr_to_phys(page: u64) -> Option<u64> {
+pub(crate) fn page_ptr_to_phys(page: u64) -> Option<u64> {
     if page == 0 || page == u64::MAX { return None; }
     let delta = page.wrapping_sub(VMEMMAP_BASE_VAL);
     if delta & 63 != 0 { return None; }
@@ -5338,12 +5814,23 @@ pub unsafe extern "sysv64" fn dma_unmap_sg_attrs(dev: u64, sgl: u64, nents: u32,
     unsafe { dma_unmap_sg(dev, sgl, nents, dir) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_set_mask(_dev: u64, mask: u64) -> i32 {
-    if mask >= 0xffff_ffff { 0 } else { -5 } // -EIO for impossible narrow masks
+pub unsafe extern "sysv64" fn dma_set_mask(dev: u64, mask: u64) -> i32 {
+    if mask < 0xffff_ffff { return -5; }
+    if dev != 0 {
+        unsafe {
+            let mptr = core::ptr::read_unaligned((dev + 0x258) as *const u64);
+            if mptr != 0 { core::ptr::write_unaligned(mptr as *mut u64, mask); }
+        }
+    }
+    0
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn dma_set_coherent_mask(_dev: u64, mask: u64) -> i32 {
-    if mask >= 0xffff_ffff { 0 } else { -5 }
+pub unsafe extern "sysv64" fn dma_set_coherent_mask(dev: u64, mask: u64) -> i32 {
+    if mask < 0xffff_ffff { return -5; }
+    if dev != 0 {
+        unsafe { core::ptr::write_unaligned((dev + 0x260) as *mut u64, mask); }
+    }
+    0
 }
 /* iomem resource reservation table for __request_region/__release_region. */
 struct IoRegion { used: bool, start: u64, len: u64 }
@@ -5464,13 +5951,88 @@ pub fn init_arch_compat() {
 }
 
 /* ================= remaining driver ABI: firmware/ACPI/crypto/ECC/MPI/proc/seq/rbtree ================= */
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn request_firmware(fw: *mut u64, _name: u64, _dev: u64) -> i32 {
-    if !fw.is_null() { unsafe { *fw = 0; } }
-    -2 // -ENOENT: no firmware filesystem loader yet
+/* Linux struct firmware (BTF 7.0.0-38 size=24): size@0, data@8, priv@16.
+   Firmware files are read from the kernel-visible /lib/firmware tree (the
+   initramfs root in Slop's normal boot). Immutable initramfs data is
+   referenced in place; mutable filesystem data is copied into kheap so the
+   returned pointer stays valid until release_firmware(). */
+#[repr(C)]
+struct LinuxFirmware {
+    size: usize,
+    data: *const u8,
+    priv_: *mut u8,
+}
+fn fw_name_copy(name: u64, out: &mut [u8; 240]) -> Result<usize, i32> {
+    if name == 0 { return Err(-22); }
+    let mut n = 0usize;
+    loop {
+        if n + 1 >= out.len() { return Err(-36); } // -ENAMETOOLONG
+        let va = name.wrapping_add(n as u64);
+        if !va_page_present(va) { return Err(-14); } // -EFAULT
+        let b = unsafe { core::ptr::read_volatile(va as *const u8) };
+        if b == 0 { break; }
+        if b == b'\\' { return Err(-22); }
+        out[n] = b;
+        n += 1;
+    }
+    if n == 0 { return Err(-22); }
+    Ok(n)
+}
+fn fw_path_has_dotdot(b: &[u8]) -> bool {
+    b.windows(2).any(|w| w == b"..")
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn release_firmware(_fw: u64) {}
+pub unsafe extern "sysv64" fn request_firmware(fw: *mut u64, name: u64, _dev: u64) -> i32 {
+    if fw.is_null() { return -22; }
+    unsafe { *fw = 0; }
+    let mut fname = [0u8; 240];
+    let nlen = match fw_name_copy(name, &mut fname) { Ok(n) => n, Err(e) => return e };
+    if fw_path_has_dotdot(&fname[..nlen]) { return -22; }
+    const PREFIX: &[u8] = b"/lib/firmware/";
+    let mut pbuf = [0u8; 256];
+    let plen = PREFIX.len() + nlen;
+    if plen >= pbuf.len() { return -36; }
+    pbuf[..PREFIX.len()].copy_from_slice(PREFIX);
+    pbuf[PREFIX.len()..plen].copy_from_slice(&fname[..nlen]);
+    let path = match core::str::from_utf8(&pbuf[..plen]) { Ok(s) => s, Err(_) => return -22 };
+    let img = match crate::vfs::image(path) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::println!("firmware: '{}' not found", path);
+            return -2; // -ENOENT
+        }
+    };
+    let obj = crate::kheap::kzalloc(core::mem::size_of::<LinuxFirmware>()) as *mut LinuxFirmware;
+    if obj.is_null() { return -12; }
+    let data_ptr: *const u8;
+    let owned: *mut u8;
+    if crate::vfs::is_initramfs_addr(img.as_ptr() as u64) {
+        data_ptr = img.as_ptr();
+        owned = core::ptr::null_mut();
+    } else {
+        let cp = crate::kheap::kmalloc(img.len());
+        if cp.is_null() { crate::kheap::kfree(obj as *mut u8); return -12; }
+        unsafe { core::ptr::copy_nonoverlapping(img.as_ptr(), cp, img.len()) };
+        data_ptr = cp as *const u8;
+        owned = cp;
+    }
+    unsafe {
+        core::ptr::write_unaligned(core::ptr::addr_of_mut!((*obj).size), img.len());
+        core::ptr::write_unaligned(core::ptr::addr_of_mut!((*obj).data), data_ptr);
+        core::ptr::write_unaligned(core::ptr::addr_of_mut!((*obj).priv_), owned);
+        core::ptr::write_unaligned(fw, obj as u64);
+    }
+    crate::println!("firmware: loaded '{}' ({} bytes)", path, img.len());
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn release_firmware(fw: u64) {
+    if fw == 0 { return; }
+    let obj = fw as *mut LinuxFirmware;
+    let owned = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!((*obj).priv_)) };
+    if !owned.is_null() { crate::kheap::kfree(owned); }
+    crate::kheap::kfree(obj as *mut u8);
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dmi_get_system_info(_info: i32) -> u64 { 0 }
 #[unsafe(no_mangle)]
@@ -5693,7 +6255,7 @@ pub unsafe extern "sysv64" fn sg_alloc_table_from_pages_segment(
     for k in 0..n {
         let e = unsafe { sgl.add(k * 32) };
         unsafe {
-            core::ptr::write_unaligned(e as *mut u64, entries[k].0);
+            core::ptr::write_unaligned(e as *mut u64, page_token_from_phys(entries[k].0));
             core::ptr::write_unaligned((e as *mut u32).add(2), entries[k].1);
             core::ptr::write_unaligned((e as *mut u32).add(3), entries[k].2);
         }

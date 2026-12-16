@@ -52,7 +52,7 @@ pub fn free_coherent(_va: u64, pa: u64, size: usize) {
 /* ---------- streaming (map normal memory for one transfer) ---------- */
 struct StreamMap { used: bool, bus: u64, len: usize }
 const NO_SMAP: StreamMap = StreamMap { used: false, bus: 0, len: 0 };
-static SMAPS: IrqSpinLock<[StreamMap; 64]> = IrqSpinLock::new([NO_SMAP; 64]);
+static SMAPS: IrqSpinLock<[StreamMap; 1024]> = IrqSpinLock::new([NO_SMAP; 1024]);
 
 fn track_map(bus: u64, len: usize) -> bool {
     let mut t = SMAPS.lock();

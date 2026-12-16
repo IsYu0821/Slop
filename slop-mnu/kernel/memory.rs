@@ -38,7 +38,7 @@ pub fn free_frame(pa:u64)->Result<(),i64>{if pa&(PAGE_SIZE-1)!=0{return Err(crat
    Bump-allocated from range tails so the frames are guaranteed consecutive;
    freed pages go back to the general free list (reuse need not stay contiguous). */
 pub fn alloc_contiguous(pages: usize)->Option<u64>{
- if pages==0||pages>8192{return None}
+ if pages==0||pages>(1<<18){return None}
  let mut base=None;
  {
   let mut s=ALLOC.lock();

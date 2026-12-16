@@ -701,6 +701,8 @@ pub fn readdir_from(path:&str,start:u64,mut cb:impl FnMut(u64,u32,&str,u64)->boo
  Ok((emitted,cursor as u64))
  }
 pub fn image(path:&str)->Result<&'static[u8]>{let n=lookup(path)?;Ok(unsafe{core::slice::from_raw_parts(n.data,n.size as usize)})}
+/// True when `addr` points inside the immutable initramfs image span.
+pub fn is_initramfs_addr(addr:u64)->bool{in_initramfs(addr)}
 
 pub fn is_dir(path:&str)->bool{
   lookup(path).map(|n|n.mode&0o170000==S_IFDIR).unwrap_or(false)

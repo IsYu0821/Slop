@@ -215,18 +215,7 @@ fn bar_addr(bdf: Bdf, bar: u8) -> u64 {
 fn map_bar_base(bdf: Bdf, bar: u8) -> u64 {
     let phys = bar_addr(bdf, bar);
     if phys == 0 { return 0; }
-    // Reuse the PCI MMIO helper via a fabricated compat PciDev (bdf@64).
-    let mem = crate::kheap::kzalloc(512);
-    if mem.is_null() { return 0; }
-    unsafe {
-        core::ptr::write_unaligned(
-            mem.add(64) as *mut u32,
-            ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32),
-        );
-    }
-    let va = unsafe { crate::linux_compat::pci_ioremap_bar(mem as *mut crate::linux_compat::PciDev, bar as u64) };
-    crate::kheap::kfree(mem);
-    va
+    crate::driver::pci::ioremap_bar(bdf, bar)
 }
 
 /* Linux drivers inspect vring_virtqueue.num_free directly while deciding
@@ -623,17 +612,14 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
         t[slot].irq_vec
     };
     if have == 0 {
-        // Allocate INTx via fabricated PciDev (512B, bdf@64).
-        let mem = crate::kheap::kzalloc(512);
+        // Allocate INTx through a real-layout compat pci_dev.
+        let mem = crate::kheap::kzalloc(core::mem::size_of::<crate::linux_compat::PciDev>());
         if mem.is_null() { return -12; }
         let bdf = bdf_of(slot);
-        unsafe {
-            core::ptr::write_unaligned(
-                mem.add(64) as *mut u32,
-                ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32),
-            );
-        }
         let pd = mem as *mut crate::linux_compat::PciDev;
+        unsafe {
+            (*pd).slop_bdf = ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32);
+        }
         let r = unsafe {
             crate::linux_compat::pci_enable_device(pd);
             crate::linux_compat::pci_alloc_irq_vectors(pd, 1, 1, 1) // LEGACY

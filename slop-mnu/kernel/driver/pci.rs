@@ -330,27 +330,28 @@ use crate::arch::x86_64::paging::{PageTableRoot, PRESENT, WRITABLE, NX, PCD, PWT
 use crate::arch::x86_64::phys::{Identity, KIMAGE_BASE};
 
 const MMIO_BASE: u64 = KIMAGE_BASE + 0x2000_0000; // +512 MiB, clear of kernel+modules
-const MMIO_END: u64 = MMIO_BASE + 0x400_0000; // 64 MiB window
+const MMIO_END: u64 = MMIO_BASE + 0x4_0000_0000; // 16 GiB window (GPU BARs)
 static MMIO_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(MMIO_BASE);
 // Freed VA ranges for reuse (exact-size match, else bump). Without this
 // the bump allocator exhausts the 64 MiB window on repeated load/unload.
 struct FreeVa { used: bool, va: u64, len: u64 }
 const NO_FREE: FreeVa = FreeVa { used: false, va: 0, len: 0 };
-static MMIO_FREE: crate::sync::IrqSpinLock<[FreeVa; 16]> = crate::sync::IrqSpinLock::new([NO_FREE; 16]);
+static MMIO_FREE: crate::sync::IrqSpinLock<[FreeVa; 64]> = crate::sync::IrqSpinLock::new([NO_FREE; 64]);
 fn mmio_alloc_va(len: u64) -> u64 { let r = mmio_alloc_va_inner(len); crate::println!("pci: mmio_alloc len={:#x} -> {:#x}", len, r); r }
 fn mmio_alloc_va_inner(len: u64) -> u64 {
-    {
-        let mut t = MMIO_FREE.lock();
-        if let Some(f) = t.iter_mut().find(|f| f.used && f.len == len) {
-            let va = f.va;
-            *f = NO_FREE;
-            return va;
-        }
+    let mut t = MMIO_FREE.lock();
+    if let Some(f) = t.iter_mut().find(|f| f.used && f.len == len) {
+        let va = f.va;
+        *f = NO_FREE;
+        return va;
     }
-    let va = MMIO_NEXT.fetch_add(len, core::sync::atomic::Ordering::SeqCst);
-    if va + len > MMIO_END || va < MMIO_BASE {
+    let align = if len >= 0x20_0000 { 0x20_0000u64 } else { 4096u64 };
+    let cur = MMIO_NEXT.load(core::sync::atomic::Ordering::SeqCst);
+    let va = (cur + align - 1) & !(align - 1);
+    if va < MMIO_BASE || va.checked_add(len).map(|e| e > MMIO_END).unwrap_or(true) {
         0
     } else {
+        MMIO_NEXT.store(va + len, core::sync::atomic::Ordering::SeqCst);
         va
     }
 }
@@ -362,14 +363,54 @@ fn mmio_free_va(va: u64, len: u64) {
     // Full table: leak the VA (bump allocator covers it until window ends).
 }
 
-struct MmioMap { used: bool, va: u64, len: u64, bdf_packed: u32, nr: u8 }
-const NO_MAP: MmioMap = MmioMap { used: false, va: 0, len: 0, bdf_packed: 0, nr: 0 };
-static MMIO_MAPS: crate::sync::IrqSpinLock<[MmioMap; 16]> = crate::sync::IrqSpinLock::new([NO_MAP; 16]);
+struct MmioMap { used: bool, va: u64, base_va: u64, len: u64, bdf_packed: u32, nr: u8, raw: bool }
+const NO_MAP: MmioMap = MmioMap { used: false, va: 0, base_va: 0, len: 0, bdf_packed: 0, nr: 0, raw: false };
+static MMIO_MAPS: crate::sync::IrqSpinLock<[MmioMap; 64]> = crate::sync::IrqSpinLock::new([NO_MAP; 64]);
 
 fn cur_cr3() -> u64 {
     let v: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) v, options(nostack, preserves_flags)) };
     v
+}
+/* Map a page-aligned MMIO range (UC) using 2 MiB pages when both VA and PA
+   are 2 MiB aligned, falling back to 4 KiB edges. Tracks no reservation;
+   caller owns VA accounting. */
+fn map_mmio_range(va: u64, pa: u64, len: u64) -> Result<(), ()> {
+    let root = PageTableRoot { pml4: cur_cr3() };
+    let acc = Identity;
+    let mut off = 0u64;
+    if (va & 0x1f_ffff) == 0 && (pa & 0x1f_ffff) == 0 {
+        while off + 0x20_0000 <= len {
+            if root.map_huge_2m(&acc, va + off, pa + off, PCD | PWT | NX).is_err() {
+                unmap_mmio_range(va, off);
+                return Err(());
+            }
+            off += 0x20_0000;
+        }
+    }
+    while off < len {
+        if root.map_page(&acc, va + off, pa + off, PRESENT | WRITABLE | PCD | PWT | NX).is_err() {
+            unmap_mmio_range(va, off);
+            return Err(());
+        }
+        off += 4096;
+    }
+    Ok(())
+}
+fn unmap_mmio_range(va: u64, len: u64) {
+    let root = PageTableRoot { pml4: cur_cr3() };
+    let acc = Identity;
+    let mut off = 0u64;
+    while off < len {
+        if (va + off) & 0x1f_ffff == 0 && off + 0x20_0000 <= len
+            && root.unmap_huge_2m(&acc, va + off).is_ok()
+        {
+            off += 0x20_0000;
+            continue;
+        }
+        let _ = root.unmap_page(&acc, va + off);
+        off += 4096;
+    }
 }
 
 /// Map a PCI BAR as UC (uncached). Reads BAR base/size, reserves the range,
@@ -418,21 +459,9 @@ pub fn ioremap_bar(bdf: Bdf, nr: u8) -> u64 {
         return 0;
     }
     crate::println!("pci: ioremap -> va={:#x}", va);
-    let root = PageTableRoot { pml4: cur_cr3() };
-    let acc2 = Identity;
-    let mut off2 = 0u64;
-    while off2 < len {
-        if root.map_page(&acc2, va + off2, base + off2, PRESENT | WRITABLE | PCD | PWT | NX).is_err() {
-            // Roll back mapped prefix.
-            let mut r = 0u64;
-            while r < off2 {
-                let _ = root.unmap_page(&acc2, va + r);
-                r += 4096;
-            }
-            release_bar(base, len);
-            return 0;
-        }
-        off2 += 4096;
+    if map_mmio_range(va, base, len).is_err() {
+        release_bar(base, len);
+        return 0;
     }
     {
         let mut t = MMIO_MAPS.lock();
@@ -440,17 +469,14 @@ pub fn ioremap_bar(bdf: Bdf, nr: u8) -> u64 {
             Some(m) => {
                 m.used = true;
                 m.va = va;
+                m.base_va = va;
                 m.len = len;
                 m.bdf_packed = ((bdf.bus as u32) << 16) | ((bdf.device as u32) << 8) | (bdf.function as u32);
                 m.nr = nr;
+                m.raw = false;
             }
             None => {
-                // Table full: roll back.
-                let mut r = 0u64;
-                while r < len {
-                    let _ = root.unmap_page(&acc2, va + r);
-                    r += 4096;
-                }
+                unmap_mmio_range(va, len);
                 release_bar(base, len);
                 return 0;
             }
@@ -475,67 +501,69 @@ pub fn ioremap_pa(pa: u64, len: u64) -> u64 {
     let mlen = pages * 4096;
     let va = mmio_alloc_va(mlen);
     if va == 0 { return 0; }
-    let root = PageTableRoot { pml4: cur_cr3() };
-    let acc = Identity;
-    let mut off2 = 0u64;
-    while off2 < mlen {
-        if root.map_page(&acc, va + off2, base + off2, PRESENT | WRITABLE | PCD | PWT | NX).is_err() {
-            let mut r = 0u64;
-            while r < off2 {
-                let _ = root.unmap_page(&acc, va + r);
-                r += 4096;
+    if map_mmio_range(va, base, mlen).is_err() {
+        mmio_free_va(va, mlen);
+        return 0;
+    }
+    {
+        let mut t = MMIO_MAPS.lock();
+        match t.iter_mut().find(|m| !m.used) {
+            Some(m) => {
+                m.used = true;
+                m.va = va + off;
+                m.base_va = va;
+                m.len = mlen;
+                m.bdf_packed = 0;
+                m.nr = 0xff;
+                m.raw = true;
             }
-            mmio_free_va(va, mlen);
-            return 0;
+            None => {
+                unmap_mmio_range(va, mlen);
+                mmio_free_va(va, mlen);
+                return 0;
+            }
         }
-        off2 += 4096;
     }
     va + off
 }
 
 pub fn iounmap_bar(va: u64) {
     if va == 0 { return; }
-    let (len, bdf_packed, nr) = {
+    let (len, base_va, bdf_packed, nr, raw) = {
         let mut t = MMIO_MAPS.lock();
         match t.iter_mut().find(|m| m.used && m.va == va) {
             Some(m) => {
-                let t2 = (m.len, m.bdf_packed, m.nr);
+                let got = (m.len, m.base_va, m.bdf_packed, m.nr, m.raw);
                 *m = NO_MAP;
-                t2
+                got
             }
             None => return,
         }
     };
-    let root = PageTableRoot { pml4: cur_cr3() };
-    let acc = Identity;
-    let mut off = 0u64;
-    // Recover PA via page tables (don't trust cached base).
-    while off < len {
-        if root.unmap_page(&acc, va + off).is_err() { break; }
-        off += 4096;
-    }
-    // Release reservation (recompute base from BAR; cheap and stateless).
-    let bus = ((bdf_packed >> 16) & 0xff) as u8;
-    let dev = ((bdf_packed >> 8) & 0xff) as u8;
-    let fun = (bdf_packed & 0xff) as u8;
-    let bdf = Bdf { segment: 0, bus, device: dev, function: fun };
-    let cam = Cam;
-    let ob = CFG_BAR0 + 4 * (nr as u16);
-    let lo = cam.read32(bdf, ob);
-    if lo & 1 == 0 && lo != 0 {
-        let kind = (lo >> 1) & 3;
-        let base = if kind == 2 && nr < 5 {
-            let hi = cam.read32(bdf, ob + 4);
-            ((hi as u64) << 32) | ((lo & 0xffff_fff0) as u64)
-        } else {
-            (lo & 0xffff_fff0) as u64
-        };
-        if base != 0 {
-            let sz = bar_size(&cam, bdf, nr);
-            if sz != 0 { release_bar(base, ((sz + 4095) / 4096) * 4096); }
+    unmap_mmio_range(base_va, len);
+    if !raw {
+        let bus = ((bdf_packed >> 16) & 0xff) as u8;
+        let dev = ((bdf_packed >> 8) & 0xff) as u8;
+        let fun = (bdf_packed & 0xff) as u8;
+        let bdf = Bdf { segment: 0, bus, device: dev, function: fun };
+        let cam = Cam;
+        let ob = CFG_BAR0 + 4 * (nr as u16);
+        let lo = cam.read32(bdf, ob);
+        if lo & 1 == 0 && lo != 0 {
+            let kind = (lo >> 1) & 3;
+            let base = if kind == 2 && nr < 5 {
+                let hi = cam.read32(bdf, ob + 4);
+                ((hi as u64) << 32) | ((lo & 0xffff_fff0) as u64)
+            } else {
+                (lo & 0xffff_fff0) as u64
+            };
+            if base != 0 {
+                let sz = bar_size(&cam, bdf, nr);
+                if sz != 0 { release_bar(base, ((sz + 4095) / 4096) * 4096); }
+            }
         }
     }
-    mmio_free_va(va, len);
+    mmio_free_va(base_va, len);
     crate::println!("pci: iounmap_bar va={:#x}", va);
 }
 
@@ -709,13 +737,16 @@ pub fn msi_alloc_vector(bdf: Bdf) -> i32 {
 /// Release the vector owned by `bdf` (MSI off). Safe no-op if none.
 pub fn msi_free_vector(bdf: Bdf) {
     let want = pack_bdf(bdf);
-    let mut t = MSI_ALLOCS.lock();
-    for a in t.iter_mut() {
-        if a.used && a.bdf_packed == want {
-            *a = NO_MSI;
-            msi_disable(bdf);
-            return;
+    let mut any = false;
+    {
+        let mut t = MSI_ALLOCS.lock();
+        for a in t.iter_mut() {
+            if a.used && a.bdf_packed == want { *a = NO_MSI; any = true; }
         }
+    }
+    if any {
+        msi_disable(bdf);
+        msix_disable(bdf);
     }
 }
 
@@ -782,15 +813,41 @@ pub fn msix_alloc_vector(bdf: Bdf) -> i32 {
     };
     crate::arch::x86_64::apic::MSI_VECTOR_BASE as i32 + idx as i32
 }
-/// Release the pool vector owned by `bdf` (MSI-X path). Safe no-op.
+/// Allocate up to `max` contiguous pool vectors for MSI-X. Returns
+/// (base_vector, count) or a negative errno. The MSI-X table itself is
+/// programmed by the driver through its mapped BAR; this only reserves
+/// Slop interrupt vectors and their IDT gates.
+pub fn msix_alloc_vectors(bdf: Bdf, max: usize) -> Result<(u8, usize), i32> {
+    if max == 0 { return Err(-22); }
+    let want = pack_bdf(bdf);
+    let mut t = MSI_ALLOCS.lock();
+    if t.iter().any(|a| a.used && a.bdf_packed == want) { return Err(-16); }
+    let lim = max.min(t.len());
+    let mut best_start = usize::MAX;
+    let mut best_len = 0usize;
+    let mut i = 0usize;
+    while i < t.len() {
+        if t[i].used { i += 1; continue; }
+        let s = i;
+        while i < t.len() && !t[i].used { i += 1; }
+        let run = i - s;
+        let k = run.min(lim);
+        if k > best_len { best_len = k; best_start = s; }
+    }
+    if best_len == 0 { return Err(-28); } // -ENOSPC
+    for j in best_start..best_start + best_len {
+        t[j].used = true;
+        t[j].bdf_packed = want;
+    }
+    Ok((crate::arch::x86_64::apic::MSI_VECTOR_BASE + best_start as u8, best_len))
+}
+
+/// Release all pool vectors owned by `bdf` (MSI-X path). Safe no-op.
 pub fn msix_free_vector(bdf: Bdf) {
     let want = pack_bdf(bdf);
     let mut t = MSI_ALLOCS.lock();
     for a in t.iter_mut() {
-        if a.used && a.bdf_packed == want {
-            *a = NO_MSI;
-            return;
-        }
+        if a.used && a.bdf_packed == want { *a = NO_MSI; }
     }
 }
 const MSIX_ENABLE: u16 = 0x8000;

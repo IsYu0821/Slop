@@ -141,7 +141,6 @@ stub_fn!(__folio_lock, 0);
 stub_fn!(__mmdrop, 0);
 stub_fn!(__sg_page_iter_dma_next, 0);
 stub_fn!(__sg_page_iter_start, 0);
-stub_fn!(alloc_pages_noprof, 0);
 stub_fn!(bit_wait, 0);
 stub_fn!(devm_memunmap_pages, 0);
 stub_fn!(downgrade_write, 0);
@@ -406,6 +405,9 @@ pub unsafe extern "sysv64" fn cancel_delayed_work(dwork: u64) -> u64 {
     unsafe { crate::linux_compat::cancel_delayed_work_sync(dwork) as u64 }
 }
 pub unsafe extern "sysv64" fn drm_property_blob_get(blob: u64) -> u64 { blob }
+pub unsafe extern "sysv64" fn alloc_pages_noprof(gfp: u32, order: u32) -> u64 {
+    unsafe { crate::linux_compat::__alloc_pages_noprof(gfp, order) }
+}
 pub unsafe extern "sysv64" fn __node_distance(from: u64, to: u64) -> u64 {
     if from == to { 10 } else { 20 }
 }
