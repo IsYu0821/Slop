@@ -29,8 +29,8 @@ limits. Slop does NOT claim general `.ko` compatibility.
   supported or hardware-validated. Current 595.91.07 / 7.0.0-38
   relocation inventory against Slop's exported names (weak imports
   excluded; module-to-module exports not counted): nvidia.ko 450 undef /
-  325 missing, nvidia-drm.ko 259 / 144, nvidia-uvm.ko 328 / 254,
-  nvidia-modeset.ko 106 / 61, nvidia-peermem.ko 3 / 0 — hundreds of
+  299 missing, nvidia-drm.ko 259 / 136, nvidia-uvm.ko 328 / 241,
+  nvidia-modeset.ko 106 / 53, nvidia-peermem.ko 3 / 0 — hundreds of
   missing symbols spanning DRM GEM/KMS-atomic,
   MM/RCU/workqueue, DMA/IOMMU/firmware loader, procfs/sysfs,
   driver model. No QEMU NVIDIA device exists, so probe/DMA/IRQ/
@@ -100,16 +100,22 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - Safe QEMU test contained no NVIDIA PCI device and did not detach host
   hardware. `finit_module` read/staged the full file, then correctly
   refused at the first unresolved export, `__tracepoint_sched_set_state_tp`,
-  with `ENOEXEC`; test process exited 0 and QEMU exit was 33. Log:
-  `/tmp/slop-nvidia-stage.log`. This is loader robustness only, not driver
-  load/probe support.
+  with `ENOEXEC`; test process exited 0 and QEMU exit was 33. After adding
+  disabled static-key data, software IRQ disable-depth, registration-only
+  empty platform-driver handling and no-chip GPIO results, the next clean
+  refusals advanced through `down` (counting semaphore; rwsem adapters
+  currently serialize readers and writers) to `mod_timer`. Latest log:
+  `/tmp/slop-nvidia-sema2.log`. Timer/workqueue callback
+  support is the next generic ABI dependency; these steps do not indicate
+  driver load/probe support.
 - `modinfo` lists GSP firmware `nvidia/595.91.07/gsp_ga10x.bin` and
   `gsp_tu10x.bin`. The companion `nvidia-modeset`, `nvidia-drm`, and
   `nvidia-uvm` modules form a dependency stack; Slop has neither
   `request_firmware` support nor inter-module export resolution yet.
 - A follow-up virtio-gpu QEMU regression still probes and unloads cleanly
   after the larger staging / dynamic frame-map changes
-  (`/tmp/slop-nvidia-vgpu-regression.log`, exit 33).
+  (`/tmp/slop-nvidia-postsema-vgpu.log`, exit 33), including the IRQ,
+  platform and GPIO compatibility paths.
 - Remaining blocker is not the module file size: the proprietary stack has
   hundreds of unresolved kernel symbols across tracepoints, DRM, memory,
   DMA/IOMMU, firmware, driver model and userspace interfaces, plus real

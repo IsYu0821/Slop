@@ -28,13 +28,14 @@ const NO_ACTION: IrqAction = IrqAction { used: false, handler: None, dev_id: 0, 
 struct IrqDesc {
     actions: [IrqAction; MAX_HANDLERS_PER_IRQ],
     masked: bool,
+    disable_depth: u32,
     handled: u64,
     spurious: u64,
     in_flight: AtomicU32,
 }
 impl IrqDesc {
     const fn new() -> Self {
-        Self { actions: [NO_ACTION; MAX_HANDLERS_PER_IRQ], masked: false, handled: 0, spurious: 0, in_flight: AtomicU32::new(0) }
+        Self { actions: [NO_ACTION; MAX_HANDLERS_PER_IRQ], masked: false, disable_depth: 0, handled: 0, spurious: 0, in_flight: AtomicU32::new(0) }
     }
 }
 
@@ -51,6 +52,10 @@ fn copy_name(dst: &mut [u8; 32], src: &[u8]) {
 pub fn register(vector: u8, handler: IrqHandler, dev_id: u64, name: &[u8], shared: bool) -> i32 {
     let mut t = DESCS.lock();
     let d = &mut t[vector as usize];
+    if d.actions.iter().all(|a| !a.used) {
+        d.masked = false;
+        d.disable_depth = 0;
+    }
     for a in d.actions.iter() {
         if a.used && (!a.shared || !shared) { return -16; } // -EBUSY
     }
@@ -78,7 +83,14 @@ pub fn unregister(vector: u8, dev_id: u64) -> i32 {
             if a.used && a.dev_id == dev_id { pos = Some(i); break; }
         }
         match pos {
-            Some(i) => { d.actions[i] = NO_ACTION; i }
+            Some(i) => {
+                d.actions[i] = NO_ACTION;
+                if d.actions.iter().all(|a| !a.used) {
+                    d.masked = false;
+                    d.disable_depth = 0;
+                }
+                i
+            }
             None => return -2, // -ENOENT
         }
     };
@@ -101,6 +113,19 @@ pub fn mask(vector: u8) {
 pub fn unmask(vector: u8) {
     DESCS.lock()[vector as usize].masked = false;
 }
+/// Linux disable_irq_nosync/enable_irq depth, applied before callback dispatch.
+/// This is software delivery masking; device-specific line/INTx masking is
+/// handled by the PCI/interrupt controller layer when available.
+pub fn disable(vector: u8) {
+    let mut t = DESCS.lock();
+    let d = &mut t[vector as usize];
+    d.disable_depth = d.disable_depth.saturating_add(1);
+}
+pub fn enable(vector: u8) {
+    let mut t = DESCS.lock();
+    let d = &mut t[vector as usize];
+    d.disable_depth = d.disable_depth.saturating_sub(1);
+}
 
 /// Dispatch: called from the IRQ entry stub with IF=0. Runs each action in
 /// registration order until one claims it (shared semantics). Spurious and
@@ -115,7 +140,7 @@ pub fn dispatch(vector: u8) -> bool {
         for (i, a) in d.actions.iter().enumerate() {
             if a.used { hs[i] = (a.handler, a.dev_id); }
         }
-        (hs, d.masked)
+        (hs, d.masked || d.disable_depth != 0)
     };
     if masked { return false; }
     DESCS.lock()[vector as usize].in_flight.fetch_add(1, Ordering::AcqRel);

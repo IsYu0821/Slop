@@ -499,6 +499,55 @@ fn drv_name(drv: u64) -> [u8; 48] {
    pci_dev (vendor/device/BDF filled, rest zeroed) and invoke the driver's
    probe with the matching Linux ID entry. */
 static LINUX_PCI_DRVS: IrqSpinLock<[u64; 16]> = IrqSpinLock::new([0; 16]);
+// Platform driver registration for machines with no modeled platform devices.
+// This preserves Linux's successful registration semantics and allows clean
+// unregister, but intentionally does not claim ACPI/DT platform probing.
+static LINUX_PLATFORM_DRVS: IrqSpinLock<[u64; 16]> = IrqSpinLock::new([0; 16]);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __platform_driver_register(drv: u64, _owner: u64) -> i32 {
+    if drv == 0 { return -22; }
+    let mut t = LINUX_PLATFORM_DRVS.lock();
+    if t.iter().any(|&p| p == drv) { return -16; }
+    match t.iter_mut().find(|p| **p == 0) {
+        Some(slot) => { *slot = drv; 0 }
+        None => -12,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn platform_driver_unregister(drv: u64) {
+    if drv == 0 { return; }
+    let mut t = LINUX_PLATFORM_DRVS.lock();
+    for slot in t.iter_mut() { if *slot == drv { *slot = 0; } }
+}
+
+/* GPIO descriptor ABI for a machine with no registered GPIO chips. Linux
+   returns NULL for an unmapped global GPIO; descriptor operations therefore
+   fail explicitly instead of manufacturing a working line. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpio_to_desc(_gpio: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpio_free(_gpio: u32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpiod_direction_input(desc: u64) -> i32 {
+    if desc == 0 { -22 } else { -19 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpiod_direction_output_raw(desc: u64, _value: i32) -> i32 {
+    if desc == 0 { -22 } else { -19 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpiod_get_raw_value(desc: u64) -> i32 {
+    if desc == 0 { -22 } else { -19 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpiod_set_raw_value(_desc: u64, _value: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn gpiod_to_irq(desc: u64) -> i32 {
+    if desc == 0 { -22 } else { -19 }
+}
+
 fn track_linux_pci_drv(drv: u64) {
     if drv == 0 { return; }
     let mut t = LINUX_PCI_DRVS.lock();
@@ -874,6 +923,14 @@ pub unsafe extern "sysv64" fn free_irq(irq: u32, dev_id: u64) {
     for r in t.iter_mut() {
         if r.used && r.vec == irq as u8 && r.dev_id == dev_id { *r = NO_LINUX_IRQ; }
     }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn disable_irq_nosync(irq: u32) {
+    if irq < 256 { crate::irq::disable(irq as u8); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn enable_irq(irq: u32) {
+    if irq < 256 { crate::irq::enable(irq as u8); }
 }
 
 /* ================= ABI battery (module calling-convention verification) ================= */
@@ -1608,6 +1665,11 @@ fn mod_lock_take(addr: u64) {
         crate::task::yield_now();
     }
 }
+fn mod_lock_try_take(addr: u64) -> bool {
+    let i = mod_lock_idx(addr);
+    let mut t = MOD_LOCKS.lock();
+    if t[i].1 { false } else { t[i].1 = true; true }
+}
 fn mod_lock_drop(addr: u64) {
     let i = mod_lock_idx(addr);
     MOD_LOCKS.lock()[i].1 = false;
@@ -1628,6 +1690,62 @@ pub unsafe extern "sysv64" fn ww_mutex_lock_interruptible(lock: *mut u8, _ctx: *
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn ww_mutex_unlock(lock: *mut u8) { mod_lock_drop(lock as u64); }
+/* Linux semaphore count is at byte offset 4 in the pinned profile's
+   struct semaphore (raw_spinlock_t@0, unsigned int count@4). Atomic count
+   operations provide real counting semantics; waiters yield until up(). */
+const LINUX_SEMAPHORE_COUNT_OFFSET: usize = 4;
+fn semaphore_try_down(sem: u64) -> i32 {
+    if sem == 0 { return 1; }
+    let count = unsafe {
+        &*((sem as *const u8).add(LINUX_SEMAPHORE_COUNT_OFFSET) as *const core::sync::atomic::AtomicU32)
+    };
+    loop {
+        let old = count.load(core::sync::atomic::Ordering::Acquire);
+        if old == 0 { return 1; }
+        if count.compare_exchange_weak(old, old - 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
+            return 0;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down(sem: u64) {
+    while semaphore_try_down(sem) != 0 {
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_interruptible(sem: u64) -> i32 {
+    loop {
+        if semaphore_try_down(sem) == 0 { return 0; }
+        if crate::task::has_deliverable_signal() { return -4; }
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_trylock(sem: u64) -> i32 { semaphore_try_down(sem) }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn up(sem: u64) {
+    if sem == 0 { return; }
+    let count = unsafe {
+        &*((sem as *const u8).add(LINUX_SEMAPHORE_COUNT_OFFSET) as *const core::sync::atomic::AtomicU32)
+    };
+    let _ = count.fetch_update(core::sync::atomic::Ordering::Release, core::sync::atomic::Ordering::Relaxed, |n| Some(n.saturating_add(1)));
+}
+/* rw_semaphore adapters serialize readers as well as writers. That is
+   conservative but preserves exclusion until the shared-read implementation
+   lands; trylock return values follow Linux (1 acquired, 0 busy). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_read(sem: u64) { mod_lock_take(sem); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_write(sem: u64) { mod_lock_take(sem); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_read_trylock(sem: u64) -> i32 { mod_lock_try_take(sem) as i32 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_write_trylock(sem: u64) -> i32 { mod_lock_try_take(sem) as i32 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn up_read(sem: u64) { mod_lock_drop(sem); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn up_write(sem: u64) { mod_lock_drop(sem); }
 /* ---- waitqueues: registration bookkeeping (blocking semantics phase-2) ----
    Load-path drivers never sleep on these (no device yet); the table only
    tracks waiter counts so wake paths resolve without faulting. */
@@ -1965,7 +2083,15 @@ pub static mut pci_bus_type: [u8; 168] = [0; 168]; // bus_type.size=168 (BTF)
 pub static mut validate_usercopy_range: [u64; 2] = [0; 2]; // static_key.size=16
 pub static mut tracepoint_srcu: [u64; 8] = [0; 8]; // srcu use only (never touched at load)
 pub static mut __tracepoint_dma_fence_emit: [u64; 8] = [0; 8];
+/* Disabled tracepoint objects referenced by NVIDIA's built-in static-key
+   jump table. There is no registration API or callback dispatch yet; zeroed
+   keys intentionally keep these optional instrumentation sites off. */
+pub static mut __tracepoint_sched_set_state_tp: [u64; 8] = [0; 8];
+pub static mut __tracepoint_mmap_lock_acquire_returned: [u64; 8] = [0; 8];
+pub static mut __tracepoint_mmap_lock_released: [u64; 8] = [0; 8];
+pub static mut __tracepoint_mmap_lock_start_locking: [u64; 8] = [0; 8];
 pub static mut __SCK__tp_func_dma_fence_emit: [u64; 2] = [0; 2]; // static_call key: zeroed = disabled
+pub static mut hugetlb_optimize_vmemmap_key: [u64; 2] = [0; 2]; // static_key_false: Slop has no hugetlb/vmemmap optimization
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __SCT__WARN_trap() {}
 #[unsafe(no_mangle)]
