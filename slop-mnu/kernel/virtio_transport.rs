@@ -344,9 +344,11 @@ unsafe extern "sysv64" fn vt_set(vdev: u64, offset: u64, buf: *const u8, len: u3
     len
 }
 unsafe extern "sysv64" fn vt_get_status(vdev: u64) -> u8 {
-    crate::console::write_bytes(b"GST\n");
     match vdev_slot(vdev) {
-        Some(s) => status_of(s),
+        // Mask DRIVER_OK (bit2) on reads: QEMU/shadow latches 0xf early and
+        // virtio_gpu_init BUGs if it sees DRIVER_OK before it sets it itself.
+        // Writes (set_status) still go through, so QEMU sees full status.
+        Some(s) => status_of(s) & !0x04,
         None => 0,
     }
 }

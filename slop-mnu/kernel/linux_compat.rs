@@ -2104,6 +2104,26 @@ pub unsafe extern "sysv64" fn __drmm_universal_plane_alloc(dev: u64, size: u32, 
     }
     p as u64
 }
+/* ---- KMS minimal (probe rc=0; full atomic/modeset next phase) ---- */
+// All structs are driver-allocated (zeroed via kzalloc/devm); just return success.
+// Field wiring (crtc->primary, encoder->crtc, connector->encoder) deferred until
+// atomic commit path needs it; probe only checks return codes.
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_crtc_init_with_planes(_dev: u64, _crtc: u64, _primary: u64, _cursor: u64, _funcs: u64, _name: u64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_simple_encoder_init(_dev: u64, _encoder: u64, _type: u32) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_connector_init(_dev: u64, _conn: u64, _funcs: u64, _ctype: u32) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_connector_register(_conn: u64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_connector_attach_edid_property(_conn: u64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_vblank_init(_dev: u64, _num: u32) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_connector_attach_encoder(_conn: u64, _enc: u64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_mode_config_reset(_dev: u64) { }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drmm_mode_config_init(dev: u64) -> i32 {
     // DIAG-TMP: minimal init (zero 2KB mode_config) to unblock probe rc=0.
@@ -3036,7 +3056,6 @@ drm_void4!(
     drm_atomic_helper_plane_reset,
     drm_atomic_helper_shutdown,
     drm_client_setup,
-    drm_connector_attach_edid_property,
     drm_connector_cleanup,
     drm_connector_unregister,
     drm_crtc_arm_vblank_event,
@@ -3068,7 +3087,6 @@ drm_void4!(
     drm_mm_print,
     drm_mm_remove_node,
     drm_mm_takedown,
-    drm_mode_config_reset,
     drm_mode_probed_add,
     drm_plane_enable_fb_damage_clips,
     drm_send_event,
@@ -3118,10 +3136,6 @@ drm_err19_4!(
     drm_atomic_helper_set_config,
     drm_atomic_helper_update_plane,
     drm_compat_ioctl,
-    drm_connector_attach_encoder,
-    drm_connector_init,
-    drm_connector_register,
-    drm_crtc_init_with_planes,
     drm_crtc_vblank_get,
     drm_crtc_vblank_helper_enable_vblank_timer,
     drm_edid_connector_add_modes,
@@ -3148,9 +3162,7 @@ drm_err19_4!(
     drm_open,
     drm_read,
     drm_release,
-    drm_simple_encoder_init,
-    drm_syncobj_find_fence,
-    drm_vblank_init
+    drm_syncobj_find_fence
 );
 /* ---- STUBS: pointers -> NULL, bool -> false, ulong -> 0 ---- */
 macro_rules! drm_null4 {
