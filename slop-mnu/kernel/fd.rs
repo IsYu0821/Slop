@@ -105,6 +105,7 @@ impl FdTable{
  }
  pub fn descriptor_count(&self)->usize{let tables=FD_TABLES.lock();tables[self.id as usize].slots.iter().filter(|&&s|s>=0).count()}
  pub fn open_fds(&self,mut cb:impl FnMut(usize)){let tables=FD_TABLES.lock();for i in 0..MAX_FDS{if tables[self.id as usize].slots[i]>=0{cb(i)}}}
+ pub fn for_each_entry(&self,mut cb:impl FnMut(usize,u32)){let tables=FD_TABLES.lock();let slots=&tables[self.id as usize].slots;for (fd,&slot) in slots.iter().enumerate(){if slot>=0{cb(fd,slot as u32);}}}
  pub fn open_description_count(&self)->usize{
   let tables=FD_TABLES.lock();let slots=&tables[self.id as usize].slots;let mut ids=[FREE_FD;MAX_FDS];let mut count=0;
   for &slot in slots{if slot<0||ids[..count].contains(&slot){continue}ids[count]=slot;count+=1;}count
@@ -191,6 +192,12 @@ fn release_inner(id:u32,closed:bool){
   let mut t=OPEN.lock();if let Some(f)=t.get_mut(id as usize).and_then(Option::as_mut){if f.refs==0{t[id as usize]=None;}}
 }
  pub fn kind(id:u32)->Option<OpenKind>{OPEN.lock()[id as usize].filter(|f|f.refs!=0).map(|f|f.kind)}
+/* Linux fget() for the current process: only descriptors backed by a Linux
+   char-device bridge own a Linux-layout struct file. */
+pub fn linux_file_for_fd(fd:u32)->u64{
+ let id=match crate::task::with_current_process(|p|p.fds.get(fd as usize)){Some(Some(id))=>id,_=>return 0};
+ match kind(id){Some(OpenKind::CharDevice(_))=>crate::linux_compat::linux_char_file(id),_=>0}
+}
 /* True when any open file description refers to the given inode number.
    Unlinking such a file must not recycle its frames: the open
    descriptions keep working on them, like Linux anonymous inodes. */

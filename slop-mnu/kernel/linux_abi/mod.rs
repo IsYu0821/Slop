@@ -7,7 +7,9 @@ static mut HOSTNAME:[u8;65]=[0;65];
 fn hostname_init(){unsafe{HOSTNAME[..4].copy_from_slice(b"slop");}}
 fn hostname_bytes()->[u8;65]{let h=unsafe{HOSTNAME}; if h[0]==0 { let mut d=[0u8;65]; d[..4].copy_from_slice(b"slop"); d } else { h } }
 pub fn dispatch(n:u64,a:[u64;6])->i64 {
- dispatch_inner(n,a)
+ let r=dispatch_inner(n,a);
+ crate::linux_compat::drain_linux_vma_closes();
+ r
 }
 #[allow(dead_code)]
 fn dispatch_inner(n:u64,a:[u64;6])->i64 {
@@ -205,6 +207,15 @@ fn mmap_dispatch(a:[u64;6])->i64{
   if let Some(id)=crate::task::with_current_process(|p|p.fds.get(fd as usize)).flatten(){
    if let Some(crate::fd::OpenKind::Drm(d))=crate::fd::kind(id){
     return match crate::drm::mmap_dumb(d,a[0] as usize,a[1] as usize,a[2],fl,a[5]){Ok(v)=>v as i64,Err(e)=>errno::neg(e)};
+   }
+   if matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::CharDevice(_))){
+    let base=match crate::task::with_current_vm(|p|p.reserve_device_mapping(a[0] as usize,a[1] as usize,a[2],fl)){
+     Some(Ok(v))=>v,Some(Err(e))=>return errno::neg(e),None=>return errno::neg(errno::ESRCH),
+    };
+    return match crate::linux_compat::linux_char_mmap(id,base,a[1] as usize,a[2],fl,a[5]){
+     Ok(vma)=>{crate::task::with_current_vm(|p|p.set_linux_vma(base,vma));base as i64}
+     Err(e)=>{let _=crate::task::with_current_vm(|p|p.munmap(base,a[1] as usize));errno::neg(e)}
+    };
    }
   }
  }
@@ -1233,7 +1244,7 @@ fn write_sockaddr_in(addr:u64,addrlen:u64,ip:u32,port:u16)->Result<(),i64>{
 }
 fn sys_socket(domain:i32,ty:i32,_proto:i32)->i64{
  let id=match domain{
-  1=>match crate::socket::socket(ty as u32&0xf){Ok(s)=>s,Err(e)=>return errno::neg(e)},
+  1=>{let k=ty as u32&0xf;match crate::socket::socket(if k==5{1}else{k}){Ok(s)=>s,Err(e)=>return errno::neg(e)}},
   2=>match ty as u32&0xf{
    crate::socket::SOCK_DGRAM=>match crate::net::udp_open(){Ok(i)=>crate::socket::INET_UDP_BASE+i,Err(e)=>return errno::neg(e)},
    crate::socket::SOCK_STREAM=>match crate::net::tcp_open(){Ok(i)=>crate::socket::INET_TCP_BASE+i,Err(e)=>return errno::neg(e)},
@@ -1268,8 +1279,8 @@ fn sys_socketpair(domain:i32,ty:i32,_proto:i32,sv:u64)->i64{
  let kind=ty as u32&0xf;let flags=ty as u32&!0xf;
  if flags&!(crate::socket::SOCK_NONBLOCK|crate::socket::SOCK_CLOEXEC)!=0{return errno::neg(errno::EINVAL)}
  if domain!=1{return errno::neg(errno::EAFNOSUPPORT)}
- if kind!=crate::socket::SOCK_STREAM&&kind!=crate::socket::SOCK_DGRAM{return errno::neg(errno::ESOCKTNOSUPPORT)}
- let (a,b)=match crate::socket::socketpair_kind(kind){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ if kind!=crate::socket::SOCK_STREAM&&kind!=crate::socket::SOCK_DGRAM&&kind!=5{return errno::neg(errno::ESOCKTNOSUPPORT)}
+ let (a,b)=match crate::socket::socketpair_kind(if kind==5{crate::socket::SOCK_STREAM}else{kind}){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let da=match crate::fd::alloc_file(crate::fd::OpenKind::Socket(a)){Ok(d)=>d,Err(e)=>{crate::socket::close(a);crate::socket::close(b);return errno::neg(e)}};
  let db=match crate::fd::alloc_file(crate::fd::OpenKind::Socket(b)){Ok(d)=>d,Err(e)=>{crate::fd::release(da);crate::socket::close(a);crate::socket::close(b);return errno::neg(e)}};
  let installed=match crate::task::with_current_process(|p|p.fds.install_pair(da,db)){Some(Ok(pair))=>pair,Some(Err(e))=>{crate::fd::release(da);crate::fd::release(db);crate::socket::close(a);crate::socket::close(b);return errno::neg(e)},None=>{crate::fd::release(da);crate::fd::release(db);crate::socket::close(a);crate::socket::close(b);return errno::neg(errno::ESRCH)}};

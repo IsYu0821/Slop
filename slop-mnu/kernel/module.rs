@@ -1736,63 +1736,6 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
             None => { remove_exports(base); return Err("too many modules"); }
         }
     };
-    // DIAG-ABI: dump .init.text bytes via direct map to verify loader wrote file content.
-    for i in 0..shnum {
-        if !secs[i].used { continue; }
-        let sh = read_shdr(img, shoff, shentsize, i)?;
-        if let Ok(nm) = cstr(shstrtab, sh.name as usize) {
-            if nm == ".init.text" {
-                let basep = module_write_ptr(base, frames, secs[i].va) as *const u8;
-                let mut hb = [0u8; 32];
-                for k in 0..32 {
-                    hb[k] = unsafe { core::ptr::read_volatile(basep.add(k)) };
-                }
-                crate::println!("module: init.text+0 {:02x?}", &hb[..]);
-                break;
-            }
-        }
-    }
-    // DIAG-ABI: dump .data first 16 bytes to verify copy.
-    for i in 0..shnum {
-        if !secs[i].used { continue; }
-        let sh = read_shdr(img, shoff, shentsize, i)?;
-        if let Ok(nm) = cstr(shstrtab, sh.name as usize) {
-            if nm == ".data" {
-                let basep = module_write_ptr(base, frames, secs[i].va) as *const u64;
-                for k in 0..2usize {
-                    let v = unsafe { core::ptr::read_unaligned(basep.add(k)) };
-                    crate::println!("module: .data[{}]={:#x}", k, v);
-                }
-                break;
-            }
-        }
-    }
-    // DIAG-ABI: verify .data content via module VA (catch copy/mapping bugs).
-    // Reads through the EXEC mapping (same path CPU fetches), not direct map.
-    for i in 0..shnum {
-        if !secs[i].used { continue; }
-        let sh = read_shdr(img, shoff, shentsize, i)?;
-        if let Ok(nm) = cstr(shstrtab, sh.name as usize) {
-            if nm == ".data" {
-                let v = unsafe { core::ptr::read_volatile(secs[i].va as *const u64) };
-                let f = match sec_bytes(img, &sh) {
-                    Ok(b) if b.len() >= 8 => u64::from_le_bytes(b[..8].try_into().unwrap_or([0u8; 8])),
-                    _ => 0xffff_ffff_ffff_ffff,
-                };
-                if v != f {
-                    crate::println!("module: .data MISMATCH va={:#x} mem={:#x} file={:#x}", secs[i].va, v, f);
-                } else {
-                    crate::println!("module: .data VA-OK {:#x}", v);
-                }
-                // Also compare direct-map read at same PA (alias coherence).
-                let wptr = module_write_ptr(base, frames, secs[i].va);
-                let w = unsafe { core::ptr::read_volatile(wptr as *const u64) };
-                if w != v {
-                    crate::println!("module: ALIAS MISMATCH va={:#x} vs direct={:#x}", v, w);
-                }
-            }
-        }
-    }
     // Call init: returns 0 on success, negative errno on failure.
     // DIAG-ABI infra (HW break + TF step) retained dormant; arm only when
     // chasing a call-ABI fault. The Win64/SysV mismatch is fixed (sysv64
@@ -1800,7 +1743,6 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     let rc: i32 = if no_init {
         0
     } else {
-        crate::console::write_bytes(b"IC\n");
         /* Linux module init runs in process context with interrupts enabled;
            Slop's SYSCALL path keeps IF=0, so temporarily enable IRQs for the
            init call (restoring the caller's flag state afterwards). */

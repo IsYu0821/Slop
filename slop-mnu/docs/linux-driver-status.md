@@ -551,3 +551,48 @@ future virgl-capable environment.
   implemented. `nvidia-peermem` remains unavailable in this distro build.
 - Verification log: `/tmp/opencode/gpu-harness.log`, QEMU debug-exit 33;
   `tools/check-source.sh` passes.
+
+## CUDA context creation on real RTX 4060 (2026-12-17)
+
+- Unmodified `libcuda.so.595.91.07` now completes CUDA initialization and
+  context creation against the real GPU:
+  - `nvidia.ko`, `nvidia-modeset.ko`, `nvidia-drm.ko`, and `nvidia-uvm.ko`
+    load with `rc=0`; `/dev/nvidiactl`, `/dev/nvidia0`, and `/dev/nvidia-uvm`
+    are created.
+  - `cuInit(0)` returns 0, `cuDeviceGetCount` reports 1 device,
+    `cuDeviceGetName` reports `NVIDIA GeForce RTX 4060 Laptop GPU`,
+    `cuCtxCreate` returns 0 with a non-NULL context, and
+    `cuCtxDestroy` returns 0.
+- Compatibility fixes required for context creation and UVM memory setup:
+  - Implemented `pin_user_pages`/`unpin_user_page` over Slop's VM and frame
+    refcounts. User pages are faulted on demand, pinned by incrementing the
+    frame refcount, and returned as fake vmemmap `struct page *` tokens;
+    unpin releases the frame. `os_lock_user_pages()` now pins anonymous user
+    pages and no longer falls back to `os_lookup_user_io_memory()`.
+  - Fixed `_find_next_bit()` for non-64-bit-aligned offsets, which caused
+    `uvm_va_space_get_gpu_by_uuid()` to miss GPU id 1 and fail
+    `UVM_REGISTER_GPU_VASPACE` with status `0x26`.
+  - `init_arch_compat()` now programs `IA32_PAT` entry 1 as write-combining;
+    QEMU's reset PAT made NVIDIA cache-mode setup return
+    `NV_ERR_NOT_SUPPORTED`.
+  - `FAKE_TASK` pid/tgid is updated per context switch, avoiding RM's
+    recursive GPU-alloc-lock assertion caused by all tasks sharing the
+    module-init task identity.
+  - Zero-size `kmalloc`/`kzalloc`/`kcalloc`/`kmemdup`/`krealloc`/`vmalloc`
+    allocations return Linux `ZERO_SIZE_PTR` (`16`), with matching free/size
+    handling; this fixed `UVM_REGISTER_CHANNEL` returning
+    `NV_ERR_NO_MEMORY`.
+  - Char-device `mmap` now retains a Linux `vm_area_struct` per mapping and
+    runs `vm_ops->close` when a mapping is replaced or unmapped (completion
+    requests are drained after syscall dispatch). This fixed `UVM_FREE` of
+    the semaphore pool returning `0x1f`.
+  - Module-lock table expanded to 8192 hash-probed entries and waitqueue
+    heads split into a separate table to avoid spurious table-full aliasing.
+- Verification log: `/tmp/opencode/cuda-harness.log` (clean diagnostic build,
+  157 lines; QEMU still exits through harness timeout 124 after the test
+  finishes). `tools/check-source.sh` passes.
+- Remaining gaps: `find_vma_intersection`/`follow_pfnmap_start` user-IO
+  mapping lookup is still a stub (the context path no longer reaches it);
+  CUDA memory allocation/copies/kernel launch, GPU UVM fault/migration
+  backends, DRM/KMS atomic modesetting, and real rendering are not yet
+  exercised.

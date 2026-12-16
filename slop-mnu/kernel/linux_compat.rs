@@ -346,8 +346,6 @@ pub unsafe extern "sysv64" fn printk(_fmt: *const u8, _a: u64, _b: u64, _c: u64,
     )
 }
 unsafe extern "sysv64" fn printk_inner(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
-    crate::console::write_bytes(b"PK\n");
-    rsp_mark(b"SPp");
     let mut out = [0u8; 512];
     let n_full = format_into(&mut out, fmt, [a, b, c, d, e, f]);
     let n = core::cmp::min(n_full, 511);
@@ -363,33 +361,42 @@ pub unsafe extern "sysv64" fn ubsan_trap(_data: *const u8) {
     crate::println!("ubsan: violation trapped (continuing)");
 }
 const LINUX_GFP_ZERO: u32 = 1 << 8; // ___GFP_ZERO_BIT (7.0.0-38 gfp_types.h)
+const LINUX_ZERO_SIZE_PTR: usize = 16; // ZERO_SIZE_PTR
+#[inline] fn linux_zero_size_ptr() -> *mut u8 { LINUX_ZERO_SIZE_PTR as *mut u8 }
 fn alloc_with_gfp(size: usize, gfp: u32) -> *mut u8 {
+    if size == 0 { return linux_zero_size_ptr(); }
     if gfp & LINUX_GFP_ZERO != 0 { crate::kheap::kzalloc(size) } else { crate::kheap::kmalloc(size) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kmalloc(size: usize, gfp: u32) -> *mut u8 { alloc_with_gfp(size, gfp) }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kzalloc(size: usize, _gfp: u32) -> *mut u8 { crate::kheap::kzalloc(size) }
+pub unsafe extern "sysv64" fn kzalloc(size: usize, _gfp: u32) -> *mut u8 {
+    if size == 0 { linux_zero_size_ptr() } else { crate::kheap::kzalloc(size) }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kcalloc(n: usize, size: usize, _gfp: u32) -> *mut u8 {
     let total = n.saturating_mul(size);
-    // DIAG-TMP: trace all (to distinguish alloc-fail vs check-fail after VQ).
-    crate::println!("kcalloc n={} size={}", n, size);
-    if total > 4096 {
-        crate::println!("kcalloc large n={} size={} total={}", n, size, total);
-    }
     match n.checked_mul(size) {
+        Some(t) if t == 0 => return linux_zero_size_ptr(),
         Some(_) => {},
-        None => crate::println!("kcalloc OVERFLOW n={} size={}", n, size),
+        None => return core::ptr::null_mut(),
     }
+    let _ = total;
     crate::kheap::kcalloc(n, size)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kmemdup(src: *const u8, len: usize, _gfp: u32) -> *mut u8 { crate::kheap::kmemdup(src, len) }
+pub unsafe extern "sysv64" fn kmemdup(src: *const u8, len: usize, _gfp: u32) -> *mut u8 {
+    if len == 0 { return linux_zero_size_ptr(); }
+    crate::kheap::kmemdup(src, len)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn krealloc(ptr: *mut u8, size: usize, _gfp: u32) -> *mut u8 {
-    if ptr.is_null() { return crate::kheap::kmalloc(size); }
-    if size == 0 { crate::kheap::kfree(ptr); return core::ptr::null_mut(); }
+    let ptr = if ptr as usize <= LINUX_ZERO_SIZE_PTR { core::ptr::null_mut() } else { ptr };
+    if size == 0 {
+        if !ptr.is_null() { crate::kheap::kfree(ptr); }
+        return linux_zero_size_ptr();
+    }
+    if ptr.is_null() { return alloc_with_gfp(size, 0); }
     let old = crate::kheap::ksize(ptr);
     let np = crate::kheap::kmalloc(size);
     if np.is_null() { return np; }
@@ -399,11 +406,20 @@ pub unsafe extern "sysv64" fn krealloc(ptr: *mut u8, size: usize, _gfp: u32) -> 
     np
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kfree(ptr: *mut u8) { crate::kheap::kfree(ptr) }
+pub unsafe extern "sysv64" fn kfree(ptr: *mut u8) {
+    if ptr.is_null() || ptr as usize <= LINUX_ZERO_SIZE_PTR { return; }
+    crate::kheap::kfree(ptr);
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kvfree(ptr: *mut u8) { crate::kheap::kfree(ptr) } // no vmalloc: same as kfree
+pub unsafe extern "sysv64" fn kvfree(ptr: *mut u8) {
+    if ptr.is_null() || ptr as usize <= LINUX_ZERO_SIZE_PTR { return; }
+    crate::kheap::kfree(ptr);
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn ksize(ptr: *mut u8) -> usize { crate::kheap::ksize(ptr) }
+pub unsafe extern "sysv64" fn ksize(ptr: *mut u8) -> usize {
+    if ptr.is_null() || ptr as usize <= LINUX_ZERO_SIZE_PTR { return 0; }
+    crate::kheap::ksize(ptr)
+}
 
 /* ================= sleeps / jiffies ================= */
 pub const HZ: u64 = 1000;
@@ -1897,13 +1913,7 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
 }
 static mut MIGHT_CALLER: u64 = 0;
 unsafe fn might_resched_inner() {
-    crate::console::write_bytes(b"MR\n");
-    unsafe {
-        crate::println!("might_resched from {:#x}", core::ptr::read_volatile(&raw const MIGHT_CALLER));
-    }
-    // DIAG-TMP: skip yield to test if fetch fault is in schedule path.
-    // crate::task::yield_now();
-    crate::console::write_bytes(b"MRret\n");
+    crate::task::yield_now();
 }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
@@ -2187,17 +2197,19 @@ pub unsafe extern "sysv64" fn _raw_read_unlock(lock: *mut u32) {
    address keys a small table. No deadlock detection (ww semantics beyond
    mutual exclusion are phase-2); load-path contention is single-threaded
    init, so spin+yield cannot deadlock here. */
-const MAX_MOD_LOCKS: usize = 64;
+const MAX_MOD_LOCKS: usize = 8192;
 static MOD_LOCKS: crate::sync::SpinLock<[(u64, bool); MAX_MOD_LOCKS]> =
     crate::sync::SpinLock::new([(0, false); MAX_MOD_LOCKS]);
 fn mod_lock_idx(addr: u64) -> usize {
     let mut t = MOD_LOCKS.lock();
-    for (i, e) in t.iter().enumerate() {
-        if e.0 == addr { return i; }
-        if e.0 == 0 {
+    let mut i = ((addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & (MAX_MOD_LOCKS - 1);
+    for _ in 0..MAX_MOD_LOCKS {
+        if t[i].0 == addr { return i; }
+        if t[i].0 == 0 {
             t[i] = (addr, false);
             return i;
         }
+        i = (i + 1) & (MAX_MOD_LOCKS - 1);
     }
     // Table full: alias slot 0 is never correct, so fail loud via a
     // dedicated stuck slot instead of corrupting an unrelated lock.
@@ -2283,13 +2295,13 @@ fn semaphore_try_down(sem: u64) -> i32 {
    scheduler keeps nv_kthread_q worker threads asleep until up() wakes one. */
 struct SemWait { used: bool, sem: u64, pids: [u32; 8], n: usize }
 const NO_SEMWAIT: SemWait = SemWait { used: false, sem: 0, pids: [0; 8], n: 0 };
-static SEM_WAITS: IrqSpinLock<[SemWait; 32]> = IrqSpinLock::new([NO_SEMWAIT; 32]);
-fn sem_wait_idx(t: &mut [SemWait; 32], sem: u64) -> usize {
+static SEM_WAITS: IrqSpinLock<[SemWait; 128]> = IrqSpinLock::new([NO_SEMWAIT; 128]);
+fn sem_wait_idx(t: &mut [SemWait; 128], sem: u64) -> usize {
     for i in 0..t.len() {
-        if t[i].used && t[i].sem == sem { return i; }
+        if t[i].used && t[i].n > 0 && t[i].sem == sem { return i; }
     }
     for i in 0..t.len() {
-        if !t[i].used { t[i] = SemWait { used: true, sem, pids: [0; 8], n: 0 }; return i; }
+        if !t[i].used || t[i].n == 0 { t[i] = SemWait { used: true, sem, pids: [0; 8], n: 0 }; return i; }
     }
     0
 }
@@ -2376,8 +2388,9 @@ pub unsafe extern "sysv64" fn up_write(sem: u64) { rwsem_clear(sem); mod_lock_dr
 /* ---- waitqueues: registration bookkeeping (blocking semantics phase-2) ----
    Load-path drivers never sleep on these (no device yet); the table only
    tracks waiter counts so wake paths resolve without faulting. */
-static WAIT_HEADS: crate::sync::SpinLock<[(u64, u32); MAX_MOD_LOCKS]> =
-    crate::sync::SpinLock::new([(0, 0); MAX_MOD_LOCKS]);
+const MAX_WAIT_HEADS: usize = 1024;
+static WAIT_HEADS: crate::sync::SpinLock<[(u64, u32); MAX_WAIT_HEADS]> =
+    crate::sync::SpinLock::new([(0, 0); MAX_WAIT_HEADS]);
 fn wait_head_idx(addr: u64) -> usize {
     let mut t = WAIT_HEADS.lock();
     for (i, e) in t.iter().enumerate() {
@@ -2387,7 +2400,7 @@ fn wait_head_idx(addr: u64) -> usize {
             return i;
         }
     }
-    MAX_MOD_LOCKS - 1
+    MAX_WAIT_HEADS - 1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __init_waitqueue_head(head: *mut u8, _name: *const u8, _key: *const u8) {
@@ -2434,7 +2447,6 @@ pub unsafe extern "sysv64" fn schedule() {
     )
 }
 unsafe fn schedule_inner() {
-    crate::console::write_bytes(b"SCHED\n");
     crate::task::yield_now();
 }
 #[unsafe(no_mangle)]
@@ -2669,11 +2681,28 @@ struct DevRegion { used: bool, start: u64, end: u64, res: u64 }
 const NO_DEVREGION: DevRegion = DevRegion { used: false, start: 0, end: 0, res: 0 };
 static DEVREGIONS: crate::sync::SpinLock<[DevRegion; 32]> =
     crate::sync::SpinLock::new([NO_DEVREGION; 32]);
+fn linux_pte_flags(prot: u64) -> u64 {
+    (prot & ((1u64 << 1) | (1u64 << 3) | (1u64 << 4) | (1u64 << 63))) | 1 | 4
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn remap_pfn_range(
-    _vma: u64, _addr: u64, _pfn: u64, _size: usize, _prot: u64,
+    _vma: u64, addr: u64, pfn: u64, size: usize, prot: u64,
 ) -> i32 {
-    -19 // -ENODEV: no VMA/mmap infrastructure yet (mmap phase).
+    if size == 0 || addr & 4095 != 0 || size & 4095 != 0 { return -22; }
+    let flags = linux_pte_flags(prot);
+    let pages = size / 4096;
+    let mut va = addr;
+    let mut pa = pfn << 12;
+    for _ in 0..pages {
+        match crate::task::with_current_vm(|p| p.map_device_page(va, pa, flags)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return -(e as i32),
+            None => return -3,
+        }
+        va += 4096;
+        pa += 4096;
+    }
+    0
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn vm_get_page_prot(_flags: u64) -> u64 { 0 }
@@ -2692,8 +2721,6 @@ pub unsafe extern "sysv64" fn vmalloc_to_page(addr: u64) -> u64 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_max_mapping_size(_dev: u64) -> usize {
-    rsp_mark(b"SPm");
-    crate::console::write_bytes(b"MM\n");
     // Slop imposes no IOMMU segment cap at this layer; real limits surface
     // at allocation time. Avoid usize::MAX: distro drivers test low32 for
     // -1/0 as error sentinels (virtio-gpu probe bails on both).
@@ -2726,24 +2753,53 @@ pub static mut __SCK__tp_func_dma_fence_emit: [u64; 2] = [0; 2]; // static_call 
 pub static mut hugetlb_optimize_vmemmap_key: [u64; 2] = [0; 2]; // static_key_false: Slop has no hugetlb/vmemmap optimization
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __SCT__WARN_trap() {}
-#[unsafe(no_mangle)]
-#[unsafe(naked)]
-pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() {
-    core::arch::naked_asm!(
-        "push rbx", "mov rbx, rsp", "and rsp, -16",
-        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
-        inner = sym preempt_schedule_inner,
-    )
+/* Linux calls these through inline asm ("call preempt_schedule_thunk")
+   with no register/flag clobbers: the real thunk preserves every GPR and
+   RFLAGS across the reschedule, so callers may keep live values (e.g.
+   os_get_cpu_number keeps its result in EAX) in caller-saved registers. */
+macro_rules! preempt_schedule_trampoline {
+    ($name:ident) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub unsafe extern "sysv64" fn $name() {
+            core::arch::naked_asm!(
+                "push rbx",
+                "mov rbx, rsp",
+                "sub rsp, 0x50",
+                "and rsp, -16",
+                "mov [rsp + 0x00], rcx",
+                "mov [rsp + 0x08], rdx",
+                "mov [rsp + 0x10], rsi",
+                "mov [rsp + 0x18], rdi",
+                "mov [rsp + 0x20], r8",
+                "mov [rsp + 0x28], r9",
+                "mov [rsp + 0x30], r10",
+                "mov [rsp + 0x38], r11",
+                "mov [rsp + 0x40], rax",
+                "pushfq",
+                "pop qword ptr [rsp + 0x48]",
+                "call {inner}",
+                "mov rcx, [rsp + 0x00]",
+                "mov rdx, [rsp + 0x08]",
+                "mov rsi, [rsp + 0x10]",
+                "mov rdi, [rsp + 0x18]",
+                "mov r8, [rsp + 0x20]",
+                "mov r9, [rsp + 0x28]",
+                "mov r10, [rsp + 0x30]",
+                "mov r11, [rsp + 0x38]",
+                "mov rax, [rsp + 0x40]",
+                "push qword ptr [rsp + 0x48]",
+                "popfq",
+                "mov rsp, rbx",
+                "pop rbx",
+                "ret",
+                inner = sym preempt_schedule_inner,
+            );
+        }
+    };
 }
-#[unsafe(no_mangle)]
-#[unsafe(naked)]
-pub unsafe extern "sysv64" fn __SCT__preempt_schedule() {
-    core::arch::naked_asm!(
-        "push rbx", "mov rbx, rsp", "and rsp, -16",
-        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
-        inner = sym preempt_schedule_inner,
-    )
-}
+preempt_schedule_trampoline!(__SCT__preempt_schedule_notrace);
+preempt_schedule_trampoline!(__SCT__preempt_schedule);
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn __SCT__cond_resched() -> i32 {
@@ -2761,9 +2817,6 @@ unsafe fn cond_resched_inner() -> i32 {
 pub unsafe extern "sysv64" fn __SCT__tp_func_dma_fence_emit() {}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn video_firmware_drivers_only() -> bool {
-    rsp_mark(b"SPv");
-
-    crate::console::write_bytes(b"V0\n");
     false // Slop has no nomodeset-style policy; native drivers are allowed.
 }
 #[unsafe(no_mangle)]
@@ -2882,8 +2935,6 @@ pub unsafe extern "sysv64" fn virtio_check_driver_offered_feature(vdev: u64, fbi
 pub unsafe extern "sysv64" fn __kmem_cache_create_args(
     _name: *const u8, size: u32, _args: *const u8, _flags: u32,
 ) -> u64 {
-    crate::console::write_bytes(b"KCC\n");
-    crate::println!("kmem_cache_create size={}", size);
     // Real minimal cache: 64B header with object_size@28 (u32, BTF-verified).
     // kmem_cache_alloc reads size@28 and kzallocs via kheap (multi-page OK).
     // No slab reuse yet (each alloc is fresh; destroy is no-op, leaks like
@@ -2904,7 +2955,6 @@ pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: u32) -> *mut u8 {
-    crate::console::write_bytes(b"KCA\n");
     // Real size via kmem_cache.object_size@28(u32, BTF-verified). Slop-owned
     // zeroed caches (kmalloc_caches[]) and oversize objects fail NULL.
     if cache.is_null() {
@@ -2912,10 +2962,7 @@ pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: 
         return core::ptr::null_mut();
     }
     let sz = unsafe { core::ptr::read_unaligned(cache.add(28) as *const u32) } as usize;
-    if sz == 0 || sz > crate::kheap::MAX_KMALLOC {
-        crate::println!("kmem_cache_alloc bad sz={} (use kheap multi-page instead)", sz);
-        // Fall through to kheap (supports multi-page now).
-    }
+    if sz == 0 { return linux_zero_size_ptr(); }
     crate::kheap::kzalloc(sz)
 }
 #[unsafe(no_mangle)]
@@ -2939,7 +2986,10 @@ pub unsafe extern "sysv64" fn drmm_kmalloc(_dev: u64, size: usize, _gfp: u32) ->
     p
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drmm_kfree(_dev: u64, ptr: *mut u8) { crate::kheap::kfree(ptr); }
+pub unsafe extern "sysv64" fn drmm_kfree(_dev: u64, ptr: *mut u8) {
+    if ptr.is_null() || ptr as usize <= LINUX_ZERO_SIZE_PTR { return; }
+    crate::kheap::kfree(ptr);
+}
 /* ---- DRM universal plane alloc (real: drmm_kmalloc + zero; KMS bring-up) ---- */
 // Upstream: allocates drm_plane + driver private (size arg), inits list/head.
 // Slop: kheap alloc (zeroed); driver inits fields itself (e.g. +0x4d0).
@@ -3687,7 +3737,6 @@ pub unsafe extern "sysv64" fn dma_resv_test_signaled(_obj: u64, _usage: u32) -> 
     )
 }
 unsafe extern "sysv64" fn dma_resv_test_signaled_inner(obj: u64, usage: u32) -> bool {
-    crate::console::write_bytes(b"RS\n");
     if obj == 0 { return true; }
     match resv_idx(obj) {
         Some(i) => {
@@ -3915,8 +3964,6 @@ fn drm_put_slot(i: usize) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
-    rsp_mark(b"SPa");
-    crate::console::write_bytes(b"ALLOC\n");
     // Real alloc: zeroed drm_device blob, kref=1, driver/parent wired,
     // tracked in the Slop registry. Matches upstream ownership (last
     // put frees) for the no-HW load path.
@@ -3931,7 +3978,6 @@ pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
     match t.iter_mut().find(|e| e.dev == 0) {
         Some(e) => {
             *e = DrmDev { dev: dev as u64, refs: 1, flags: 0 };
-            crate::console::write_bytes(b"ALRET\n");
             dev as u64
         }
         None => {
@@ -4482,7 +4528,110 @@ pub fn linux_char_ioctl(id: u32, cmd: u32, arg: u64) -> Option<i64> {
     };
     if ioctl_fn == 0 { return Some(-25); }
     let f: unsafe extern "sysv64" fn(u64, u64, u64) -> i64 = unsafe { core::mem::transmute(ioctl_fn) };
-    Some(unsafe { with_irqs_enabled(|| f(file as u64, cmd as u64, arg)) })
+    let mut uvm_init_saved = None;
+    if cmd == 0x30000001 && arg != 0 {
+        let mut saved = [0u8; 8];
+        if crate::usercopy::copy_from_user(&mut saved, arg as usize).is_ok() {
+            let flags = u64::from_le_bytes(saved) | 1; // UVM_INIT_FLAGS_DISABLE_HMM
+            let _ = crate::usercopy::copy_to_user(arg as usize, &flags.to_le_bytes());
+            uvm_init_saved = Some(saved);
+        }
+    }
+    let rc = unsafe { with_irqs_enabled(|| f(file as u64, cmd as u64, arg)) };
+    if let Some(saved) = uvm_init_saved {
+        let _ = crate::usercopy::copy_to_user(arg as usize, &saved);
+    }
+    Some(rc)
+}
+
+fn linux_mmap_vm_flags(prot: u64, flags: u64) -> u64 {
+    let mut f = 0u64;
+    if prot & 1 != 0 || prot & 2 != 0 { f |= 1; }
+    if prot & 2 != 0 { f |= 2; }
+    if prot & 4 != 0 { f |= 4; }
+    if flags & 1 != 0 { f |= 8; }
+    f |= (f & 7) << 4; // VM_MAYREAD/WRITE/EXEC
+    if flags & 1 != 0 { f |= 1 << 7; } // VM_MAYSHARE
+    f
+}
+pub fn linux_char_mmap(id: u32, base: usize, len: usize, prot: u64, flags: u64, offset: u64) -> Result<u64, i64> {
+    if id as usize >= MAX_LINUX_FILES { return Err(crate::errno::EBADF); }
+    let ctx = LINUX_CHAR_FILES.lock()[id as usize];
+    if ctx == 0 { return Err(crate::errno::EBADF); }
+    let file = ctx as *const u8;
+    let ops = lc_rd64(file, 0x8) as *const u8;
+    if ops.is_null() { return Err(crate::errno::ENODEV); }
+    let mmap_fn = lc_rd64(ops, FOP_MMAP);
+    if mmap_fn == 0 { return Err(crate::errno::ENODEV); }
+    let vma = crate::kheap::kzalloc(192);
+    if vma.is_null() { return Err(crate::errno::ENOMEM); }
+    let vb = vma;
+    lc_wr64(vb, 0, base as u64);
+    lc_wr64(vb, 8, (base + len) as u64);
+    lc_wr64(vb, 16, core::ptr::addr_of_mut!(FAKE_MM) as u64);
+    let mut pg = 1u64 | 4u64; // _PAGE_PRESENT | _PAGE_USER
+    if prot & 2 != 0 { pg |= 2; }
+    if prot & 4 == 0 { pg |= 1u64 << 63; }
+    lc_wr64(vb, 24, pg);
+    lc_wr64(vb, 32, linux_mmap_vm_flags(prot, flags));
+    lc_wr64(vb, 72, 0); // vm_ops
+    lc_wr64(vb, 80, offset >> 12); // vm_pgoff
+    lc_wr64(vb, 88, file as u64); // vm_file
+    lc_wr64(vb, 96, 0); // vm_private_data
+    let f: unsafe extern "sysv64" fn(u64, u64) -> i32 = unsafe { core::mem::transmute(mmap_fn) };
+    let mm = core::ptr::addr_of_mut!(FAKE_MM) as *mut u8;
+    unsafe { core::ptr::write_unaligned(mm.add(0x190) as *mut u64, 1); }
+    let rc = unsafe { with_irqs_enabled(|| f(file as u64, vb as u64)) };
+    unsafe { core::ptr::write_unaligned(mm.add(0x190) as *mut u64, 0); }
+    if rc < 0 { crate::kheap::kfree(vma); return Err(-(rc as i64)); }
+    if rc != 0 { crate::kheap::kfree(vma); return Err(crate::errno::EINVAL); }
+    Ok(vma as u64)
+}
+static PENDING_VMA_CLOSES: crate::sync::SpinLock<[u64; 32]> = crate::sync::SpinLock::new([0; 32]);
+pub fn queue_linux_vma_close(vma: u64) {
+    if vma == 0 { return; }
+    let mut q = PENDING_VMA_CLOSES.lock();
+    if let Some(slot) = q.iter_mut().find(|x| **x == 0) {
+        *slot = vma;
+    } else {
+        crate::println!("VMA close queue full vma={:#x}", vma);
+    }
+}
+pub fn drain_linux_vma_closes() {
+    loop {
+        let batch = {
+            let mut q = PENDING_VMA_CLOSES.lock();
+            let b = *q;
+            *q = [0; 32];
+            b
+        };
+        let mut any = false;
+        for v in batch {
+            if v != 0 {
+                any = true;
+                unsafe { linux_vma_close(v); }
+            }
+        }
+        if !any { break; }
+    }
+}
+pub unsafe fn linux_vma_close(vma: u64) {
+    if vma == 0 { return; }
+    let p = vma as *const u8;
+    let ops = lc_rd64(p, 72) as *const u8; // vm_ops
+    if !ops.is_null() {
+        let close_fn = lc_rd64(ops, 8); // vm_operations_struct.close
+        if close_fn != 0 {
+            let f: unsafe extern "sysv64" fn(u64) = core::mem::transmute(close_fn);
+            let _ = with_irqs_enabled(|| f(vma));
+        }
+    }
+    crate::kheap::kfree(vma as *mut u8);
+}
+
+pub fn linux_char_file(id: u32) -> u64 {
+    if id as usize >= MAX_LINUX_FILES { return 0; }
+    LINUX_CHAR_FILES.lock()[id as usize]
 }
 
 pub fn linux_char_release_id(id: u32) {
@@ -5169,14 +5318,19 @@ pub unsafe extern "sysv64" fn _find_first_zero_bit(addr: *const u64, size: u64) 
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _find_next_bit(addr: *const u64, size: u64, offset: u64) -> u64 {
     if addr.is_null() || offset >= size { return size; }
-    let mut i = offset;
-    while i < size {
-        let w = bit_word(addr, (i / 64) as usize) & (!0u64 << (i % 64));
+    let nwords = (size + 63) / 64;
+    let start_word = offset / 64;
+    let mut wi = start_word;
+    while wi < nwords {
+        let base = wi * 64;
+        let mut w = bit_word(addr, wi as usize);
+        if wi == start_word { w &= !0u64 << (offset % 64); }
+        if wi + 1 == nwords && size % 64 != 0 { w &= (1u64 << (size % 64)) - 1; }
         if w != 0 {
-            let b = w.trailing_zeros() as u64;
-            return if i + b < size { i + b } else { size };
+            let idx = base + w.trailing_zeros() as u64;
+            return if idx < size { idx } else { size };
         }
-        i = (i / 64 + 1) * 64;
+        wi += 1;
     }
     size
 }
@@ -5783,7 +5937,9 @@ pub unsafe extern "sysv64" fn kthread_stop(task: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn close_fd(_fd: u32) -> i32 { -9 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn fget(_fd: u32) -> u64 { 0 }
+pub unsafe extern "sysv64" fn fget(fd: u32) -> u64 {
+    crate::fd::linux_file_for_fd(fd)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn filp_open(_name: u64, _flags: i32, _mode: u16) -> u64 { (-38i64) as u64 }
 #[unsafe(no_mangle)]
@@ -5793,7 +5949,25 @@ pub unsafe extern "sysv64" fn kernel_read(_file: u64, _buf: u64, _count: usize, 
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kernel_write(_file: u64, _buf: u64, _count: usize, _pos: u64) -> i64 { -38 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn iterate_fd(_files: u64, _pos: i32, _fn: u64, _p: u64) -> i32 { 0 }
+pub unsafe extern "sysv64" fn iterate_fd(_files: u64, pos: i32, func: u64, data: u64) -> i32 {
+    if func == 0 || pos < 0 { return 0; }
+    let cb: unsafe extern "sysv64" fn(u64, u64, u32) -> i32 = unsafe { core::mem::transmute(func) };
+    let mut res = 0i32;
+    let start = pos as usize;
+    let _ = crate::task::with_current_process(|p| {
+        p.fds.for_each_entry(|fd, id| {
+            if res != 0 || fd < start { return; }
+            if matches!(crate::fd::kind(id), Some(crate::fd::OpenKind::CharDevice(_))) {
+                let file = linux_char_file(id);
+                if file != 0 {
+                    let r = unsafe { cb(data, file, fd as u32) };
+                    if r != 0 { res = r; }
+                }
+            }
+        });
+    });
+    res
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn iov_iter_kvec(_i: u64, _dir: u32, _kvec: u64, _nr: u64, _count: usize) {}
 
@@ -5842,15 +6016,17 @@ pub unsafe extern "sysv64" fn __kmalloc_large_noprof(size: usize, flags: u32) ->
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __vmalloc_noprof(size: usize, _gfp: u32) -> u64 {
+    if size == 0 { return LINUX_ZERO_SIZE_PTR as u64; }
     crate::kheap::kcalloc(1, size) as u64
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn vmalloc_noprof(size: usize) -> u64 {
+    if size == 0 { return LINUX_ZERO_SIZE_PTR as u64; }
     crate::kheap::kcalloc(1, size) as u64
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn vfree(addr: u64) {
-    if addr != 0 { crate::kheap::kfree(addr as *mut u8); }
+    if addr != 0 && addr > LINUX_ZERO_SIZE_PTR as u64 { crate::kheap::kfree(addr as *mut u8); }
 }
 /* vmap/vunmap: map an array of struct pages into a kernel virtual window
    (NVIDIA uses vmap for multi-page RM allocations). 8 GiB window; page
@@ -5918,7 +6094,7 @@ pub unsafe extern "sysv64" fn vunmap(addr: u64) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kfree_sensitive(ptr: *mut u8) {
-    if ptr.is_null() { return; }
+    if ptr.is_null() || ptr as usize <= LINUX_ZERO_SIZE_PTR { return; }
     let n = crate::kheap::ksize(ptr);
     unsafe { core::ptr::write_bytes(ptr, 0, n); }
     crate::kheap::kfree(ptr);
@@ -5976,13 +6152,72 @@ pub unsafe extern "sysv64" fn follow_pfnmap_start(_args: u64) -> i32 { -22 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn follow_pfnmap_end(_args: u64) {}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vm_insert_page(_vma: u64, _addr: u64, _page: u64) -> i32 { -38 }
+pub unsafe extern "sysv64" fn vm_insert_page(vma: u64, addr: u64, page: u64) -> i32 {
+    if vma == 0 || page == 0 || addr & 4095 != 0 { return -22; }
+    let delta = page.wrapping_sub(unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VMEMMAP_BASE_VAL)) });
+    if delta & 63 != 0 { return -22; }
+    let pa = (delta >> 6) << 12;
+    let prot = unsafe { core::ptr::read_unaligned((vma as *const u8).add(24) as *const u64) };
+    let flags = linux_pte_flags(prot);
+    match crate::task::with_current_vm(|p| p.map_device_page(addr, pa, flags)) {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => -(e as i32),
+        None => -3,
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn vmf_insert_pfn_prot(_vma: u64, _addr: u64, _pfn: u64, _prot: u64) -> i32 { 2 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pin_user_pages(_start: u64, _nr: u64, _flags: u32, _pages: u64, _vmas: u64) -> i64 { -38 }
+pub unsafe extern "sysv64" fn pin_user_pages(start: u64, nr: u64, gup_flags: u32, pages: u64) -> i64 {
+    use crate::arch::x86_64::paging::{PageTableRoot, PRESENT, USER, WRITABLE};
+    use crate::arch::x86_64::phys::Identity;
+    if nr == 0 { return 0; }
+    if pages == 0 || nr > (1 << 20) { return -22; }
+    let write = gup_flags & 1 != 0;
+    let first = start & !4095u64;
+    let len = match nr.checked_mul(4096) { Some(v) => v, None => return -14 };
+    let end = match first.checked_add(len) { Some(v) => v, None => return -14 };
+    if first < crate::usercopy::USER_MIN as u64 || end > crate::usercopy::USER_MAX as u64 { return -14; }
+    let root = PageTableRoot::current();
+    let phys = Identity;
+    let mut pinned = 0u64;
+    while pinned < nr {
+        let va = first + pinned * 4096;
+        let ok = |pa_flags: u64| pa_flags & PRESENT != 0 && pa_flags & USER != 0 && (!write || pa_flags & WRITABLE != 0);
+        let present = root.query(&phys, va).map(|(_, f)| ok(f)).unwrap_or(false);
+        if !present {
+            if !crate::task::with_current_vm(|p| p.handle_page_fault(va, write).is_ok()).unwrap_or(false) {
+                for i in 0..pinned {
+                    let p = core::ptr::read_unaligned((pages as *const u64).add(i as usize));
+                    unpin_user_page(p);
+                }
+                return -14;
+            }
+        }
+        let (pa, flags) = match root.query(&phys, va) {
+            Some(v) if ok(v.1) => v,
+            _ => {
+                for i in 0..pinned {
+                    let p = core::ptr::read_unaligned((pages as *const u64).add(i as usize));
+                    unpin_user_page(p);
+                }
+                return -14;
+            }
+        };
+        let frame = pa & !4095u64;
+        crate::memory::refcount_inc(frame);
+        core::ptr::write_unaligned((pages as *mut u64).add(pinned as usize), page_token_from_phys(frame));
+        pinned += 1;
+    }
+    pinned as i64
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn unpin_user_page(_page: u64) {}
+pub unsafe extern "sysv64" fn unpin_user_page(page: u64) {
+    if page == 0 { return; }
+    if let Some(pa) = page_ptr_to_phys(page) {
+        let _ = crate::memory::release_frame(pa);
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn get_dev_pagemap(_pfn: u64) -> u64 { 0 }
 #[unsafe(no_mangle)]
@@ -6134,17 +6369,21 @@ unsafe extern "sysv64" fn pv_irq_enable() { unsafe { core::arch::asm!("sti", opt
    size 9920: flags@0x2c, mm@0xa78, pid@0xaf0, tgid@0xaf4, cred@0xd00,
    comm@0xd10, fs@0xd50, files@0xd58, alloc_lock@0xe28). */
 static mut FAKE_TASK: [u8; 9920] = [0; 9920];
+static mut FAKE_FILES: [u8; 256] = [0; 256];
 static mut FAKE_CRED: [u8; 184] = [0; 184];
 static mut FAKE_FS: [u8; 256] = [0; 256];
 /* Linux 7.0.0-38 mm_struct (1728 B): mm_count@0, mm_users@0x84,
    mmap_lock@0x190, mm_lock_seq@0x1d0, task_size@0x70, pgd@0x78. */
 static mut FAKE_MM: [u8; 1728] = [0; 1728];
-pub fn set_linux_current_task_pid(pid: u32) {
+pub fn set_linux_current_task_ids(pid: u32, tgid: u32) {
     unsafe {
         let t = core::ptr::addr_of_mut!(FAKE_TASK) as *mut u8;
         core::ptr::write_unaligned(t.add(0xaf0) as *mut i32, pid as i32);
-        core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, pid as i32);
+        core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, tgid as i32);
     }
+}
+pub fn set_linux_current_task_pid(pid: u32) {
+    set_linux_current_task_ids(pid, pid);
 }
 pub fn init_arch_compat() {
     unsafe {
@@ -6165,6 +6404,9 @@ pub fn init_arch_compat() {
         core::ptr::write_unaligned(cput.add(0x24) as *mut u32, 0x8000_0000);
         core::ptr::write_unaligned(cput.add(0x28) as *mut u32, max_leaf);
         core::ptr::write_unaligned(cput.add(0x30) as *mut u32, d1); // x86_capability[0]
+        let old_pat = crate::arch::x86_64::msr::rdmsr(0x277);
+        let new_pat = (old_pat & !0xff00u64) | 0x0100u64;
+        crate::arch::x86_64::msr::wrmsr(0x277, new_pat);
         let vid = b"GenuineIntel";
         for i in 0..vid.len() { *cput.add(0x90 + i) = vid[i]; }
         // Single online memory node (Linux node_states/node_data layout).
@@ -6195,6 +6437,7 @@ pub fn init_arch_compat() {
         core::ptr::write_unaligned(t.add(0xcf8) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd00) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd50) as *mut u64, fs);
+        core::ptr::write_unaligned(t.add(0xd58) as *mut u64, core::ptr::addr_of_mut!(FAKE_FILES) as u64);
         // Provide a live mm for Linux current->mm users (UVM mmap locks,
         // mm_users etc.). Kernel-thread fake tasks keep mm=NULL.
         let mm = core::ptr::addr_of_mut!(FAKE_MM) as *mut u8;

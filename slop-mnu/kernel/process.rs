@@ -105,11 +105,39 @@ impl Process{
  pub fn reset_exec_state(&mut self){self.brk=BRK_BASE;self.vm=Map::new();self.clear_child_tid=0;self.handlers=crate::signal::handlers_dfl();self.sigframe=0;self.robust_list_head=0;self.robust_list_len=0;}
  fn pte_flags(prot:u64)->Result<u64,i64>{if prot&!7!=0{return Err(crate::errno::EINVAL)}Ok(USER|if prot&2!=0{WRITABLE}else{0}|if prot&4==0{NX}else{0})}
  fn vm_flags(prot:u64)->Result<VmFlags,i64>{let mut f=VmFlags::USER;let _=Self::pte_flags(prot)?;if prot&1!=0{f.0|=VmFlags::READ.0}if prot&2!=0{f.0|=VmFlags::WRITE.0}if prot&4!=0{f.0|=VmFlags::EXEC.0}f.0|=VmFlags::ANON.0;Ok(f)}
-  fn unmap_pages(&self,start:u64,len:u64)->Result<(),i64>{let root=self.root();let phys=Identity;let end=start.checked_add(len).ok_or(crate::errno::EINVAL)?;let mut va=start;while va<end{match root.unmap_page(&phys,va){Ok(pa)=>{if self.vm.flags_at(va as usize).unwrap_or(VmFlags(0)).contains(VmFlags::EXTERNAL){crate::fd::iouring_mapping_release(pa)}else{crate::memory::release_frame(pa)?}}Err(e)=>{if e!=crate::errno::ENOENT{return Err(e)}}}va+=PAGE;}Ok(())}
-  fn unmap_external_mappings(root:&PageTableRoot,vm:&Map){let access=Identity;for i in 0..vm.resource_stats().areas{if let Some(area)=vm.area(i){if !area.flags.contains(VmFlags::EXTERNAL){continue}let mut va=area.start as u64;while va<area.end as u64{if let Ok(frame)=root.unmap_page(&access,va){crate::fd::iouring_mapping_release(frame)}va+=PAGE;}}}}
+  fn unmap_pages(&self,start:u64,len:u64)->Result<(),i64>{let root=self.root();let phys=Identity;let end=start.checked_add(len).ok_or(crate::errno::EINVAL)?;let mut va=start;while va<end{match root.unmap_page(&phys,va){Ok(pa)=>{let fl=self.vm.flags_at(va as usize).unwrap_or(VmFlags(0));if fl.contains(VmFlags::EXTERNAL){crate::fd::iouring_mapping_release(pa)}else if fl.contains(VmFlags::DEVICE){}else{crate::memory::release_frame(pa)?}}Err(e)=>{if e!=crate::errno::ENOENT&&e!=crate::errno::EINVAL{return Err(e)}}}va+=PAGE;}Ok(())}
+  fn unmap_external_mappings(root:&PageTableRoot,vm:&Map){let access=Identity;for i in 0..vm.resource_stats().areas{if let Some(area)=vm.area(i){let ext=area.flags.contains(VmFlags::EXTERNAL);let dev=area.flags.contains(VmFlags::DEVICE);if !ext&&!dev{continue}let mut va=area.start as u64;while va<area.end as u64{if let Ok(frame)=root.unmap_page(&access,va){if ext{crate::fd::iouring_mapping_release(frame)}}va+=PAGE;}}}}
  fn up(v:u64)->Result<usize,i64>{v.checked_add(PAGE-1).map(|x|(x&!(PAGE-1))as usize).ok_or(crate::errno::ENOMEM)}
  pub fn brk(&mut self,request:u64)->u64{let old=self.brk;if request==0{return old}if request<BRK_BASE||request>=BRK_LIMIT||request>=crate::usercopy::USER_MAX as u64{return old}let old_page=match Self::up(old){Ok(v)=>v,Err(_)=>return old};let new_page=match Self::up(request){Ok(v)=>v,Err(_)=>return old};if new_page>old_page{let len=new_page-old_page;let flags=match Self::vm_flags(3){Ok(v)=>v,Err(_)=>return old};/* The heap area grows: replace the old brk area instead of colliding with it. */
   if self.vm.replace(old_page,len,flags,VmKind::Brk,false).is_err(){return old}}else if new_page<old_page{return old}self.brk=request;request}
+  /* Reserve a user VMA for a Linux char-device mapping. The module's .mmap
+     fills the PTEs afterwards through remap_pfn_range/vm_insert_page. */
+  fn close_linux_vmas(&mut self,start:usize,end:usize){
+   let (ptrs,n)=self.vm.take_lin_vma_overlaps(start,end);
+   for i in 0..n{crate::linux_compat::queue_linux_vma_close(ptrs[i]);}
+  }
+  pub fn set_linux_vma(&mut self,addr:usize,vma:u64){self.vm.set_lin_vma(addr,vma);}
+  pub fn reserve_device_mapping(&mut self,addr:usize,len:usize,prot:u64,flags:u64)->Result<usize,i64>{
+   const MAP_FIXED:u64=0x10;
+   if len==0{return Err(crate::errno::EINVAL)}
+   if prot&!7!=0{return Err(crate::errno::EINVAL)}
+   let size=Self::up(len as u64)?;
+   let mut vf=VmFlags(VmFlags::USER.0|VmFlags::DEVICE.0|VmFlags::SHARED.0);
+   if prot&1!=0||prot&2!=0{vf.0|=VmFlags::READ.0}
+   if prot&2!=0{vf.0|=VmFlags::WRITE.0}
+   if prot&4!=0{vf.0|=VmFlags::EXEC.0}
+   let start=if flags&MAP_FIXED!=0{
+    if addr&4095!=0{return Err(crate::errno::EINVAL)}
+    self.unmap_pages(addr as u64,size as u64)?;
+    self.close_linux_vmas(addr,addr+size);
+    self.vm.replace(addr,size,vf,VmKind::Device,false)?;addr
+   }else{self.vm.allocate_hint(addr,size,vf,VmKind::Device,false)?};
+   Ok(start)
+  }
+ pub fn map_device_page(&mut self,va:u64,pa:u64,pte:u64)->Result<(),i64>{
+  if va&4095!=0||pa&4095!=0{return Err(crate::errno::EINVAL)}
+  self.root().map_page(&Identity,va,pa,pte)
+ }
  pub fn mmap(&mut self,addr:usize,len:usize,prot:u64,flags:u64,fd:i64,offset:u64)->Result<usize,i64>{
   const MAP_FIXED:u64=0x10;const MAP_ANON:u64=0x20;const MAP_PRIVATE:u64=0x02;const MAP_SHARED:u64=0x01;const MAP_POPULATE:u64=0x8000;
   if len==0{return Err(crate::errno::EINVAL)}
@@ -117,7 +145,6 @@ impl Process{
   if map_type==0||map_type==(MAP_PRIVATE|MAP_SHARED){return Err(crate::errno::EINVAL)}
   let anon=flags&MAP_ANON!=0;
  let iouring=!anon && self.fds.get(fd as usize).map(|id|matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::IoUring))).unwrap_or(false);
- if anon&&(fd!=-1){return Err(crate::errno::EINVAL)}
  if !anon && !iouring &&(fd<0||offset%4096!=0){return Err(crate::errno::EINVAL)}
   if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
   let shared_memfd=!anon&&!iouring&&(flags&MAP_SHARED!=0)&&fd>=0&&self.fds.get(fd as usize).and_then(|id|match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>Some(crate::vfs::inode_is_memfd_shared(n.ino)),_=>None}).unwrap_or(false);
@@ -136,10 +163,12 @@ impl Process{
    if prot&2!=0&&!shared_memfd{return Err(crate::errno::ENODEV)}
   (VmKind::File{ino:inode.ino,offset}, flags&MAP_PRIVATE!=0)
  };
- let start=if flags&MAP_FIXED!=0{if addr&4095!=0{return Err(crate::errno::EINVAL)}
-  /* MAP_FIXED replaces the previous mapping, so the old pages go first. */
-  self.unmap_pages(addr as u64,size as u64)?;
-  self.vm.replace(addr,size,vf,vma_kind,vma_cow)?;addr}else{self.vm.allocate(size,vf,vma_kind,vma_cow)?};
+  let start=if flags&MAP_FIXED!=0{if addr&4095!=0{return Err(crate::errno::EINVAL)}
+   /* MAP_FIXED replaces the previous mapping, so the old pages go first. */
+   self.unmap_pages(addr as u64,size as u64)?;
+   self.close_linux_vmas(addr,addr+size);
+   self.vm.replace(addr,size,vf,vma_kind,vma_cow)?;
+   addr}else{self.vm.allocate_hint(addr,size,vf,vma_kind,vma_cow)?};
  if iouring{
   let id=self.fds.get(fd as usize).ok_or(crate::errno::EBADF)?;
   let frame=match offset as u64 {0=>crate::fd::iouring_sq_ring(id),0x8000000=>crate::fd::iouring_cq_ring(id),0x10000000=>crate::fd::iouring_sqes(id),_=>0};
@@ -196,7 +225,7 @@ impl Process{
    let _=self.munmap(old,old_size);
    Ok(dst)
   }
- pub fn munmap(&mut self,addr:usize,len:usize)->Result<(),i64>{if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;self.unmap_pages(addr as u64,size as u64)?;self.vm.remove(addr,size)}
+ pub fn munmap(&mut self,addr:usize,len:usize)->Result<(),i64>{if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;self.unmap_pages(addr as u64,size as u64)?;self.close_linux_vmas(addr,addr+size);self.vm.remove(addr,size)}
  pub fn mprotect(&mut self,addr:usize,len:usize,prot:u64)->Result<(),i64>{
  if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;let f=Self::vm_flags(prot)?;let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut va=addr as u64;let end=va+size as u64;while va<end{
   /* Demand-paged pages have no PTE yet: protection lives in the VMA ledger

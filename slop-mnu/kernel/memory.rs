@@ -43,9 +43,15 @@ pub fn alloc_contiguous(pages: usize)->Option<u64>{
  {
   let mut s=ALLOC.lock();
   let want=(pages as u64)*PAGE_SIZE;
+  let align=want.next_power_of_two();
   for i in 0..s.len{
    let r=s.ranges[i];
-   if r.end>=r.next&&r.end-r.next>=want{s.ranges[i].next=r.next+want;base=Some(r.next);break}
+   let Some(b)=align_up(r.next,align) else { continue };
+   if b.checked_add(want).map(|e|e<=r.end).unwrap_or(false){
+    let mut p=r.next;
+    while p<b && s.free_len<RECYCLED { let k=s.free_len; s.free[k]=p; s.free_len=k+1; p+=PAGE_SIZE; }
+    s.ranges[i].next=b+want;base=Some(b);break
+   }
   }
  }
  let b=base?;

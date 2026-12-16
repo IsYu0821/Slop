@@ -921,6 +921,7 @@ pub fn truncate_ino(ino:u64,size:u64)->Result<()>{
  truncate_ino_locked(ino,size)
 }
 pub fn truncate_ino_locked(ino:u64,size:u64)->Result<()>{
+ if is_proc_file_inode(ino){let _=size;return Ok(())}
  if crate::ext4::is_ext4_ino(ino){return crate::ext4::truncate_file_locked((ino-crate::ext4::INO_BASE)as u32,size)}
  if is_ext2_ino(ino){return crate::ext2::truncate((ino-0x100000) as u32,size)}
  if let Some(fs_id)=tmpfs_fs_id(ino){let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==ino).ok_or(errno::ENOENT)?;truncate_memory_inode(node,size)?;return Ok(())}
@@ -1070,6 +1071,9 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
  let mut off=0usize;
  let buf=unsafe{&mut *(&raw mut PROC_BUF)};
  match file{
+  "sys/vm/mmap_min_addr"=>{append(buf,&mut off,b"65536\n");}
+ "driver/nvidia/params"=>{append(buf,&mut off,b"ModifyDeviceFiles: 1\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\nRestrictProfilingToAdminUsers: 0\nEnableUserNUMAManagement: 1\n");}
+  "comm"=>{append(buf,&mut off,b"cuda-test\n");}
   "cmdline"=>{proc_with(subject,|p|append(buf,&mut off,&p.cmdline[..p.cmdline_len]));}
   "environ"=>{proc_with(subject,|p|append(buf,&mut off,&p.environ[..p.environ_len]));}
   "status"=>{
@@ -1080,7 +1084,7 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
    let (vsize,rss)=proc_with(subject,|p|(p.vma_bytes(),p.resident_pages())).unwrap_or((0,0));
    append(buf,&mut off,b"Name:\t");append(buf,&mut off,&comm[..n]);append(buf,&mut off,b"\nState:\tR (running)\nTgid:\t");append_num(buf,&mut off,pid as u64);append(buf,&mut off,b"\nPid:\t");append_num(buf,&mut off,pid as u64);append(buf,&mut off,b"\nPPid:\t");append_num(buf,&mut off,crate::task::ppid_of(pid) as u64);append(buf,&mut off,b"\n");
    for (label,vals) in [(b"Uid:\t".as_slice(),[uid,euid,suid,fsuid]),(b"Gid:\t".as_slice(),[gid,egid,sgid,fsgid])]{append(buf,&mut off,label);for v in vals{append_num(buf,&mut off,v as u64);append(buf,&mut off,b"\t")}if off>0{buf[off-1]=b'\n'}}
-   append(buf,&mut off,b"Threads:\t");append_num(buf,&mut off,crate::task::thread_count(pid) as u64);append(buf,&mut off,b"\nVmSize:\t");append_num(buf,&mut off,(vsize/1024) as u64);append(buf,&mut off,b" kB\nVmRSS:\t");append_num(buf,&mut off,(rss*4) as u64);append(buf,&mut off,b" kB\n");
+   append(buf,&mut off,b"Threads:\t");append_num(buf,&mut off,crate::task::thread_count(pid) as u64);append(buf,&mut off,b"\nMems_allowed:\t00000000,00000000,00000000,00000001\nMems_allowed_list:\t0\nVmSize:\t");append_num(buf,&mut off,(vsize/1024) as u64);append(buf,&mut off,b" kB\nVmRSS:\t");append_num(buf,&mut off,(rss*4) as u64);append(buf,&mut off,b" kB\n");
   }
   "stat"=>{
    let pid=subject_pid(subject);
@@ -1136,7 +1140,7 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
     append(buf,&mut off,b"\n");
    }
   }
-  "cpuinfo"=>{append(buf,&mut off,b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: Slop/MNU virtual CPU\n");}
+  "cpuinfo"=>{append(buf,&mut off,b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t: 186\nmodel name\t: Intel(R) Core(TM) Virtual CPU\nstepping\t: 3\ncpu MHz\t: 2800.000\ncache size\t: 24576 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 32\nwp\t\t: yes\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch invpcid_single avx2 bmi1 bmi2 avx512f avx512dq avx512ifma avx512cd avx512bw avx512vl\nbogomips\t: 5600.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 39 bits physical, 48 bits virtual\n");}
   "meminfo"=>{let (total,free)=crate::memory::frame_stats();append(buf,&mut off,b"MemTotal:       ");append_num(buf,&mut off,total*4);append(buf,&mut off,b" kB\nMemFree:        ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nMemAvailable:   ");append_num(buf,&mut off,free*4);append(buf,&mut off,b" kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");}
   "uptime"=>{let ns=crate::time::monotonic_ns();let sec=ns/1_000_000_000;let cs=(ns%1_000_000_000)/10_000_000;append_num(buf,&mut off,sec);append(buf,&mut off,if cs<10{b".0"}else{b"."});append_num(buf,&mut off,cs);append(buf,&mut off,b" ");append_num(buf,&mut off,sec);append(buf,&mut off,if cs<10{b".0"}else{b"."});append_num(buf,&mut off,cs);append(buf,&mut off,b"\n");}
   "version"=>{append(buf,&mut off,b"Linux version 6.6.0-slop (slop@build) (rustc) #1 SMP\n");}
@@ -1152,6 +1156,12 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
 }
 fn proc_lookup(path:&str)->Result<Inode>{
  if path=="/proc"{return Ok(proc_dir_inode(path,0x9000))}
+ if path=="/proc/sys/vm/mmap_min_addr"{
+  return proc_file_inode(path,ProcSubject::SelfProc,"sys/vm/mmap_min_addr")
+ }
+ if path=="/proc/driver/nvidia/params"{
+  return proc_file_inode(path,ProcSubject::SelfProc,"driver/nvidia/params")
+ }
  if let Some(file)=path.strip_prefix("/proc/"){
   if !file.contains('/')&&proc_sys_name(file){return proc_file_inode(path,ProcSubject::SelfProc,file)}
  }
@@ -1167,6 +1177,8 @@ fn proc_lookup(path:&str)->Result<Inode>{
     return Err(errno::ENOENT)
    }
   }
+  if rest=="/comm"{return proc_file_inode(path,subject,"comm")}
+  if rest.starts_with("/task/") && rest.ends_with("/comm"){return proc_file_inode(path,subject,"comm")}
   if rest=="/exe"{let exe=proc_with(subject,|p|(p.exe_path,p.exe_len)).unwrap_or(([0;64],0));if exe.1==0{return Err(errno::ENOENT)}return proc_symlink(path,&exe.0[..exe.1])}
   if rest=="/root"||rest=="/cwd"{
    let (arr,len)=if rest=="/root"{proc_with(subject,|p|(p.root,p.root_len)).unwrap_or(([b'/' ;128],1))}else{proc_with(subject,|p|(p.cwd,p.cwd_len)).unwrap_or(([b'/' ;128],1))};
@@ -1383,7 +1395,7 @@ pub fn lookup_in_namespace(path:&str,ns:u64)->Result<Inode>{
  if path=="/proc"||path.starts_with("/proc/"){
   return proc_lookup(path)
  }
- if path=="/sys"||path=="/sys/class"||path=="/sys/class/net"||path=="/sys/block"||path=="/sys/devices"||path=="/sys/kernel"||path=="/sys/fs"||is_sys_file(path){
+ if path=="/sys"||path=="/sys/class"||path=="/sys/class/net"||path=="/sys/block"||path=="/sys/devices"||path.starts_with("/sys/devices/")||path=="/sys/kernel"||path=="/sys/fs"||is_sys_file(path){
   return sys_lookup(path)
  }
  if path=="/mnt"{
@@ -1499,7 +1511,12 @@ pub fn inode_size(ino:u64)->Option<u64>{
  Some(node.size)
 }
 pub fn write_off(inode:Inode,off:u64,src:&[u8])->Result<usize>{
- if is_proc_file_inode(inode.ino)||is_sys_file_inode(inode.ino){return Err(errno::EROFS)}
+ if is_proc_file_inode(inode.ino){
+  let nm=&inode.name[..inode.name_len];
+  if nm.ends_with(b"/comm"){return Ok(src.len())}
+  return Err(errno::EROFS)
+ }
+ if is_sys_file_inode(inode.ino){return Err(errno::EROFS)}
  if is_ext2_inode(&inode){return crate::ext2::write_file(inode.rdev as u32,off,src)}
   if crate::ext4::is_ext4_ino(inode.ino){return crate::ext4::write_file(inode.rdev as u32,off,src)}
  if let Some(fs_id)=tmpfs_fs_id(inode.ino){let mut registry=MOUNT_REGISTRY.lock();let store=registry.tmpfs.get_mut(fs_id).filter(|s|s.used).ok_or(errno::ENOENT)?;let node=store.nodes[..store.len].iter_mut().find(|n|n.ino==inode.ino).ok_or(errno::ENOENT)?;let wrote=tmpfs_write_inode(node,off,src)?;drop(registry);if wrote>0{if let Ok(path)=core::str::from_utf8(&inode.name[..inode.name_len]){crate::inotify::notify(path,crate::inotify::IN_MODIFY)}}return Ok(wrote)}
@@ -1557,7 +1574,7 @@ pub fn mknod(path:&str,mode:u32,rdev:u64)->Result<Inode>{
 }
 
 fn is_sys_file(path:&str)->bool{
- matches!(path,"/sys/kernel/hostname"|"/sys/kernel/osrelease"|"/sys/class/net/eth0/address"|"/sys/class/net/eth0/operstate"|"/sys/block/vda/size"|"/sys/block/vda/dev")
+ matches!(path,"/sys/kernel/hostname"|"/sys/kernel/osrelease"|"/sys/class/net/eth0/address"|"/sys/class/net/eth0/operstate"|"/sys/block/vda/size"|"/sys/block/vda/dev"|"/sys/devices/system/cpu/online"|"/sys/devices/system/cpu/possible"|"/sys/devices/system/cpu/present"|"/sys/devices/system/cpu/offline")
 }
 fn sys_fill(path:&str)->usize{
   unsafe{PROC_BUF=[0;8192]}
@@ -1570,12 +1587,16 @@ fn sys_fill(path:&str)->usize{
   "/sys/class/net/eth0/operstate"=>{append(buf,&mut off,b"up\n");},
   "/sys/block/vda/size"=>{append(buf,&mut off,b"2097152\n");},
   "/sys/block/vda/dev"=>{append(buf,&mut off,b"254:0\n");},
+  "/sys/devices/system/cpu/online"=>{append(buf,&mut off,b"0\n");},
+  "/sys/devices/system/cpu/possible"=>{append(buf,&mut off,b"0-63\n");},
+  "/sys/devices/system/cpu/present"=>{append(buf,&mut off,b"0\n");},
+  "/sys/devices/system/cpu/offline"=>{append(buf,&mut off,b"1-63\n");},
   _=>{},
  }
  off
 }
 fn sys_lookup(path:&str)->Result<Inode>{
- if path=="/sys"||path=="/sys/class"||path=="/sys/class/net"||path=="/sys/block"||path=="/sys/devices"||path=="/sys/kernel"||path=="/sys/fs"{
+ if path=="/sys"||path=="/sys/class"||path=="/sys/class/net"||path=="/sys/block"||path=="/sys/devices"||path=="/sys/devices/system"||path=="/sys/devices/system/cpu"||path=="/sys/kernel"||path=="/sys/fs"{
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
     return Ok(Inode{ino:0xa000+path.len() as u64,mode:S_IFDIR|0o555,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0,nlink:1})
  }

@@ -159,11 +159,10 @@ stub_fn!(mmu_interval_read_begin, 0);
 stub_fn!(mtree_load, 0);
 stub_fn!(out_of_line_wait_on_bit_lock, 0);
 stub_fn!(pci_device_is_present, 0);
-stub_fn!(proc_symlink, 0);
-stub_fn!(radix_tree_delete, 0);
-stub_fn!(radix_tree_gang_lookup, 0);
-stub_fn!(radix_tree_lookup, 0);
-stub_fn!(radix_tree_next_chunk, 0);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn proc_symlink(_name: *const u8, _parent: *mut u8, _target: *const u8) -> *mut u8 {
+    crate::kheap::kzalloc(64)
+}
 stub_fn!(request_free_mem_region, 0);
 stub_fn!(set_cpus_allowed_ptr, 0);
 stub_fn!(set_page_dirty, 0);
@@ -181,7 +180,79 @@ stub_fn!(migrate_vma_setup, (-95i64) as u64);
 stub_fn!(mmu_interval_notifier_insert, (-95i64) as u64);
 stub_fn!(pci_p2pdma_add_resource, (-95i64) as u64);
 stub_fn!(pin_user_pages_remote, (-95i64) as u64);
-stub_fn!(radix_tree_insert, (-12i64) as u64);
+
+/* ---- radix tree / xarray root support ----
+   UVM stores range groups in a radix_tree_root (xarray). A small global
+   association keyed by the root address implements the exact operations
+   UVM uses (insert/delete/lookup/gang_lookup); the inline xarray fields
+   stay untouched and only act as the root identity. */
+#[derive(Clone, Copy)]
+struct RadixEntry { root: u64, index: u64, value: u64 }
+const NO_RADIX: RadixEntry = RadixEntry { root: 0, index: 0, value: 0 };
+const MAX_RADIX: usize = 1024;
+static RADIX_NODES: crate::sync::SpinLock<[RadixEntry; MAX_RADIX]> =
+    crate::sync::SpinLock::new([NO_RADIX; MAX_RADIX]);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn radix_tree_insert(root: u64, index: u64, item: u64) -> i32 {
+    if root == 0 || item == 0 { return -22; }
+    let mut t = RADIX_NODES.lock();
+    let mut free = None;
+    for i in 0..MAX_RADIX {
+        if t[i].root == root && t[i].index == index { return -17; }
+        if t[i].root == 0 && free.is_none() { free = Some(i); }
+    }
+    match free {
+        Some(i) => { t[i] = RadixEntry { root, index, value: item }; 0 }
+        None => -12,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn radix_tree_lookup(root: u64, index: u64) -> u64 {
+    if root == 0 { return 0; }
+    let t = RADIX_NODES.lock();
+    for i in 0..MAX_RADIX {
+        if t[i].root == root && t[i].index == index { return t[i].value; }
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn radix_tree_delete(root: u64, index: u64) -> u64 {
+    if root == 0 { return 0; }
+    let mut t = RADIX_NODES.lock();
+    for i in 0..MAX_RADIX {
+        if t[i].root == root && t[i].index == index {
+            let v = t[i].value;
+            t[i] = NO_RADIX;
+            return v;
+        }
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn radix_tree_gang_lookup(root: u64, results: *mut u64, first: u64, max_items: u32) -> u32 {
+    if root == 0 || results.is_null() || max_items == 0 { return 0; }
+    let t = RADIX_NODES.lock();
+    let mut count = 0u32;
+    let mut cursor = first;
+    while count < max_items {
+        let mut best: Option<(u64, u64)> = None;
+        for i in 0..MAX_RADIX {
+            if t[i].root == root && t[i].index >= cursor {
+                if best.map(|(idx, _)| t[i].index < idx).unwrap_or(true) {
+                    best = Some((t[i].index, t[i].value));
+                }
+            }
+        }
+        let Some((idx, val)) = best else { break };
+        unsafe { core::ptr::write_volatile(results.add(count as usize), val); }
+        count += 1;
+        if idx == u64::MAX { break; }
+        cursor = idx + 1;
+    }
+    count
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn radix_tree_next_chunk(_root: u64, _iter: u64, _flags: u32) -> u64 { 0 }
 
 /* ---- bitmap / bit-search / popcount (real implementations) ---- */
 fn bm_get(p: *const u64, bit: u64) -> bool {
@@ -388,6 +459,7 @@ pub unsafe extern "sysv64" fn strrchr(s: *const u8, c: u64) -> u64 {
     last
 }
 pub unsafe extern "sysv64" fn vzalloc_noprof(size: u64) -> u64 {
+    if size == 0 { return 16; }
     crate::kheap::kcalloc(1, size as usize) as u64
 }
 pub unsafe extern "sysv64" fn krealloc_node_align_noprof(p: u64, new_size: u64, _align: u64, flags: u64, _nid: i32) -> u64 {

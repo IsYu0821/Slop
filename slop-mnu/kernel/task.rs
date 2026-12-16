@@ -489,7 +489,6 @@ extern "sysv64" fn fork_thread_trampoline()->!{
   crate::arch::halt();
   }};
   if c!=crate::smp::bsp_slot(){AP_USER_RUN.fetch_add(1,Ordering::Relaxed);}
-  crate::println!("task: fork child resumed pid={} cpu={}",current_pid(),c);
   if let Err(e)=complete_child_set_tid(){crate::println!("clone child_tid write failed errno={}",e);exit_signal(11)}
   unsafe{crate::arch::x86_64::user::resume(&frame)}
  }
@@ -501,7 +500,6 @@ fn complete_child_set_tid()->Result<(),i64>{
 }
 extern "sysv64" fn kernel_thread_trampoline()->!{
  let c=cpu();let slot=SCHED.lock().cpu_current[c];
- crate::println!("smp: cpu{} kthread-tramp slot={}",c,slot);
  let entry_opt=KERNEL_ENTRIES.lock()[slot].take();
  if let Some(f)=entry_opt {
   unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}f();finish_current(0)
@@ -515,7 +513,7 @@ extern "sysv64" fn kernel_thread_trampoline()->!{
  crate::println!("smp: DOUBLE-KTHREAD cpu={} slot={} pid={} state={} owner={:#x} cur0={} cur1={}",
   c,slot,pid,state,owner,SCHED.lock().cpu_current[0],SCHED.lock().cpu_current[1]);
  crate::arch::halt()}
-pub fn yield_now(){crate::console::write_bytes(b"YLD\n");schedule(false);crate::console::write_bytes(b"YLD2\n");}
+pub fn yield_now(){schedule(false);}
 /* Soft-lockup detector. A CPU that keeps running kernel code without a
    syscall entry or a reschedule for SOFTLOCKUP_TICKS timer ticks is wedged
    (no preemption point is reached); report the last syscall and the futex
@@ -1296,7 +1294,6 @@ fn skip_owned(s:&Scheduler,i:usize,owner:u32)->bool{
  true
 }
 fn schedule(blocked:bool){
- crate::console::write_bytes(b"SCH\n");
  let cpu=cpu();if cpu<NCPU{LAST_PROGRESS[cpu].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed)}
  let mut sw_old:*mut u64=core::ptr::null_mut();
  let mut sw_new_rsp:u64=0;let mut sw_old_fpu:u64=0;let mut sw_new_fpu:u64=0;
@@ -1430,7 +1427,8 @@ pub fn bind_current_address_space(cr3:u64,kernel_stack_top:u64){let c=cpu();let 
 /* TSS RSP0 is per-CPU (BSP uses BOOT_TSS, APs their CPU_TSS slot). A task
    switch must update the switching CPU's own TSS, never another CPU's. */
 unsafe fn set_rsp0_cpu(cpu:usize,v:u64){unsafe{if cpu==crate::smp::bsp_slot(){crate::arch::x86_64::descriptors::set_rsp0(v)}else{crate::smp::set_tss_rsp0(cpu,v)}}}
-unsafe fn apply_arch_state(cpu:usize,task:Task){unsafe{
+ unsafe fn apply_arch_state(cpu:usize,task:Task){unsafe{
+ crate::linux_compat::set_linux_current_task_ids(task.pid, task.tgid);
  /* Always reload CR3 (full TLB flush): PML4 frames are recycled, so the
     incoming tables may live at the same address as the outgoing ones.
     Skipping the reload on address match leaves stale TLB entries behind,
@@ -1441,6 +1439,7 @@ unsafe fn apply_arch_state(cpu:usize,task:Task){unsafe{
    idle stack for the TSS and the syscall entry path. */
 unsafe fn apply_idle_state(cpu:usize){
  unsafe{
+  crate::linux_compat::set_linux_current_task_ids(0, 0);
   let kcr3=KERNEL_CR3.load(Ordering::Relaxed);
   if kcr3!=0&&crate::arch::x86_64::paging::PageTableRoot::current().pml4!=kcr3{
    crate::arch::x86_64::paging::PageTableRoot{pml4:kcr3}.activate();

@@ -8,15 +8,15 @@ pub const MMAP_BASE:usize=0x0000_4100_0000_0000;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ResourceStats{pub areas:usize,pub bytes:usize,pub pages:usize}
 #[derive(Clone,Copy,Default,PartialEq,Eq)] pub struct VmFlags(pub u8);
-impl VmFlags { pub const READ:Self=Self(1);pub const WRITE:Self=Self(2);pub const EXEC:Self=Self(4);pub const USER:Self=Self(8);pub const ANON:Self=Self(16);pub const EXTERNAL:Self=Self(32);pub const SHARED:Self=Self(64);pub fn contains(self,x:Self)->bool{self.0&x.0==x.0} }
-#[derive(Clone,Copy)] pub enum VmKind { Anon, File { ino: u64, offset: u64 }, Stack, Brk }
+impl VmFlags { pub const READ:Self=Self(1);pub const WRITE:Self=Self(2);pub const EXEC:Self=Self(4);pub const USER:Self=Self(8);pub const ANON:Self=Self(16);pub const EXTERNAL:Self=Self(32);pub const SHARED:Self=Self(64);pub const DEVICE:Self=Self(128);pub fn contains(self,x:Self)->bool{self.0&x.0==x.0} }
+#[derive(Clone,Copy)] pub enum VmKind { Anon, File { ino: u64, offset: u64 }, Stack, Brk, Device }
 /* Two file mappings are the same when they refer to the same inode and offset. */
-impl PartialEq for VmKind{fn eq(&self,other:&Self)->bool{match (self,other){(VmKind::Anon,VmKind::Anon)=>true,(VmKind::File{ino:ai,offset:ao},VmKind::File{ino:bi,offset:bo})=>ai==bi&&ao==bo,(VmKind::Stack,VmKind::Stack)=>true,(VmKind::Brk,VmKind::Brk)=>true,_=>false}}}
+impl PartialEq for VmKind{fn eq(&self,other:&Self)->bool{match (self,other){(VmKind::Anon,VmKind::Anon)=>true,(VmKind::File{ino:ai,offset:ao},VmKind::File{ino:bi,offset:bo})=>ai==bi&&ao==bo,(VmKind::Stack,VmKind::Stack)=>true,(VmKind::Brk,VmKind::Brk)=>true,(VmKind::Device,VmKind::Device)=>true,_=>false}}}
 impl Default for VmKind { fn default()->Self { VmKind::Anon } }
-#[derive(Clone,Copy,Default,PartialEq)] pub struct Area{pub start:usize,pub end:usize,pub flags:VmFlags,pub kind:VmKind,pub cow:bool,pub locked:bool}
+#[derive(Clone,Copy,Default,PartialEq)] pub struct Area{pub start:usize,pub end:usize,pub flags:VmFlags,pub kind:VmKind,pub cow:bool,pub locked:bool,pub lin_vma:u64}
 #[derive(Clone)] pub struct Map{areas:[Area;MAX_AREAS],len:usize,next_hint:usize}
 impl Map{
- pub const fn new()->Self{Self{areas:[Area{start:0,end:0,flags:VmFlags(0),kind:VmKind::Anon,cow:false,locked:false};MAX_AREAS],len:0,next_hint:MMAP_BASE}}
+ pub const fn new()->Self{Self{areas:[Area{start:0,end:0,flags:VmFlags(0),kind:VmKind::Anon,cow:false,locked:false,lin_vma:0};MAX_AREAS],len:0,next_hint:MMAP_BASE}}
   pub fn insert(&mut self,start:usize,len:usize,flags:VmFlags,kind:VmKind,cow:bool)->Result<(),i64>{
   if start%PAGE_SIZE!=0||len==0{return Err(crate::errno::EINVAL)} let end=start.checked_add(align_up(len)?).ok_or(crate::errno::ENOMEM)?;
   if start<crate::usercopy::USER_MIN||end>crate::usercopy::USER_MAX{return Err(crate::errno::ENOMEM)}
@@ -28,7 +28,7 @@ impl Map{
      different virtual ranges over the same file range. Merging them
      corrupts file-offset math on faults (the second view would resolve
      to file offsets past the end). */
-  let mergeable=match kind{VmKind::File{..}=>false,_=>true};
+  let mergeable=match kind{VmKind::File{..}|VmKind::Device=>false,_=>true};
   for i in 0..self.len{
    let a=&self.areas[i];
    let merge_prev=mergeable&&a.end==start&&a.kind==kind&&a.flags==flags&&a.cow==cow;
@@ -51,9 +51,25 @@ impl Map{
   if self.len==MAX_AREAS{crate::println!("diag vmax-hit pid={}",crate::task::current_pid());return Err(crate::errno::ENOMEM)}
   if self.areas[..self.len].iter().any(|a|start<a.end&&a.start<end){return Err(crate::errno::EEXIST)}
   let mut at=self.len;for i in 0..self.len{if start<self.areas[i].start{at=i;break}}
-  for i in (at..self.len).rev(){self.areas[i+1]=self.areas[i]} self.areas[at]=Area{start,end,flags,kind,cow,locked:false};self.len+=1;Ok(())
+  for i in (at..self.len).rev(){self.areas[i+1]=self.areas[i]} self.areas[at]=Area{start,end,flags,kind,cow,locked:false,lin_vma:0};self.len+=1;Ok(())
  }
   pub fn allocate(&mut self,len:usize,flags:VmFlags,kind:VmKind,cow:bool)->Result<usize,i64>{let size=align_up(len)?;let mut p=self.next_hint;loop{let candidate_end=p.checked_add(size).ok_or(crate::errno::ENOMEM)?;let mut collision=None;for a in &self.areas[..self.len]{if p<a.end&&a.start<candidate_end{collision=Some(a.end);break}}match collision{Some(n)=>{p=align_up(n)?;if p.checked_add(size).filter(|e|*e<=crate::usercopy::USER_MAX).is_none(){return Err(crate::errno::ENOMEM)}},None=>break}}self.insert(p,size,flags,kind,cow)?;self.next_hint=p+size;Ok(p)}
+  /* Non-MAP_FIXED mmap address hint: Linux returns the hinted address when
+     that range is free (CUDA uses this while reserving its VA space). */
+  pub fn allocate_hint(&mut self,hint:usize,len:usize,flags:VmFlags,kind:VmKind,cow:bool)->Result<usize,i64>{
+   let size=align_up(len)?;
+   if hint!=0 && hint%PAGE_SIZE==0 {
+    if let Some(end)=hint.checked_add(size) {
+     if hint>=crate::usercopy::USER_MIN && end<=crate::usercopy::USER_MAX
+      && !self.areas[..self.len].iter().any(|a|hint<a.end&&a.start<end)
+     {
+      self.insert(hint,size,flags,kind,cow)?;
+      return Ok(hint);
+     }
+    }
+   }
+   self.allocate(len,flags,kind,cow)
+  }
  /* MAP_FIXED replaces whatever was mapped there: the overlapping parts of
     the old areas are dropped and the new area takes their place. */
  pub fn replace(&mut self,start:usize,len:usize,flags:VmFlags,kind:VmKind,cow:bool)->Result<(),i64>{
@@ -120,7 +136,9 @@ impl Map{
      anonymous pages and kernel-backed mappings such as an io_uring ring. */
   pub fn shared_writable_ranges(&self,mut cb:impl FnMut(usize,usize)){for a in &self.areas[..self.len]{if a.flags.contains(VmFlags::WRITE)&&(a.flags.contains(VmFlags::SHARED)||a.flags.contains(VmFlags::EXTERNAL)){cb(a.start,a.end);}}}
   pub fn mark_all_cow(&mut self){for i in 0..self.len{if !self.areas[i].flags.contains(VmFlags::EXTERNAL){self.areas[i].cow=true;}}}
-  pub fn clear(&mut self){self.areas=[Area{start:0,end:0,flags:VmFlags(0),kind:VmKind::Anon,cow:false,locked:false};MAX_AREAS];self.len=0;self.next_hint=MMAP_BASE;}
+  pub fn clear(&mut self){self.areas=[Area{start:0,end:0,flags:VmFlags(0),kind:VmKind::Anon,cow:false,locked:false,lin_vma:0};MAX_AREAS];self.len=0;self.next_hint=MMAP_BASE;}
+  pub fn set_lin_vma(&mut self,addr:usize,vma:u64){for a in &mut self.areas[..self.len]{if addr>=a.start&&addr<a.end{a.lin_vma=vma;return;}}}
+  pub fn take_lin_vma_overlaps(&mut self,start:usize,end:usize)->([u64;16],usize){let mut out=[0u64;16];let mut n=0usize;for a in &self.areas[..self.len]{if a.lin_vma!=0&&a.start<end&&a.end>start{if n<out.len(){out[n]=a.lin_vma;n+=1;}}}for a in &mut self.areas[..self.len]{if a.lin_vma!=0&&out[..n].contains(&a.lin_vma){a.lin_vma=0;}}(out,n)}
 }
 fn align_up(v:usize)->Result<usize,i64>{if v==0{return Err(crate::errno::EINVAL)}v.checked_add(PAGE_SIZE-1).map(|x|x&!(PAGE_SIZE-1)).ok_or(crate::errno::ENOMEM)}
 
