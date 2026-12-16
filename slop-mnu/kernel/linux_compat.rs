@@ -389,7 +389,240 @@ pub const HZ: u64 = 1000;
 static JIFFIES: AtomicU64 = AtomicU64::new(0);
 pub fn jiffies_addr() -> u64 { &JIFFIES as *const _ as u64 }
 pub fn tick_jiffies() { JIFFIES.fetch_add(1, Ordering::Relaxed); }
+
+/* ================= Linux timer_list =================
+   struct timer_list (BTF: /sys/kernel/btf/vmlinux for 7.0.0-38, size 40):
+   entry.next@0, entry.pprev@8, expires@16, function@24, flags@32.
+   Pending timers are linked through their own hlist_node into a kernel
+   list; the BSP timer tick unlinks due timers into a claimed set before
+   calling functions (so callbacks run outside the list lock and
+   timer_delete_sync can wait for an in-flight callback). */
+const TIMER_ENTRY_NEXT: usize = 0;
+const TIMER_ENTRY_PPREV: usize = 8;
+const TIMER_EXPIRES: usize = 16;
+const TIMER_FUNCTION: usize = 24;
+const TIMER_FLAGS: usize = 32;
+const TIMER_CLAIM_MAX: usize = 64;
+
+struct LinuxTimerState {
+    head: u64,
+    claimed: [u64; TIMER_CLAIM_MAX],
+    nclaimed: usize,
+}
+static LINUX_TIMERS: IrqSpinLock<LinuxTimerState> = IrqSpinLock::new(LinuxTimerState {
+    head: 0,
+    claimed: [0; TIMER_CLAIM_MAX],
+    nclaimed: 0,
+});
+
+unsafe fn tmr_r64(t: u64, off: usize) -> u64 {
+    unsafe { core::ptr::read_unaligned((t as *const u8).add(off) as *const u64) }
+}
+unsafe fn tmr_w64(t: u64, off: usize, v: u64) {
+    unsafe { core::ptr::write_unaligned((t as *mut u8).add(off) as *mut u64, v) }
+}
+unsafe fn tmr_w32(t: u64, off: usize, v: u32) {
+    unsafe { core::ptr::write_unaligned((t as *mut u8).add(off) as *mut u32, v) }
+}
+unsafe fn timer_pending_raw(t: u64) -> bool {
+    t != 0 && unsafe { tmr_r64(t, TIMER_ENTRY_PPREV) } != 0
+}
+/* Unlink a pending timer while LINUX_TIMERS is held; returns whether it
+   was pending. pprev points to the location holding a pointer to our
+   entry (head or the previous timer's entry.next), matching hlist rules. */
+unsafe fn timer_unlink_locked(timer: u64) -> bool {
+    if !unsafe { timer_pending_raw(timer) } { return false; }
+    let next = unsafe { tmr_r64(timer, TIMER_ENTRY_NEXT) };
+    let pprev = unsafe { tmr_r64(timer, TIMER_ENTRY_PPREV) } as *mut u64;
+    unsafe {
+        core::ptr::write_unaligned(pprev, next);
+        if next != 0 {
+            tmr_w64(next, TIMER_ENTRY_PPREV, pprev as u64);
+        }
+        tmr_w64(timer, TIMER_ENTRY_NEXT, 0);
+        tmr_w64(timer, TIMER_ENTRY_PPREV, 0);
+    }
+    true
+}
+unsafe fn timer_link_locked(timer: u64, head: *mut u64) {
+    let old = unsafe { *head };
+    unsafe {
+        tmr_w64(timer, TIMER_ENTRY_NEXT, old);
+        tmr_w64(timer, TIMER_ENTRY_PPREV, head as u64);
+        if old != 0 {
+            tmr_w64(old, TIMER_ENTRY_PPREV, timer);
+        }
+        *head = timer;
+    }
+}
+fn timer_due(now: u64, expires: u64) -> bool {
+    (now.wrapping_sub(expires) as i64) >= 0
+}
 #[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_init_key(timer: u64, func: u64, flags: u32, _name: u64, _key: u64) {
+    if timer == 0 { return; }
+    unsafe {
+        tmr_w64(timer, TIMER_ENTRY_NEXT, 0);
+        tmr_w64(timer, TIMER_ENTRY_PPREV, 0);
+        tmr_w64(timer, TIMER_EXPIRES, 0);
+        tmr_w64(timer, TIMER_FUNCTION, func);
+        tmr_w32(timer, TIMER_FLAGS, flags);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mod_timer(timer: u64, expires: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let mut g = LINUX_TIMERS.lock();
+    let was = unsafe { timer_pending_raw(timer) };
+    unsafe { tmr_w64(timer, TIMER_EXPIRES, expires) };
+    if !was {
+        if unsafe { tmr_r64(timer, TIMER_FUNCTION) } == 0 { return 0; }
+        let hp = &mut g.head as *mut u64;
+        unsafe { timer_link_locked(timer, hp) };
+    }
+    if was { 0 } else { 1 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mod_timer_pending(timer: u64, expires: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let mut g = LINUX_TIMERS.lock();
+    if !unsafe { timer_pending_raw(timer) } { return 0; }
+    unsafe { tmr_w64(timer, TIMER_EXPIRES, expires) };
+    let _ = &mut g;
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_reduce(timer: u64, expires: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let _g = LINUX_TIMERS.lock();
+    if !unsafe { timer_pending_raw(timer) } { return 0; }
+    let cur = unsafe { tmr_r64(timer, TIMER_EXPIRES) };
+    if ((expires.wrapping_sub(cur) as i64) < 0) {
+        unsafe { tmr_w64(timer, TIMER_EXPIRES, expires) };
+        1
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn add_timer(timer: u64) {
+    if timer == 0 { return; }
+    let mut g = LINUX_TIMERS.lock();
+    if unsafe { timer_pending_raw(timer) } { return; }
+    if unsafe { tmr_r64(timer, TIMER_FUNCTION) } == 0 { return; }
+    let hp = &mut g.head as *mut u64;
+    unsafe { timer_link_locked(timer, hp) };
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn add_timer_on(timer: u64, _cpu: i32) { unsafe { add_timer(timer) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn add_timer_local(timer: u64) { unsafe { add_timer(timer) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn add_timer_global(timer: u64) { unsafe { add_timer(timer) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_delete(timer: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let _g = LINUX_TIMERS.lock();
+    if unsafe { timer_unlink_locked(timer) } { 1 } else { 0 }
+}
+fn timer_claimed(g: &LinuxTimerState, timer: u64) -> bool {
+    g.claimed[..g.nclaimed].iter().any(|&t| t == timer)
+}
+fn timer_claim_finish(timer: u64) {
+    let mut g = LINUX_TIMERS.lock();
+    if let Some(pos) = g.claimed[..g.nclaimed].iter().position(|&t| t == timer) {
+        let last = g.nclaimed - 1;
+        g.claimed[pos] = g.claimed[last];
+        g.claimed[last] = 0;
+        g.nclaimed = last;
+    }
+}
+fn timer_delete_sync_impl(timer: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let mut was = false;
+    loop {
+        let claimed = {
+            let mut g = LINUX_TIMERS.lock();
+            if !was {
+                was = unsafe { timer_unlink_locked(timer) };
+            }
+            timer_claimed(&g, timer)
+        };
+        if !claimed { return if was { 1 } else { 0 }; }
+        core::hint::spin_loop();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_delete_sync(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn del_timer(timer: u64) -> i32 { unsafe { timer_delete(timer) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn del_timer_sync(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
+fn timer_shutdown_impl(timer: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let _g = LINUX_TIMERS.lock();
+    let was = unsafe { timer_unlink_locked(timer) };
+    unsafe { tmr_w64(timer, TIMER_FUNCTION, 0) };
+    if was { 1 } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_shutdown(timer: u64) -> i32 { timer_shutdown_impl(timer) }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn timer_shutdown_sync(timer: u64) -> i32 {
+    let was = timer_shutdown_impl(timer);
+    while {
+        let g = LINUX_TIMERS.lock();
+        timer_claimed(&g, timer)
+    } {
+        core::hint::spin_loop();
+    }
+    was
+}
+/* Called once per BSP tick: unlink due timers into the claimed set, then
+   invoke each callback outside the lock. Timers re-armed by a callback run
+   no earlier than the next tick. */
+pub fn run_linux_timers() {
+    let now = JIFFIES.load(Ordering::Relaxed);
+    let mut due = [(0u64, 0u64); TIMER_CLAIM_MAX];
+    let mut n = 0usize;
+    {
+        let mut g = LINUX_TIMERS.lock();
+        let hp = &mut g.head as *mut u64;
+        let mut prev_link: *mut u64 = hp;
+        let mut cur = unsafe { *hp };
+        while cur != 0 && g.nclaimed < TIMER_CLAIM_MAX {
+            let next = unsafe { tmr_r64(cur, TIMER_ENTRY_NEXT) };
+            let expires = unsafe { tmr_r64(cur, TIMER_EXPIRES) };
+            if timer_due(now, expires) {
+                let func = unsafe { tmr_r64(cur, TIMER_FUNCTION) };
+                unsafe {
+                    core::ptr::write_unaligned(prev_link, next);
+                    if next != 0 {
+                        tmr_w64(next, TIMER_ENTRY_PPREV, prev_link as u64);
+                    }
+                    tmr_w64(cur, TIMER_ENTRY_NEXT, 0);
+                    tmr_w64(cur, TIMER_ENTRY_PPREV, 0);
+                }
+                let slot = g.nclaimed;
+                g.claimed[slot] = cur;
+                g.nclaimed = slot + 1;
+                due[n] = (cur, func);
+                n += 1;
+                cur = next;
+            } else {
+                prev_link = cur as *mut u64;
+                cur = next;
+            }
+        }
+    }
+    for (timer, func) in due[..n].iter().copied() {
+        if func != 0 {
+            let cb: extern "sysv64" fn(u64) = unsafe { core::mem::transmute(func) };
+            cb(timer);
+        }
+        timer_claim_finish(timer);
+    }
+}
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn msleep(_ms: u32) {
@@ -1462,6 +1695,16 @@ pub unsafe extern "sysv64" fn complete(c: *mut Completion) {
     unsafe { (*c).done.store(1, core::sync::atomic::Ordering::SeqCst); (*c).q.wake_all(); }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn complete_all(c: *mut Completion) {
+    if c.is_null() { return; }
+    unsafe { (*c).done.store(u32::MAX, core::sync::atomic::Ordering::SeqCst); (*c).q.wake_all(); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn completion_done(c: *mut Completion) -> bool {
+    if c.is_null() { return false; }
+    unsafe { (*c).done.load(core::sync::atomic::Ordering::SeqCst) != 0 }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn wait_for_completion_killable(c: *mut Completion) -> i64 {
     if c.is_null() { return -22; }
     loop {
@@ -2103,7 +2346,28 @@ pub unsafe extern "sysv64" fn __SCT__preempt_schedule_notrace() {
         inner = sym preempt_schedule_inner,
     )
 }
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn __SCT__preempt_schedule() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym preempt_schedule_inner,
+    )
+}
 unsafe fn preempt_schedule_inner() { crate::task::yield_now(); }
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn __SCT__cond_resched() -> i32 {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym cond_resched_inner,
+    )
+}
+unsafe fn cond_resched_inner() -> i32 {
+    if crate::task::take_need_resched() { crate::task::yield_now(); 1 } else { 0 }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __SCT__tp_func_dma_fence_emit() {}
 #[unsafe(no_mangle)]

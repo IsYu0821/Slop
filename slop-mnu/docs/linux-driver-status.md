@@ -104,10 +104,23 @@ limits. Slop does NOT claim general `.ko` compatibility.
   disabled static-key data, software IRQ disable-depth, registration-only
   empty platform-driver handling and no-chip GPIO results, the next clean
   refusals advanced through `down` (counting semaphore; rwsem adapters
-  currently serialize readers and writers) to `mod_timer`. Latest log:
-  `/tmp/slop-nvidia-sema2.log`. Timer/workqueue callback
-  support is the next generic ABI dependency; these steps do not indicate
-  driver load/probe support.
+  currently serialize readers and writers) to `mod_timer`. Log:
+  `/tmp/slop-nvidia-sema2.log`.
+- Timer work landed as real infrastructure: `struct timer_list` (BTF for
+  7.0.0-38 vmlinux, size 40: `entry.next@0`, `entry.pprev@8`, `expires@16`,
+  `function@24`, `flags@32`) is linked through its own hlist node, the
+  BSP timer tick unlinks due timers into a claimed set and invokes
+  callbacks outside the list lock, and `timer_delete_sync` waits for an
+  in-flight callback. Exports: `timer_init_key`, `mod_timer`,
+  `mod_timer_pending`, `timer_reduce`, `add_timer[_on/_local/_global]`,
+  `timer_delete`, `timer_delete_sync`, `del_timer[_sync]`,
+  `timer_shutdown[_sync]`. Also added `complete_all`/`completion_done`
+  and `__SCT__cond_resched`/`__SCT__preempt_schedule` static-call
+  trampolines. The next clean refusal is `register_chrdev_region`
+  (`/tmp/opencode/nvidia-harness.log`, exit 33; test process exits 0);
+  relocation inventory against current exports is 450 undef / 292 missing
+  for `nvidia.ko`. These steps still do not indicate driver load/probe
+  support.
 - `modinfo` lists GSP firmware `nvidia/595.91.07/gsp_ga10x.bin` and
   `gsp_tu10x.bin`. The companion `nvidia-modeset`, `nvidia-drm`, and
   `nvidia-uvm` modules form a dependency stack; Slop has neither
