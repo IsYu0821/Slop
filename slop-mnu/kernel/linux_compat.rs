@@ -2341,18 +2341,38 @@ pub unsafe extern "sysv64" fn up(sem: u64) {
 /* rw_semaphore adapters serialize readers as well as writers. That is
    conservative but preserves exclusion until the shared-read implementation
    lands; trylock return values follow Linux (1 acquired, 0 busy). */
+/* rwsem_is_locked() is an inline check of rw_semaphore.count@0 in module
+   code; mirror our table lock state into that word. Writer-locked uses bit
+   0 (RWSEM_WRITER_LOCKED=1), readers use a nonzero value with bit0 clear. */
+fn rwsem_mark(sem: u64, write: bool) {
+    if sem != 0 {
+        let v: u64 = if write { 1 } else { 0x100 };
+        unsafe { core::ptr::write_unaligned(sem as *mut u64, v); }
+    }
+}
+fn rwsem_clear(sem: u64) {
+    if sem != 0 { unsafe { core::ptr::write_unaligned(sem as *mut u64, 0); } }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_read(sem: u64) { mod_lock_take(sem); }
+pub unsafe extern "sysv64" fn down_read(sem: u64) { mod_lock_take(sem); rwsem_mark(sem, false); }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_write(sem: u64) { mod_lock_take(sem); }
+pub unsafe extern "sysv64" fn down_write(sem: u64) { mod_lock_take(sem); rwsem_mark(sem, true); }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_read_trylock(sem: u64) -> i32 { mod_lock_try_take(sem) as i32 }
+pub unsafe extern "sysv64" fn down_read_trylock(sem: u64) -> i32 {
+    let ok = mod_lock_try_take(sem);
+    if ok { rwsem_mark(sem, false); }
+    ok as i32
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_write_trylock(sem: u64) -> i32 { mod_lock_try_take(sem) as i32 }
+pub unsafe extern "sysv64" fn down_write_trylock(sem: u64) -> i32 {
+    let ok = mod_lock_try_take(sem);
+    if ok { rwsem_mark(sem, true); }
+    ok as i32
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn up_read(sem: u64) { mod_lock_drop(sem); }
+pub unsafe extern "sysv64" fn up_read(sem: u64) { rwsem_clear(sem); mod_lock_drop(sem); }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn up_write(sem: u64) { mod_lock_drop(sem); }
+pub unsafe extern "sysv64" fn up_write(sem: u64) { rwsem_clear(sem); mod_lock_drop(sem); }
 /* ---- waitqueues: registration bookkeeping (blocking semantics phase-2) ----
    Load-path drivers never sleep on these (no device yet); the table only
    tracks waiter counts so wake paths resolve without faulting. */
@@ -6116,6 +6136,9 @@ unsafe extern "sysv64" fn pv_irq_enable() { unsafe { core::arch::asm!("sti", opt
 static mut FAKE_TASK: [u8; 9920] = [0; 9920];
 static mut FAKE_CRED: [u8; 184] = [0; 184];
 static mut FAKE_FS: [u8; 256] = [0; 256];
+/* Linux 7.0.0-38 mm_struct (1728 B): mm_count@0, mm_users@0x84,
+   mmap_lock@0x190, mm_lock_seq@0x1d0, task_size@0x70, pgd@0x78. */
+static mut FAKE_MM: [u8; 1728] = [0; 1728];
 pub fn set_linux_current_task_pid(pid: u32) {
     unsafe {
         let t = core::ptr::addr_of_mut!(FAKE_TASK) as *mut u8;
@@ -6172,6 +6195,16 @@ pub fn init_arch_compat() {
         core::ptr::write_unaligned(t.add(0xcf8) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd00) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd50) as *mut u64, fs);
+        // Provide a live mm for Linux current->mm users (UVM mmap locks,
+        // mm_users etc.). Kernel-thread fake tasks keep mm=NULL.
+        let mm = core::ptr::addr_of_mut!(FAKE_MM) as *mut u8;
+        core::ptr::write_unaligned(mm.add(0x0) as *mut i32, 1);   // mm_count
+        core::ptr::write_unaligned(mm.add(0x84) as *mut i32, 1);  // mm_users
+        core::ptr::write_unaligned(mm.add(0x70) as *mut u64, 0x0000_8000_0000_0000); // task_size
+        core::ptr::write_unaligned(mm.add(0x50) as *mut u64, 0x0000_7fff_f000_0000); // mmap_base
+        core::ptr::write_unaligned(mm.add(0x78) as *mut u64, crate::arch::x86_64::paging::PageTableRoot::current().pml4); // pgd
+        core::ptr::write_unaligned(t.add(0xa78) as *mut u64, mm as u64); // mm
+        core::ptr::write_unaligned(t.add(0xa80) as *mut u64, mm as u64); // active_mm
         let name = b"nvidia";
         for i in 0..name.len() { *t.add(0xd10 + i) = name[i]; }
         *t.add(0xd10 + name.len()) = 0;

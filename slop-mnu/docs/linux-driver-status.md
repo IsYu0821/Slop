@@ -527,3 +527,27 @@ future virgl-capable environment.
   UVM MMU/migration backend, and `nvidia-peermem` RDMA support are not yet
   exercised; one non-fatal `rs_server.c:879` lock-state assertion appears
   during init.
+
+## UVM userspace entry point on real RTX 4060 (2026-12-16)
+
+- `/dev/nvidia-uvm` (UVM dynamically allocated char major 229 in this boot,
+  minor 0) opens successfully and `UVM_INITIALIZE` (`0x30000001`) returns
+  `rc=0`, `rmStatus=NV_OK (0x0)`. This verifies UVM's char-device open/ioctl
+  path, `current->mm` access, rwsem/mmap_lock compatibility, and the
+  `__mmu_notifier_register` registration path.
+- New compatibility pieces for UVM initialization:
+  - fake per-task `mm_struct` backing (`mm_count@0`, `mm_users@0x84`,
+    `mmap_lock@0x190`, `mm_lock_seq@0x1d0`, `pgd`, `task_size`) exposed via
+    `task_struct.mm/active_mm` for user-context `current->mm` users.
+  - `down_read/write` and trylocks mirror lock state into
+    `rw_semaphore.count@0` (writer bit 1; readers nonzero with bit0 clear),
+    cleared on unlock, so module-inline `rwsem_is_locked()` assertions work.
+  - `__mmu_notifier_register` returns success without a real notifier
+    backend (HMM/pageable page-fault migration remains unsupported).
+- Current limits for CUDA/3D: UVM initialization succeeds, but actual RM
+  allocation/context ioctls (`NV_ESC_RM_CONTROL`/`NV_ESC_RM_ALLOC` via
+  `NV_ESC_IOCTL_XFER_CMD`), GPU registration into UVM, CUDA userland,
+  DRM/KMS atomic modesetting, and real rendering are not yet exercised or
+  implemented. `nvidia-peermem` remains unavailable in this distro build.
+- Verification log: `/tmp/opencode/gpu-harness.log`, QEMU debug-exit 33;
+  `tools/check-source.sh` passes.

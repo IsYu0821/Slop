@@ -170,7 +170,9 @@ stub_fn!(set_page_dirty, 0);
 stub_fn!(unlock_page, 0);
 stub_fn!(wake_up_bit, 0);
 stub_fn!(zone_device_page_init, 0);
-stub_fn!(__mmu_notifier_register, (-95i64) as u64);
+/* No real MMU-interval-notifier backend yet; UVM_INITIALIZE only needs
+   registration to succeed. Pageable/HMM notifications remain unsupported. */
+stub_fn!(__mmu_notifier_register, 0);
 stub_fn!(get_user_pages_remote, (-95i64) as u64);
 stub_fn!(handle_mm_fault, 2);
 stub_fn!(hmm_range_fault, (-95i64) as u64);
