@@ -863,7 +863,7 @@ fn init_linux_pci_dev(pd: *mut PciDev, bdf: crate::driver::pci::Bdf, vendor: u16
         (*pd).subsystem_vendor = (sub & 0xffff) as u16;
         (*pd).subsystem_device = ((sub >> 16) & 0xffff) as u16;
         (*pd).revision = (cls & 0xff) as u8;
-        (*pd).class = cls & 0xffff_ff00;
+        (*pd).class = (cls >> 8) & 0x00ff_ffff;
         (*pd).hdr_type = ((hdr >> 16) & 0xff) as u8;
         if let Some(gsi) = crate::driver::pci::legacy_gsi(bdf) {
             (*pd).irq = gsi;
@@ -924,9 +924,10 @@ fn init_linux_pci_dev(pd: *mut PciDev, bdf: crate::driver::pci::Bdf, vendor: u16
         if is_io {
             let base = (lo & 0xffff_fffc) as u64;
             if size != 0 && base != 0 {
+                let flags = ((lo & 0x3) as u64) | IORESOURCE_IO;
                 unsafe { (*pd).resource[i as usize] = LinuxResource {
                     start: base, end: base + size - 1, name: 0,
-                    flags: IORESOURCE_IO, desc: 0, parent: 0, sibling: 0, child: 0,
+                    flags, desc: 0, parent: 0, sibling: 0, child: 0,
                 }; }
             }
             i += 1;
@@ -938,7 +939,10 @@ fn init_linux_pci_dev(pd: *mut PciDev, bdf: crate::driver::pci::Bdf, vendor: u16
             base |= (hi as u64) << 32;
         }
         if size != 0 && base != 0 {
-            let mut flags = IORESOURCE_MEM;
+            // Linux keeps the raw BAR type bits (PCI_BASE_ADDRESS_MEM_TYPE_64=4,
+            // MEM_PREFETCH=8, SPACE=1) in resource.flags as well as IORESOURCE_* bits;
+            // NVIDIA checks the raw bits directly.
+            let mut flags = ((lo & 0xf) as u64) | IORESOURCE_MEM;
             if lo & 8 != 0 { flags |= IORESOURCE_PREFETCH; }
             if is64 { flags |= IORESOURCE_MEM_64; }
             unsafe { (*pd).resource[i as usize] = LinuxResource {
@@ -1046,6 +1050,8 @@ unsafe extern "sysv64" fn pci_register_driver_inner(drv: u64) -> i32 {
     // Expand the Linux ID table into one Slop registration per entry.
     // The Slop core owns enumeration/matching; this adapter only translates.
     let mut count = 0;
+    let mut seen = [(0u16, 0u16); 64];
+    let mut seen_n = 0usize;
     for k in 0..64 {
         let e = unsafe { &*p.id_table.add(k) };
         if e.vendor == 0 && e.device == 0 && e.subvendor == 0 && e.subdevice == 0 && e.class == 0 { break; }
@@ -1056,6 +1062,12 @@ unsafe extern "sysv64" fn pci_register_driver_inner(drv: u64) -> i32 {
         }
         let v = if e.vendor == 0xffff_ffff || e.vendor == 0xffff { 0xffff } else { (e.vendor & 0xffff) as u16 };
         let d = if e.device == 0xffff_ffff || e.device == 0xffff { 0xffff } else { (e.device & 0xffff) as u16 };
+        // Linux distinguishes multiple entries by class; the Slop adapter
+        // rechecks the full Linux ID table in the probe shim, so one Slop
+        // registration per unique vendor/device pair is enough. Registering
+        // every entry would probe the same device twice.
+        if seen[..seen_n].iter().any(|&(sv, sd)| sv == v && sd == d) { continue; }
+        if seen_n < seen.len() { seen[seen_n] = (v, d); seen_n += 1; }
         crate::println!("pci: linux drv register {:x}:{:x} (raw v={:#x} d={:#x})", v, d, e.vendor, e.device);
         let r = crate::driver::pci::register_slop_driver(&name, v, d, slop_pci_probe_shim, drv);
         if r != 0 { return r; }
@@ -1225,6 +1237,31 @@ unsafe extern "sysv64" fn irq_thread_entry(index: u64) -> i32 {
     }
 }
 
+/* Linux IRQ entry accounts HARDIRQ_OFFSET in preempt_count; module code
+   checks it in preempt_enable()/in_interrupt()/NV_MAY_SLEEP(). Without it,
+   a spin_unlock inside an ISR sees preempt_count==0 and schedules away. */
+const LINUX_HARDIRQ_OFFSET: u32 = 1 << 16;
+fn with_linux_hardirq<T>(f: impl FnOnce() -> T) -> T {
+    let c = crate::smp::current_cpu();
+    let p = crate::smp::per_cpu_ptr(c);
+    if !p.is_null() {
+        unsafe {
+            let q = core::ptr::addr_of_mut!((*p).linux_preempt) as *mut u32;
+            let old = core::ptr::read_volatile(q);
+            core::ptr::write_volatile(q, old.wrapping_add(LINUX_HARDIRQ_OFFSET));
+        }
+    }
+    let r = f();
+    if !p.is_null() {
+        unsafe {
+            let q = core::ptr::addr_of_mut!((*p).linux_preempt) as *mut u32;
+            let old = core::ptr::read_volatile(q);
+            core::ptr::write_volatile(q, old.wrapping_sub(LINUX_HARDIRQ_OFFSET));
+        }
+    }
+    r
+}
+
 fn linux_irq_trampoline(vec: u8, dev_id: u64) -> bool {
     let (h, tidx, tpid) = {
         let t = LINUX_IRQS.lock();
@@ -1239,7 +1276,8 @@ fn linux_irq_trampoline(vec: u8, dev_id: u64) -> bool {
     if h == 0 { return false; }
     let r: i32 = unsafe {
         let f: unsafe extern "sysv64" fn(i32, u64) -> i32 = core::mem::transmute(h as usize);
-        f(vec as i32, dev_id)
+        let r = with_linux_hardirq(|| f(vec as i32, dev_id));
+        r
     };
     if r == 2 { // IRQ_WAKE_THREAD
         IRQ_THREAD_PENDING[tidx].store(1, Ordering::Release);
@@ -2647,9 +2685,10 @@ pub static mut cpu_number: u32 = 0; // per-CPU current CPU; load path is CPU0-on
 pub static mut this_cpu_off: u64 = 0; // no per-CPU offset area yet (phase-2)
 pub static mut __preempt_count: u32 = 0; // non-preemptive init context
 pub static mut const_current_task: u64 = 0; // no task_struct yet (phase-2)
-pub static VMEMMAP_BASE_VAL: u64 = 0xffff_ea00_0000_0000;
+pub static mut VMEMMAP_BASE_VAL: u64 = 0xffff_ea00_0000_0000;
 pub const LINUX_STRUCT_PAGE_SIZE: u64 = 64;
-fn page_token_from_phys(pa: u64) -> u64 { VMEMMAP_BASE_VAL + ((pa >> 12) * LINUX_STRUCT_PAGE_SIZE) }
+fn vmemmap_base() -> u64 { unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VMEMMAP_BASE_VAL)) } }
+fn page_token_from_phys(pa: u64) -> u64 { vmemmap_base() + ((pa >> 12) * LINUX_STRUCT_PAGE_SIZE) }
 pub static mut boot_cpu_data: [u8; 336] = [0; 336]; // cpuinfo_x86.size=336 (BTF)
 pub static mut iomem_resource: [u8; 64] = [0; 64]; // resource.size=64 (BTF)
 pub static mut pci_bus_type: [u8; 168] = [0; 168]; // bus_type.size=168 (BTF)
@@ -4304,6 +4343,158 @@ pub unsafe extern "sysv64" fn cdev_del(cdev: u64) {
     }
 }
 
+/* ---- Linux char-device fops bridge ----
+   Distro modules register cdevs with a Linux file_operations table. Slop's
+   fd layer only knows major/minor, so a per-open-description bridge invokes
+   the module's open/release/unlocked_ioctl with a real-layout struct file,
+   struct inode and address_space. Linux 7.0.0-38 layouts (BTF): file size
+   184 (f_op@8, f_mapping@0x10, private_data@0x18, f_inode@0x20,
+   f_flags@0x28, f_cred@0x30, f_pos@0x70); inode size 608 (i_mode@0,
+   i_mapping@0x30, i_rdev@0x4c); file_operations open@0x68, read@0x18,
+   write@0x20, poll@0x48, unlocked_ioctl@0x50, compat_ioctl@0x58,
+   mmap@0x60, release@0x78; address_space a_ops@0x68. */
+const LF_SIZE: usize = 184;
+const LI_SIZE: usize = 608;
+const LA_SIZE: usize = 192;
+const MAX_LINUX_FILES: usize = 512;
+const FOP_READ: usize = 0x18;
+const FOP_WRITE: usize = 0x20;
+const FOP_POLL: usize = 0x48;
+const FOP_IOCTL: usize = 0x50;
+const FOP_COMPAT_IOCTL: usize = 0x58;
+const FOP_MMAP: usize = 0x60;
+const FOP_OPEN: usize = 0x68;
+const FOP_RELEASE: usize = 0x78;
+
+#[repr(C)]
+struct LinuxCharCtx {
+    file: [u8; LF_SIZE],
+    inode: [u8; LI_SIZE],
+    aspace: [u8; LA_SIZE],
+}
+static LINUX_CHAR_FILES: IrqSpinLock<[u64; MAX_LINUX_FILES]> = IrqSpinLock::new([0; MAX_LINUX_FILES]);
+
+fn lc_rd32(p: *const u8, off: usize) -> u32 { unsafe { core::ptr::read_unaligned(p.add(off) as *const u32) } }
+fn lc_rd64(p: *const u8, off: usize) -> u64 { unsafe { core::ptr::read_unaligned(p.add(off) as *const u64) } }
+fn lc_wr32(p: *mut u8, off: usize, v: u32) { unsafe { core::ptr::write_unaligned(p.add(off) as *mut u32, v) } }
+fn lc_wr64(p: *mut u8, off: usize, v: u64) { unsafe { core::ptr::write_unaligned(p.add(off) as *mut u64, v) } }
+
+/* Linux syscalls run with interrupts enabled; Slop's syscall path keeps
+   IF=0. Driver callbacks legitimately sleep/schedule and check
+   irqs_disabled()/NV_MAY_SLEEP(), so run them like Linux syscall context. */
+unsafe fn with_irqs_enabled<T>(f: impl FnOnce() -> T) -> T {
+    let saved = crate::sync::irq_save();
+    crate::sync::irq_restore(saved | (1 << 9));
+    let r = f();
+    let _ = crate::sync::irq_save();
+    crate::sync::irq_restore(saved);
+    r
+}
+
+fn cdev_fops(major: u32, minor: u32) -> Option<u64> {
+    let t = CDEVS.lock();
+    for r in t.iter() {
+        if r.used && dev_major(r.dev) == major && dev_minor(r.dev) == minor {
+            return if r.ops != 0 { Some(r.ops) } else { None };
+        }
+    }
+    None
+}
+
+/* Called from fd::open after a CharDevice description is selected. Returns
+   Ok(false) when no Linux cdev owns this major/minor (ordinary Slop nodes). */
+pub fn linux_char_open(id: u32, dev: u64, flags: u32, access: u32) -> Result<bool, i64> {
+    if id as usize >= MAX_LINUX_FILES { return Err(-12); }
+    let major = (dev >> 8) as u32;
+    let minor = (dev & 0xff) as u32;
+    let ops = match cdev_fops(major, minor) { Some(o) => o, None => return Ok(false) };
+    let ctx = crate::kheap::kzalloc(core::mem::size_of::<LinuxCharCtx>()) as *mut LinuxCharCtx;
+    if ctx.is_null() { return Err(-12); }
+    unsafe {
+        let base = ctx as *mut u8;
+        let file = base;
+        let inode = base.add(LF_SIZE);
+        let aspace = base.add(LF_SIZE + LI_SIZE);
+        // inode: character device, rdev uses Linux dev_t encoding.
+        lc_wr32(inode, 0, 0o020000 | 0o600); // i_mode
+        lc_wr64(inode, 0x30, aspace as u64); // i_mapping
+        lc_wr32(inode, 0x4c, (major << 20) | (minor & 0xfffff)); // i_rdev
+        lc_wr64(aspace, 0x0, inode as u64); // address_space.host
+        // file: f_op/f_mapping/private_data/f_inode/f_flags/f_mode/f_cred/f_pos.
+        lc_wr32(file, 0x4, 0x1 | 0x2); // f_mode FMODE_READ|FMODE_WRITE
+        lc_wr64(file, 0x8, ops);
+        lc_wr64(file, 0x10, aspace as u64);
+        lc_wr64(file, 0x18, 0);
+        lc_wr64(file, 0x20, inode as u64);
+        lc_wr32(file, 0x28, flags);
+        lc_wr64(file, 0x30, core::ptr::addr_of_mut!(FAKE_CRED) as u64);
+        lc_wr64(file, 0x70, 0);
+        let open_fn = lc_rd64(ops as *const u8, FOP_OPEN);
+        if open_fn != 0 {
+            let f: unsafe extern "sysv64" fn(u64, u64) -> i32 = core::mem::transmute(open_fn);
+            let rc = with_irqs_enabled(|| f(inode as u64, file as u64));
+            if rc != 0 {
+                crate::kheap::kfree(ctx as *mut u8);
+                return Err(rc as i64);
+            }
+        }
+    }
+    let mut t = LINUX_CHAR_FILES.lock();
+    if t[id as usize] != 0 {
+        drop(t);
+        linux_char_release_id(id);
+        return Err(-16);
+    }
+    t[id as usize] = ctx as u64;
+    Ok(true)
+}
+
+pub fn linux_char_ioctl(id: u32, cmd: u32, arg: u64) -> Option<i64> {
+    if id as usize >= MAX_LINUX_FILES { return None; }
+    let ctx = LINUX_CHAR_FILES.lock()[id as usize];
+    if ctx == 0 { return None; }
+    let file = ctx as *const u8;
+    let ops = lc_rd64(file, 0x8) as *const u8;
+    if ops.is_null() { return Some(-25); }
+    let ioctl_fn = {
+        let f = lc_rd64(ops, FOP_IOCTL);
+        if f != 0 { f } else { lc_rd64(ops, FOP_COMPAT_IOCTL) }
+    };
+    if ioctl_fn == 0 { return Some(-25); }
+    let f: unsafe extern "sysv64" fn(u64, u64, u64) -> i64 = unsafe { core::mem::transmute(ioctl_fn) };
+    Some(unsafe { with_irqs_enabled(|| f(file as u64, cmd as u64, arg)) })
+}
+
+pub fn linux_char_release_id(id: u32) {
+    if id as usize >= MAX_LINUX_FILES { return; }
+    let ctx = { let mut t = LINUX_CHAR_FILES.lock(); let c = t[id as usize]; t[id as usize] = 0; c };
+    if ctx == 0 { return; }
+    let base = ctx as *mut u8;
+    unsafe {
+        let file = base;
+        let inode = base.add(LF_SIZE);
+        let ops = lc_rd64(file, 0x8) as *const u8;
+        if !ops.is_null() {
+            let release_fn = lc_rd64(ops, FOP_RELEASE);
+            if release_fn != 0 {
+                let f: unsafe extern "sysv64" fn(u64, u64) -> i32 = core::mem::transmute(release_fn);
+                let _ = with_irqs_enabled(|| f(inode as u64, file as u64));
+            }
+        }
+        crate::kheap::kfree(ctx as *mut u8);
+    }
+}
+
+pub fn linux_char_fops_read(id: u32) -> Option<u64> {
+    if id as usize >= MAX_LINUX_FILES { return None; }
+    let ctx = LINUX_CHAR_FILES.lock()[id as usize];
+    if ctx == 0 { return None; }
+    let file = ctx as *const u8;
+    let ops = lc_rd64(file, 0x8) as *const u8;
+    if ops.is_null() { return None; }
+    Some(lc_rd64(ops, FOP_READ))
+}
+
 struct ClassReg { used: bool, name: [u8; 64] }
 const NO_CLASS: ClassReg = ClassReg { used: false, name: [0; 64] };
 static CLASSES: IrqSpinLock<[ClassReg; 32]> = IrqSpinLock::new([NO_CLASS; 32]);
@@ -4548,7 +4739,10 @@ pub unsafe extern "sysv64" fn __clk_get_name(_clk: u64) -> u64 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn devm_clk_get(_dev: u64, _id: u64) -> u64 { (-19i64) as u64 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn devm_clk_bulk_get_all(_dev: u64, _clks: u64) -> i32 { -19 }
+pub unsafe extern "sysv64" fn devm_clk_bulk_get_all(_dev: u64, clks: u64) -> i32 {
+    if clks != 0 { unsafe { core::ptr::write_volatile(clks as *mut u64, 0); } }
+    0
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn devm_clk_put(_dev: u64, _clk: u64) {}
 #[unsafe(no_mangle)]
@@ -5103,7 +5297,7 @@ pub unsafe extern "sysv64" fn pci_find_capability(dev: *mut PciDev, cap: i32) ->
     let mut off = pci_cfg_read8(dev, 0x34) & 0xfc;
     let mut guard = 0;
     while off >= 0x40 && guard < 48 {
-        if pci_cfg_read8(dev, (off + 1) as u16) as i32 == cap { return off; }
+        if pci_cfg_read8(dev, off as u16) as i32 == cap { return off; }
         off = pci_cfg_read8(dev, (off + 1) as u16) & 0xfc;
         guard += 1;
     }
@@ -5786,7 +5980,7 @@ pub unsafe extern "sysv64" fn mod_node_page_state(_node: i32, _item: i32, _delta
    vmemmap_base value (struct page size 64). No IOMMU, so bus == phys. */
 pub(crate) fn page_ptr_to_phys(page: u64) -> Option<u64> {
     if page == 0 || page == u64::MAX { return None; }
-    let delta = page.wrapping_sub(VMEMMAP_BASE_VAL);
+    let delta = page.wrapping_sub(vmemmap_base());
     if delta & 63 != 0 { return None; }
     let pfn = delta >> 6;
     if pfn > 0x10_0000 { return None; }
@@ -5880,8 +6074,13 @@ pub static mut acpi_gbl_FADT: [u8; 512] = [0; 512];
 pub static mut sysfb_primary_display: [u8; 128] = [0; 128];
 pub static mut param_ops_charp: [u8; 32] = [0; 32];
 pub static mut key_type_asymmetric: [u8; 256] = [0; 256];
-pub static mut node_data: [u64; 64] = [0; 64];
-pub static mut node_states: [u64; 32] = [0; 32];
+/* Linux 7.0.0-38: MAX_NUMNODES=1024 (CONFIG_NODES_SHIFT=10), nodemask_t is
+   1024 bits (128 bytes), NR_NODE_STATES=6 (no HIGHMEM alias adds a state).
+   node_data is an array of MAX_NUMNODES pointers; node 0 points at a fake
+   pglist_data whose node_present_pages@0x2a1f0 bounds get_num_physpages(). */
+pub static mut node_data: [u64; 1024] = [0; 1024];
+pub static mut node_states: [u8; 6 * 128] = [0; 6 * 128];
+static mut FAKE_PGLIST: [u8; 175488] = [0; 175488];
 pub static mut numa_node_global: i32 = 0;
 pub fn numa_node_addr() -> u64 { unsafe { core::ptr::addr_of_mut!(numa_node_global) as u64 } }
 unsafe extern "sysv64" fn pv_cpuid(eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32) {
@@ -5926,6 +6125,40 @@ pub fn set_linux_current_task_pid(pid: u32) {
 }
 pub fn init_arch_compat() {
     unsafe {
+        // Populate the Linux cpuinfo_x86 fields NVIDIA's PAT setup reads
+        // (x86_capability[0] is CPUID.1:EDX; PAT is bit 16; cpuid_level@0x28).
+        let (mut a, mut b, mut c, mut d) = (0u32, 0u32, 0u32, 0u32);
+        core::arch::asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
+            ebx = lateout(reg) b, inout("eax") a, inout("ecx") c, lateout("edx") d,
+            options(preserves_flags));
+        let max_leaf = a;
+        let (mut a1, mut b1, mut c1, mut d1) = (1u32, 0u32, 0u32, 0u32);
+        core::arch::asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
+            ebx = lateout(reg) b1, inout("eax") a1, inout("ecx") c1, lateout("edx") d1,
+            options(preserves_flags));
+        let cput = core::ptr::addr_of_mut!(boot_cpu_data) as *mut u8;
+        core::ptr::write_unaligned(cput.add(0) as *mut u32, a1); // model/family/vendor
+        *cput.add(4) = (a1 & 0xf) as u8; // stepping
+        core::ptr::write_unaligned(cput.add(0x24) as *mut u32, 0x8000_0000);
+        core::ptr::write_unaligned(cput.add(0x28) as *mut u32, max_leaf);
+        core::ptr::write_unaligned(cput.add(0x30) as *mut u32, d1); // x86_capability[0]
+        let vid = b"GenuineIntel";
+        for i in 0..vid.len() { *cput.add(0x90 + i) = vid[i]; }
+        // Single online memory node (Linux node_states/node_data layout).
+        let (mem_pages, _) = crate::memory::frame_stats();
+        let pg = core::ptr::addr_of_mut!(FAKE_PGLIST) as *mut u8;
+        core::ptr::write_unaligned(pg.add(0x2a1f0) as *mut u64, mem_pages);
+        for i in 0..6usize { node_states[i * 128] = 1; }
+        node_data[0] = pg as u64;
+        // Back the fake vmemmap (struct page = 64B, 4 GiB pfn space = 64 MiB)
+        // with a contiguous direct-map allocation, so pfn_to_page() pointers
+        // are real dereferenceable kernel memory without extra PT mapping.
+        let vmem_frames = (1u64 << 20) * LINUX_STRUCT_PAGE_SIZE / 4096; // 16384
+        if let Some(pa) = crate::memory::alloc_contiguous(vmem_frames as usize) {
+            let va = crate::arch::x86_64::phys::phys_to_virt(pa);
+            core::ptr::write_bytes(va as *mut u8, 0, (vmem_frames * 4096) as usize);
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(VMEMMAP_BASE_VAL), va);
+        }
         let base = core::ptr::addr_of_mut!(pv_ops) as *mut u8;
         let put = |off: usize, v: u64| { core::ptr::write_unaligned(base.add(off) as *mut u64, v); };
         put(0xa8, pv_cpuid as usize as u64);
@@ -6173,11 +6406,18 @@ pub unsafe extern "sysv64" fn __seq_puts(m: u64, s: u64) {
     let _ = unsafe { seq_write(m as *mut u8, s as *const u8, len) };
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn shrinker_alloc(_flags: u32, _fmt: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn shrinker_alloc(_flags: u32, _fmt: u64) -> u64 {
+    // NVIDIA's sysmem page pools allocate shrinkers during module init and
+    // treat NULL as fatal; return a real zeroed object (registration is a
+    // no-op because Slop has no reclaim path).
+    crate::kheap::kzalloc(512) as u64
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn shrinker_register(_s: u64) {}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn shrinker_free(_s: u64) {}
+pub unsafe extern "sysv64" fn shrinker_free(s: u64) {
+    if s != 0 { crate::kheap::kfree(s as *mut u8); }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn module_put(_m: u64) {}
 #[unsafe(no_mangle)]
@@ -6235,31 +6475,33 @@ pub unsafe extern "sysv64" fn sg_alloc_table_from_pages_segment(
     let first = (offset >> 12) as usize;
     let mut off = (offset & 0xfff) as usize;
     let mut left = size;
-    let mut entries: [(u64, u32, u32); 64] = [(0, 0, 0); 64];
+    let max_entries = n_pages as usize;
+    // Worst case is one entry per input page; chunk count is bounded by the
+    // covered page range. Allocate once instead of a small fixed table.
+    let sgl = crate::kheap::kcalloc(max_entries, 32);
+    if sgl.is_null() { return -12; }
     let mut n = 0usize;
     let mut idx = first;
-    while left > 0 && idx < n_pages as usize && n < entries.len() {
+    while left > 0 && idx < max_entries {
         let page = unsafe { *pages.add(idx) };
-        let phys = match page_ptr_to_phys(page) { Some(p) => p, None => return -22 };
+        let phys = match page_ptr_to_phys(page) {
+            Some(p) => p,
+            None => { crate::kheap::kfree(sgl); return -22; }
+        };
         let chunk = core::cmp::min(left, 4096usize.saturating_sub(off));
-        if chunk == 0 { break; }
-        entries[n] = (phys & !0xfffu64, off as u32, chunk as u32);
+        if chunk == 0 { crate::kheap::kfree(sgl); return -22; }
+        let e = unsafe { sgl.add(n * 32) };
+        unsafe {
+            core::ptr::write_unaligned(e as *mut u64, page_token_from_phys(phys & !0xfffu64));
+            core::ptr::write_unaligned((e as *mut u32).add(2), off as u32);
+            core::ptr::write_unaligned((e as *mut u32).add(3), chunk as u32);
+        }
         n += 1;
         left -= chunk;
         off = 0;
         idx += 1;
     }
-    if left != 0 { return -22; }
-    let sgl = crate::kheap::kcalloc(n, 32);
-    if sgl.is_null() { return -12; }
-    for k in 0..n {
-        let e = unsafe { sgl.add(k * 32) };
-        unsafe {
-            core::ptr::write_unaligned(e as *mut u64, page_token_from_phys(entries[k].0));
-            core::ptr::write_unaligned((e as *mut u32).add(2), entries[k].1);
-            core::ptr::write_unaligned((e as *mut u32).add(3), entries[k].2);
-        }
-    }
+    if left != 0 { crate::kheap::kfree(sgl); return -22; }
     unsafe {
         core::ptr::write_unaligned(sgt as *mut u64, sgl as u64);
         core::ptr::write_unaligned(sgt.add(8) as *mut u32, n as u32);

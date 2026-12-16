@@ -467,3 +467,58 @@ future virgl-capable environment.
   `depends=`, no module-unload reference counts, no GSP firmware loader,
   and no full DRM atomic/KMS or UVM MMU/migration implementation. Those
   remain prerequisites before a real GPU can be initialized.
+
+## Real RTX 4060 Laptop GPU via VFIO: unmodified NVIDIA 595.91.07 initializes (2026-12-16)
+
+- Host setup for hardware validation: Mint desktop moved to the Intel iGPU
+  (modesetting/iris); the RTX 4060 Laptop GPU (`10de:28a0`, `0000:01:00.0`)
+  and its HDA audio function (`0000:01:00.1`) are bound together to
+  `vfio-pci` (IOMMU group 14) and passed to QEMU q35 with `-m 2048M`.
+- Guest Slop/MNU boots with the unmodified distro module set and the 73 MB
+  GSP firmware embedded at `/lib/firmware/nvidia/595.91.07/gsp_ga10x.bin`.
+  `nvidia.ko` loads, probes the real GPU, reads/validates BARs, loads GSP
+  firmware, takes real MSI interrupts, and `/dev/nvidia0` opens successfully.
+  `nvidia-modeset.ko`, `nvidia-drm.ko`, and `nvidia-uvm.ko` also load and
+  initialize on the real GPU (`rc=0`), and `/dev/nvidiactl` opens.
+  `nvidia-peermem.ko` returns `-EINVAL` as built (its `NV_MLNX_IB_PEER_MEM_
+  SYMBOLS_PRESENT` branch is absent in this distro build), which is expected
+  and unrelated to GPU use. The test exits QEMU via debug-exit 33.
+- Linux compatibility fixes required to get there:
+  - `pci_find_capability` read the capability ID from `off+1` instead of
+    `off`; fixed so MSI (and MSI-X when present) is discovered and the GPU
+    uses MSI vector 0x50 instead of falling back to INTx.
+  - PCI BAR discovery now disables memory/IO decode while probing BAR sizes
+    (like Linux `pci_read_bases`), avoiding QEMU/KVM errors when assigning
+    temporary all-ones BAR addresses on a VFIO device.
+  - `pci_dev.class` uses the 24-bit class-code encoding (config >> 8);
+    `resource.flags` keeps the raw PCI BAR type bits (`0x4` 64-bit, `0x8`
+    prefetch, `0x1` IO) alongside `IORESOURCE_*` bits as NVIDIA expects.
+  - Linux PCI driver registration deduplicates vendor/device pairs before
+    handing IDs to the Slop PCI core (class-distinguished NVIDIA entries
+    otherwise probed the same GPU twice).
+  - `devm_clk_bulk_get_all` returns 0/NULL clocks on a non-DT x86 machine
+    instead of `-ENODEV`, avoiding an NVIDIA unsigned-loop NULL dereference.
+  - CPU `boot_cpu_data` is populated from real CPUID (PAT bit), enabling
+    NVIDIA's PAT support; `shrinker_alloc` returns a real zeroed object so
+    NVIDIA's system-memory page-pool setup succeeds instead of taking a
+    failed-init cleanup path.
+  - Linux `node_states` uses 1024-bit nodemasks (6×128 B), `node_data` is a
+    1024-entry pointer table, and node 0 has a present-pages value so
+    `get_num_physpages()` works.
+  - `vmemmap_base` is backed by a direct-map contiguous 64 MiB fake
+    `struct page` region (64-byte `struct page`, 1M PFN capacity), making
+    NVIDIA's inline `pfn_to_page()`/`page_to_nid()` accesses real memory.
+  - `sg_alloc_table_from_pages_segment` supports arbitrary segment counts
+    instead of a 64-entry fixed stack cap.
+  - Linux char-device `file_operations` bridge: per-open `struct file`,
+    `struct inode` (Linux `i_rdev` encoding) and `address_space` layouts,
+    invoking driver `open`/`unlocked_ioctl`/`release` from Slop's fd layer.
+  - Linux IRQ primary handlers run with `HARDIRQ_OFFSET` in per-CPU
+    `preempt_count`; without it, `spin_unlock`→`preempt_enable` inside
+    NVIDIA's ISR scheduled away in interrupt context and hung.
+- Verification log: `/tmp/opencode/gpu-harness.log` (temporary harness, not
+  committed). `tools/check-source.sh` passes. Remaining gaps for full use:
+  actual NVIDIA user-space ioctls/allocations, DRM/KMS atomic modesetting,
+  UVM MMU/migration backend, and `nvidia-peermem` RDMA support are not yet
+  exercised; one non-fatal `rs_server.c:879` lock-state assertion appears
+  during init.

@@ -187,6 +187,20 @@ pub fn unregister_slop_driver(opaque: u64) {
 // original address. Handles 32-bit MEM, 64-bit MEM (pair), and I/O BARs.
 pub fn bar_size(acc: &dyn ConfigAccess, bdf: Bdf, index: u8) -> u64 {
     if index >= 6 { return 0; }
+    // Match Linux pci_read_bases(): disable memory/IO decode while probing
+    // BAR masks. With assigned devices (VFIO), programming 0xffffffff into a
+    // BAR makes QEMU move the region to an invalid GPA and KVM rejects the
+    // memory slot; decode-disabled keeps the BAR inactive during sizing.
+    let orig = acc.read32(bdf, CFG_COMMAND);
+    let cmd = (orig & 0xffff) as u16;
+    acc.write32(bdf, CFG_COMMAND, (orig & 0xffff_0000) | ((cmd & !3) as u32));
+    let result = bar_size_raw(acc, bdf, index);
+    acc.write32(bdf, CFG_COMMAND, (orig & 0xffff_0000) | (cmd as u32));
+    result
+}
+
+fn bar_size_raw(acc: &dyn ConfigAccess, bdf: Bdf, index: u8) -> u64 {
+    if index >= 6 { return 0; }
     let off = CFG_BAR0 + 4 * (index as u16);
     let orig_lo = acc.read32(bdf, off);
     if orig_lo == 0 { return 0; }

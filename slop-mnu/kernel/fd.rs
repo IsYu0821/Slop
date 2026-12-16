@@ -183,6 +183,7 @@ fn release_inner(id:u32,closed:bool){
   match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
    OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32,id);}else{crate::vfs::free_memfd_anonymous(n.ino);}},
    OpenKind::Drm(d)=>crate::drm::close_file(d),
+   OpenKind::CharDevice(_)=>crate::linux_compat::linux_char_release_id(id),
    OpenKind::PtyMaster(i)=>crate::pty::close_master(i),
    OpenKind::PtySlave(i)=>crate::pty::close_slave(i),
    OpenKind::Epoll=>crate::linux_abi::epoll_destroy(id as usize),
@@ -315,11 +316,12 @@ pub fn offset_set(id:u32,v:u64){if let Some(f)=OPEN.lock()[id as usize].as_mut()
 struct OpenContext{fds:FdTable,ns:u64,uid:u32,gid:u32}
 struct OpenReservation{id:u32,fds:FdTable,fd:usize,committed:bool}
 impl OpenReservation{
+ fn file_id(&self)->u32{self.id}
  fn new(mut fds:FdTable)->Result<Self,i64>{let fd=fds.reserve()?;let id=match alloc_file_reservation(){Ok(id)=>id,Err(e)=>{fds.cancel_reserved(fd);return Err(e)}};Ok(Self{id,fds,fd,committed:false})}
  fn configure(&self,kind:OpenKind,flags:u32,access:u32)->Result<(),i64>{configure_file_reservation(self.id,kind,flags,access)}
  fn commit(mut self)->Result<i32,i64>{let fd=self.fds.install_reserved(self.fd,self.id)?;self.committed=true;Ok(fd)}
 }
-impl Drop for OpenReservation{fn drop(&mut self){if !self.committed{release(self.id);self.fds.cancel_reserved(self.fd);}}}
+impl Drop for OpenReservation{fn drop(&mut self){if !self.committed{crate::linux_compat::linux_char_release_id(self.id);release(self.id);self.fds.cancel_reserved(self.fd);}}}
 fn open_context()->Result<OpenContext,i64>{
  crate::task::with_current_process(|p|OpenContext{fds:p.fds.clone_incref(),ns:p.ns_mnt,uid:p.fsuid,gid:p.fsgid}).ok_or(errno::ESRCH)
 }
@@ -353,7 +355,7 @@ pub fn open_flags_access(path:&str,status:u32,access:u32)->Result<i32,i64>{open_
 pub fn open_flags_access_truncate(path:&str,status:u32,access:u32,truncate:bool)->Result<i32,i64>{
  let context=open_context()?;
  let reservation=OpenReservation::new(context.fds)?;
- {let _topology=vfs::topology_guard();if (access==O_WRONLY||access==O_RDWR||truncate)&&vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let inode=vfs::lookup_in_namespace(path,context.ns)?;let kind=special_open_kind(inode)?;reservation.configure(kind,status,access)?;if truncate{if let OpenKind::Inode(n)=inode_kind(inode){vfs::truncate_ino_locked(n.ino,0)?;}}}
+ {let _topology=vfs::topology_guard();if (access==O_WRONLY||access==O_RDWR||truncate)&&vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let inode=vfs::lookup_in_namespace(path,context.ns)?;let kind=special_open_kind(inode)?;reservation.configure(kind,status,access)?;if let OpenKind::CharDevice(dev)=kind{let _=crate::linux_compat::linux_char_open(reservation.file_id(),dev,status,access)?;}if truncate{if let OpenKind::Inode(n)=inode_kind(inode){vfs::truncate_ino_locked(n.ino,0)?;}}}
  reservation.commit()
 }
 /* O_CREAT path: creates the node when missing, then opens it. */
@@ -371,7 +373,7 @@ fn create_open_flags_access_inner(path:&str,mode:u32,status:u32,access:u32,exclu
   Ok(n)=>n,
   Err(e)if e==errno::ENOENT=>vfs::create_locked_in_namespace(path,mode,context.ns,context.uid,context.gid)?,
   Err(e)=>return Err(e)
- };let kind=special_open_kind(current)?;reservation.configure(kind,status,access)?;if truncate{if let OpenKind::Inode(n)=inode_kind(current){vfs::truncate_ino_locked(n.ino,0)?;}}}
+ };let kind=special_open_kind(current)?;reservation.configure(kind,status,access)?;if let OpenKind::CharDevice(dev)=kind{let _=crate::linux_compat::linux_char_open(reservation.file_id(),dev,status,access)?;}if truncate{if let OpenKind::Inode(n)=inode_kind(current){vfs::truncate_ino_locked(n.ino,0)?;}}}
  reservation.commit()
 }
 pub fn close(fd:usize)->Result<(),i64>{

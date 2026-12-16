@@ -780,7 +780,10 @@ fn sys_ioctl(fd:usize,cmd:u64,arg:u64)->i64{
    }
    errno::neg(errno::ENOTTY)
   }
-  Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg),
+  Some(crate::fd::OpenKind::CharDevice(dev))=>{
+   if let Some(r)=crate::linux_compat::linux_char_ioctl(id,cmd as u32,arg){r}
+   else{crate::device::ioctl((dev>>8)as u32,(dev&0xff)as u32,cmd,arg)}
+  },
   Some(crate::fd::OpenKind::Drm(d))=>crate::drm::ioctl(d,cmd,arg),
   Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::ioctl_master(i,cmd,arg),
   Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::ioctl_slave(i,cmd,arg),

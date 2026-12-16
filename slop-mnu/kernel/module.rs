@@ -1027,7 +1027,7 @@ fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
         e("this_cpu_off", core::ptr::addr_of!(lc::this_cpu_off) as usize as u64),
         e("__preempt_count", core::ptr::addr_of!(lc::__preempt_count) as usize as u64),
         e("const_current_task", core::ptr::addr_of!(lc::const_current_task) as usize as u64),
-        e("vmemmap_base", core::ptr::addr_of!(lc::VMEMMAP_BASE_VAL) as usize as u64),
+        e("vmemmap_base", core::ptr::addr_of_mut!(lc::VMEMMAP_BASE_VAL) as usize as u64),
         e("boot_cpu_data", core::ptr::addr_of!(lc::boot_cpu_data) as usize as u64),
         e("iomem_resource", core::ptr::addr_of!(lc::iomem_resource) as usize as u64),
         e("pci_bus_type", core::ptr::addr_of!(lc::pci_bus_type) as usize as u64),
