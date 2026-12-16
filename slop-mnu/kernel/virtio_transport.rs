@@ -41,6 +41,7 @@ const ST_FEATURES_OK: u8 = 8;
 const MAX_VRTDEVS: usize = 8;
 const MAX_VQS: usize = 16;
 const MAX_QSIZE: usize = 256;
+const LINUX_VRING_NUM_FREE_OFFSET: usize = 0x2c;
 
 #[derive(Clone, Copy)]
 struct VrtDev {
@@ -226,6 +227,20 @@ fn map_bar_base(bdf: Bdf, bar: u8) -> u64 {
     let va = unsafe { crate::linux_compat::pci_ioremap_bar(mem as *mut crate::linux_compat::PciDev, bar as u64) };
     crate::kheap::kfree(mem);
     va
+}
+
+/* Linux drivers inspect vring_virtqueue.num_free directly while deciding
+   whether to sleep before submitting a request (BTF/disassembly offset 44).
+   Keep the visible field in lockstep with the descriptor allocator below. */
+unsafe fn set_linux_num_free(vq: u64, count: u16) {
+    if vq != 0 {
+        unsafe {
+            core::ptr::write_unaligned(
+                (vq as *mut u8).add(LINUX_VRING_NUM_FREE_OFFSET) as *mut u32,
+                count as u32,
+            );
+        }
+    }
 }
 
 /* ---- virtio_device fabrication (BTF offsets, §header) ---- */
@@ -565,6 +580,7 @@ unsafe extern "sysv64" fn vt_find_vqs_inner(
             crate::dma::free_coherent(0, pa, total);
             return -12;
         }
+        unsafe { set_linux_num_free(h as u64, size as u16); }
         let cb = if cbs.is_null() { 0 } else { unsafe { core::ptr::read_unaligned((cbs as *const u64).add(i)) } };
         let nm = if names.is_null() { 0 } else { unsafe { core::ptr::read_unaligned((names as *const u64).add(i)) } };
         {
@@ -720,7 +736,7 @@ fn desc_alloc(e: &mut Vq, n: usize) -> Option<u16> {
     e.nfree -= n as u16;
     Some(head)
 }
-fn desc_free(e: &mut Vq, mut head: u16) {
+fn desc_free(e: &mut Vq, mut head: u16) -> u16 {
     // Walk NEXT chain; count entries; push whole chain back.
     let mut n = 0u16;
     let mut cur = head;
@@ -742,7 +758,7 @@ fn desc_free(e: &mut Vq, mut head: u16) {
     }
     e.free_head = head;
     e.nfree += n;
-    let _ = head;
+    n
 }
 fn sg_dma_addr(sg: u64) -> (u64, u32) {
     // struct scatterlist (BTF): dma_address@16, dma_length@24.
@@ -767,6 +783,15 @@ pub unsafe extern "sysv64" fn virtqueue_add_sgs(
     for k in 0..total {
         let sg = unsafe { core::ptr::read_unaligned((sgs as *const u64).add(k)) };
         if sg == 0 {
+            desc_free(e, head);
+            return -22;
+        }
+        // virtqueue_add_sgs receives ordinary scatterlists; Linux maps each
+        // list as it builds the descriptor chain. This current backend's
+        // one-entry-per-list path maps that segment before reading its DMA
+        // fields (the x86 DMA mapper is identity/coherent).
+        let dir = if k < out_num as usize { 1 } else { 2 }; // TO_DEVICE / FROM_DEVICE
+        if unsafe { crate::linux_compat::dma_map_sg(0, sg, 1, dir) } != 1 {
             desc_free(e, head);
             return -22;
         }
@@ -813,6 +838,7 @@ pub unsafe extern "sysv64" fn virtqueue_add_sgs(
     if (head as usize) < MAX_QSIZE {
         e.tokens[head as usize] = data;
     }
+    unsafe { set_linux_num_free(e.vq, e.nfree); }
     0
 }
 pub unsafe extern "sysv64" fn virtqueue_add_inbuf(
@@ -885,7 +911,8 @@ pub unsafe extern "sysv64" fn virtqueue_get_buf(vq: u64, len: *mut u32) -> u64 {
         crate::println!("virtio: corrupt used id {}", id);
         return 0;
     }
-    desc_free(e, id);
+    let _ = desc_free(e, id);
+    unsafe { set_linux_num_free(e.vq, e.nfree); }
     if (id as usize) < MAX_QSIZE {
         let tok = e.tokens[id as usize];
         e.tokens[id as usize] = 0;
@@ -912,6 +939,7 @@ pub unsafe extern "sysv64" fn virtqueue_detach_unused_buf(vq: u64) -> u64 {
     }
     e.free_head = 0;
     e.nfree = e.size;
+    unsafe { set_linux_num_free(e.vq, e.nfree); }
     let mut tok = 0;
     for k in 0..MAX_QSIZE {
         if e.tokens[k] != 0 {

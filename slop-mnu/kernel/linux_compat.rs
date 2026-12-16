@@ -1656,7 +1656,8 @@ pub unsafe extern "sysv64" fn init_wait_entry(_entry: *mut u8, _flags: i32) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn prepare_to_wait_event(head: *mut u8, _entry: *mut u8, _state: i32) -> i64 {    let i = wait_head_idx(head as u64);
-    WAIT_HEADS.lock()[i].1 = WAIT_HEADS.lock()[i].1.saturating_add(1);
+    let mut t = WAIT_HEADS.lock();
+    t[i].1 = t[i].1.saturating_add(1);
     0
 }
 #[unsafe(no_mangle)]

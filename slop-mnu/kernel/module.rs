@@ -126,6 +126,14 @@ fn ensure_kernel_alias() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Install the shared kernel alias before any userspace address spaces are
+/// cloned. Linux modules call kernel exports through this supervisor-only
+/// mapping, so creating it on first `finit_module` would leave it absent from
+/// the other tasks' page tables during a scheduling point in module code.
+pub fn init_kernel_alias() -> Result<(), &'static str> {
+    ensure_kernel_alias()
+}
+
 const MAX_MODS: usize = 32;
 struct LoadedMod {
     used: bool,
