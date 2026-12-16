@@ -483,6 +483,11 @@ future virgl-capable environment.
   `nvidia-peermem.ko` returns `-EINVAL` as built (its `NV_MLNX_IB_PEER_MEM_
   SYMBOLS_PRESENT` branch is absent in this distro build), which is expected
   and unrelated to GPU use. The test exits QEMU via debug-exit 33.
+- Linux char-device ioctl bridge verified on the real GPU: issuing
+  `NV_ESC_CHECK_VERSION_STR` (`_IOWR('F', 210, nv_ioctl_rm_api_version_t)`)
+  on `/dev/nvidiactl` returns `rc=0`, `reply=1` (recognized), and
+  `versionString="595.91.07"`, exercising `file_operations.unlocked_ioctl`,
+  kernel/user copies, and the live RM.
 - Linux compatibility fixes required to get there:
   - `pci_find_capability` read the capability ID from `off+1` instead of
     `off`; fixed so MSI (and MSI-X when present) is discovered and the GPU
