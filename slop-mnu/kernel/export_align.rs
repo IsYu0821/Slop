@@ -4352,3 +4352,1207 @@ pub unsafe extern "sysv64" fn w_as_init() {
         inner = sym crate::linux_compat::address_space_init_once,
     );
 }
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_acpi_video_get_backlight_type() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::__acpi_video_get_backlight_type,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_acpi_video_register_backlight() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::acpi_video_register_backlight,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_backlight_device_register() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::backlight_device_register,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_backlight_device_unregister() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::backlight_device_unregister,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_freezing_slow_path() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::freezing_slow_path,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_new_refrigerator() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::__refrigerator,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_and() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_and,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_andnot() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_andnot,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_clear() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_clear,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_complement() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_complement,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_equal() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_equal,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_intersects() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_intersects,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_or() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_or,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_set() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_set,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_shift_left() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_shift_left,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_shift_right() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_shift_right,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___bitmap_subset() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__bitmap_subset,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_connector_destroy_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_connector_destroy_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_connector_duplicate_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_connector_duplicate_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_connector_reset() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_connector_reset,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_crtc_destroy_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_crtc_destroy_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_crtc_duplicate_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_crtc_duplicate_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_helper_plane_destroy_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_helper_plane_destroy_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___drm_atomic_state_free() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__drm_atomic_state_free,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___folio_lock() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__folio_lock,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___mmdrop() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__mmdrop,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___mmu_notifier_register() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__mmu_notifier_register,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___node_distance() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__node_distance,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___sg_page_iter_dma_next() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__sg_page_iter_dma_next,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___sg_page_iter_start() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__sg_page_iter_start,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___sw_hweight32() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__sw_hweight32,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___sw_hweight64() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__sw_hweight64,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w___task_pid_nr_ns() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::__task_pid_nr_ns,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w__find_last_bit() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::_find_last_bit,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w__find_next_zero_bit() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::_find_next_zero_bit,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w__raw_read_lock() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::_raw_read_lock,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w__raw_read_unlock() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::_raw_read_unlock,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_alloc_pages_noprof() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::alloc_pages_noprof,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_aperture_remove_conflicting_devices() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::aperture_remove_conflicting_devices,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_bit_wait() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::bit_wait,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_cancel_delayed_work() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::cancel_delayed_work,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_devm_memunmap_pages() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::devm_memunmap_pages,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_dma_fence_add_callback() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::dma_fence_add_callback,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_dma_fence_default_wait() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::dma_fence_default_wait,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_dma_fence_signal() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::dma_fence_signal,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_downgrade_write() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::downgrade_write,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_add_affected_connectors() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_add_affected_connectors,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_add_affected_planes() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_add_affected_planes,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_commit() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_commit,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_get_connector_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_get_connector_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_get_plane_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_get_plane_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_helper_prepare_planes() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_helper_prepare_planes,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_helper_swap_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_helper_swap_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_helper_update_legacy_modeset_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_helper_update_legacy_modeset_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_set_crtc_for_connector() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_set_crtc_for_connector,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_set_crtc_for_plane() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_set_crtc_for_plane,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_set_fb_for_plane() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_set_fb_for_plane,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_set_mode_prop_for_crtc() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_set_mode_prop_for_crtc,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_state_alloc() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_state_alloc,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_state_default_clear() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_state_default_clear,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_state_default_release() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_state_default_release,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_atomic_state_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_atomic_state_init,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_atomic_hdr_metadata_equal() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_atomic_hdr_metadata_equal,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_attach_colorspace_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_attach_colorspace_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_attach_hdr_output_metadata_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_attach_hdr_output_metadata_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_attach_vrr_capable_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_attach_vrr_capable_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_list_iter_begin() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_list_iter_begin,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_list_iter_end() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_list_iter_end,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_list_iter_next() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_list_iter_next,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_set_vrr_capable_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_set_vrr_capable_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_connector_update_edid_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_connector_update_edid_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_crtc_enable_color_mgmt() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_crtc_enable_color_mgmt,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_dev_unregister() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::drm_dev_unregister,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_edid_override_connector_update() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_edid_override_connector_update,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_encoder_cleanup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_encoder_cleanup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_encoder_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_encoder_init,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_fb_helper_set_suspend_unlocked() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_fb_helper_set_suspend_unlocked,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_fbdev_ttm_driver_fbdev_probe() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_fbdev_ttm_driver_fbdev_probe,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_file_get_master() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_file_get_master,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_format_info() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_format_info,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_framebuffer_cleanup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_framebuffer_cleanup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_gem_mmap_obj() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_gem_mmap_obj,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_gem_prime_export() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_gem_prime_export,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_gem_prime_fd_to_handle() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_gem_prime_fd_to_handle,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_gem_prime_handle_to_fd() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_gem_prime_handle_to_fd,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_helper_hpd_irq_event() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_helper_hpd_irq_event,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_kms_helper_poll_disable() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_kms_helper_poll_disable,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_kms_helper_poll_enable() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_kms_helper_poll_enable,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_kms_helper_poll_fini() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_kms_helper_poll_fini,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_kms_helper_poll_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_kms_helper_poll_init,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_master_put() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_master_put,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_config_cleanup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_config_cleanup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_create() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_create,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_create_dp_colorspace_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_create_dp_colorspace_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_create_dvi_i_properties() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_create_dvi_i_properties,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_create_hdmi_colorspace_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_create_hdmi_colorspace_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_crtc_set_gamma_size() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_crtc_set_gamma_size,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_object_find() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_object_find,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_object_put() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_object_put,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_set_name() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_set_name,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_mode_vrefresh() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_mode_vrefresh,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_acquire_fini() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_acquire_fini,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_acquire_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_acquire_init,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_backoff() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_backoff,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_drop_locks() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_drop_locks,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_lock_all() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_lock_all,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_lock_all_ctx() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_lock_all_ctx,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_modeset_unlock_all() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_modeset_unlock_all,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_object_attach_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_object_attach_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_object_property_set_value() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_object_property_set_value,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_plane_cleanup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_plane_cleanup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_plane_create_alpha_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_plane_create_alpha_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_plane_create_blend_mode_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_plane_create_blend_mode_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_plane_create_color_properties() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_plane_create_color_properties,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_plane_create_rotation_property() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_plane_create_rotation_property,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_prime_gem_destroy() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_prime_gem_destroy,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_prime_pages_to_sg() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_prime_pages_to_sg,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_blob_get() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_blob_get,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_blob_put() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_blob_put,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_create() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_create,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_create_enum() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_create_enum,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_create_range() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_create_range,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_property_lookup_blob() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_property_lookup_blob,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_universal_plane_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_universal_plane_init,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_vma_node_is_allowed() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_vma_node_is_allowed,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_drm_vma_offset_lookup_locked() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::drm_vma_offset_lookup_locked,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_find_vma() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::find_vma,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_get_mem_cgroup_from_mm() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::get_mem_cgroup_from_mm,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_get_user_pages_remote() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::get_user_pages_remote,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_handle_mm_fault() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::handle_mm_fault,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_hmm_range_fault() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::hmm_range_fault,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_idr_get_next() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::idr_get_next,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_krealloc_node_align_noprof() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::krealloc_node_align_noprof,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_make_device_exclusive() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::make_device_exclusive,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_memremap_pages() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::memremap_pages,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_memset_io() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::memset_io,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_memunmap_pages() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::memunmap_pages,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_device_finalize() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_device_finalize,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_device_pages() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_device_pages,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_device_range() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_device_range,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_vma_finalize() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_vma_finalize,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_vma_pages() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_vma_pages,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_migrate_vma_setup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::migrate_vma_setup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mmput() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::mmput,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mmu_interval_notifier_insert() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::mmu_interval_notifier_insert,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mmu_interval_notifier_remove() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::mmu_interval_notifier_remove,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mmu_interval_read_begin() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::mmu_interval_read_begin,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mtree_load() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::mtree_load,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mutex_is_locked() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::mutex_is_locked,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_mutex_trylock() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::linux_compat::mutex_trylock,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_out_of_line_wait_on_bit_lock() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::out_of_line_wait_on_bit_lock,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_pci_device_is_present() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::pci_device_is_present,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_pci_p2pdma_add_resource() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::pci_p2pdma_add_resource,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_pin_user_pages_remote() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::pin_user_pages_remote,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_proc_symlink() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::proc_symlink,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_radix_tree_delete() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::radix_tree_delete,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_radix_tree_gang_lookup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::radix_tree_gang_lookup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_radix_tree_insert() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::radix_tree_insert,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_radix_tree_lookup() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::radix_tree_lookup,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_radix_tree_next_chunk() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::radix_tree_next_chunk,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_request_free_mem_region() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::request_free_mem_region,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_set_cpus_allowed_ptr() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::set_cpus_allowed_ptr,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_set_page_dirty() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::set_page_dirty,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_sort() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::sort,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_strrchr() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::strrchr,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_unlock_page() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::unlock_page,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_usleep_range_state() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::usleep_range_state,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_vmf_insert_mixed() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::vmf_insert_mixed,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_vmf_insert_pfn() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::vmf_insert_pfn,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_vzalloc_noprof() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::vzalloc_noprof,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_wake_up_bit() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::wake_up_bit,
+    );
+}
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn w_zone_device_page_init() {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16", "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym crate::nvidia_compat::zone_device_page_init,
+    );
+}

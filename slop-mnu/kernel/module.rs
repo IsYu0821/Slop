@@ -147,6 +147,34 @@ struct LoadedMod {
 const EMPTY_MOD: LoadedMod = LoadedMod { used: false, name: [0; 64], namelen: 0, base: 0, pages: 0, init: 0, exit: 0 };
 static MODS: IrqSpinLock<[LoadedMod; MAX_MODS]> = IrqSpinLock::new([EMPTY_MOD; MAX_MODS]);
 
+/* Kernel symbols EXPORT_SYMBOL'd by loaded modules. The kernel side table is
+   static, but vendor stacks (nvidia/nvidia-modeset/nvidia-drm/nvidia-uvm)
+   share symbols between modules through __ksymtab/__ksymtab_gpl. Entries are
+   parsed from the relocated __ksymtab sections (PREL32 layout: three i32
+   offsets from each field address) and removed when the owner unloads. */
+const MAX_MOD_EXPORTS: usize = 512;
+const MOD_EXPORT_NAME: usize = 128;
+#[derive(Clone, Copy)]
+struct ModExport {
+    used: bool,
+    owner: u64,
+    addr: u64,
+    namelen: usize,
+    name: [u8; MOD_EXPORT_NAME],
+}
+const EMPTY_MOD_EXPORT: ModExport = ModExport {
+    used: false, owner: 0, addr: 0, namelen: 0, name: [0; MOD_EXPORT_NAME],
+};
+static MOD_EXPORTS: IrqSpinLock<[ModExport; MAX_MOD_EXPORTS]> =
+    IrqSpinLock::new([EMPTY_MOD_EXPORT; MAX_MOD_EXPORTS]);
+
+fn remove_exports(owner: u64) {
+    let mut ex = MOD_EXPORTS.lock();
+    for e in ex.iter_mut() {
+        if e.used && e.owner == owner { *e = EMPTY_MOD_EXPORT; }
+    }
+}
+
 fn u16at(b: &[u8], o: usize) -> Result<u16, &'static str> {
     Ok(u16::from_le_bytes(b.get(o..o + 2).ok_or("trunc")?.try_into().map_err(|_| "trunc")?))
 }
@@ -285,8 +313,10 @@ const EXPORT_TABLE_SIZE: usize = 1024;
 fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
     use crate::linux_compat as lc;
     use crate::virtio_transport as vt;
+    use crate::nvidia_compat as nc;
     // Runtime-fill tables whose entries need non-const fn addresses.
     lc::init_param_ops();
+    nc::init();
     // Exports resolve to the high-half alias so normal `-mcmodel=kernel`
     // relocs (R_32S sign extension, PC32 range) validate against them.
     let e = |n: &'static str, a: u64| Export { name: n, addr: aliased(a) };
@@ -1012,6 +1042,186 @@ fn export_table() -> [Export; EXPORT_TABLE_SIZE] {
         e("hugetlb_optimize_vmemmap_key", core::ptr::addr_of!(lc::hugetlb_optimize_vmemmap_key) as usize as u64),
         e("system_percpu_wq", core::ptr::addr_of!(lc::system_percpu_wq) as usize as u64),
         e("param_ops_int", core::ptr::addr_of!(lc::param_ops_int) as usize as u64),
+        e("param_ops_bool", core::ptr::addr_of_mut!(lc::param_ops_bool) as usize as u64),
+        e("param_ops_uint", core::ptr::addr_of_mut!(lc::param_ops_uint) as usize as u64),
+        e("freezer_active", core::ptr::addr_of_mut!(lc::freezer_active) as usize as u64),
+        e("__acpi_video_get_backlight_type", crate::export_align::w_new_acpi_video_get_backlight_type as usize as u64),
+        e("acpi_video_register_backlight", crate::export_align::w_new_acpi_video_register_backlight as usize as u64),
+        e("backlight_device_register", crate::export_align::w_new_backlight_device_register as usize as u64),
+        e("backlight_device_unregister", crate::export_align::w_new_backlight_device_unregister as usize as u64),
+        e("freezing_slow_path", crate::export_align::w_new_freezing_slow_path as usize as u64),
+        e("__refrigerator", crate::export_align::w_new_refrigerator as usize as u64),
+        e("__x86_indirect_thunk_rbp", lc::indirect_thunk_rbp_addr()),
+        e("__bitmap_and", crate::export_align::w___bitmap_and as usize as u64),
+        e("__bitmap_andnot", crate::export_align::w___bitmap_andnot as usize as u64),
+        e("__bitmap_clear", crate::export_align::w___bitmap_clear as usize as u64),
+        e("__bitmap_complement", crate::export_align::w___bitmap_complement as usize as u64),
+        e("__bitmap_equal", crate::export_align::w___bitmap_equal as usize as u64),
+        e("__bitmap_intersects", crate::export_align::w___bitmap_intersects as usize as u64),
+        e("__bitmap_or", crate::export_align::w___bitmap_or as usize as u64),
+        e("__bitmap_set", crate::export_align::w___bitmap_set as usize as u64),
+        e("__bitmap_shift_left", crate::export_align::w___bitmap_shift_left as usize as u64),
+        e("__bitmap_shift_right", crate::export_align::w___bitmap_shift_right as usize as u64),
+        e("__bitmap_subset", crate::export_align::w___bitmap_subset as usize as u64),
+        e("__drm_atomic_helper_connector_destroy_state", crate::export_align::w___drm_atomic_helper_connector_destroy_state as usize as u64),
+        e("__drm_atomic_helper_connector_duplicate_state", crate::export_align::w___drm_atomic_helper_connector_duplicate_state as usize as u64),
+        e("__drm_atomic_helper_connector_reset", crate::export_align::w___drm_atomic_helper_connector_reset as usize as u64),
+        e("__drm_atomic_helper_crtc_destroy_state", crate::export_align::w___drm_atomic_helper_crtc_destroy_state as usize as u64),
+        e("__drm_atomic_helper_crtc_duplicate_state", crate::export_align::w___drm_atomic_helper_crtc_duplicate_state as usize as u64),
+        e("__drm_atomic_helper_plane_destroy_state", crate::export_align::w___drm_atomic_helper_plane_destroy_state as usize as u64),
+        e("__drm_atomic_state_free", crate::export_align::w___drm_atomic_state_free as usize as u64),
+        e("__folio_lock", crate::export_align::w___folio_lock as usize as u64),
+        e("__mmdrop", crate::export_align::w___mmdrop as usize as u64),
+        e("__mmu_notifier_register", crate::export_align::w___mmu_notifier_register as usize as u64),
+        e("__node_distance", crate::export_align::w___node_distance as usize as u64),
+        e("__sg_page_iter_dma_next", crate::export_align::w___sg_page_iter_dma_next as usize as u64),
+        e("__sg_page_iter_start", crate::export_align::w___sg_page_iter_start as usize as u64),
+        e("__sw_hweight32", crate::export_align::w___sw_hweight32 as usize as u64),
+        e("__sw_hweight64", crate::export_align::w___sw_hweight64 as usize as u64),
+        e("__task_pid_nr_ns", crate::export_align::w___task_pid_nr_ns as usize as u64),
+        e("_find_last_bit", crate::export_align::w__find_last_bit as usize as u64),
+        e("_find_next_zero_bit", crate::export_align::w__find_next_zero_bit as usize as u64),
+        e("_raw_read_lock", crate::export_align::w__raw_read_lock as usize as u64),
+        e("_raw_read_unlock", crate::export_align::w__raw_read_unlock as usize as u64),
+        e("alloc_pages_noprof", crate::export_align::w_alloc_pages_noprof as usize as u64),
+        e("aperture_remove_conflicting_devices", crate::export_align::w_aperture_remove_conflicting_devices as usize as u64),
+        e("bit_wait", crate::export_align::w_bit_wait as usize as u64),
+        e("cancel_delayed_work", crate::export_align::w_cancel_delayed_work as usize as u64),
+        e("devm_memunmap_pages", crate::export_align::w_devm_memunmap_pages as usize as u64),
+        e("dma_fence_add_callback", crate::export_align::w_dma_fence_add_callback as usize as u64),
+        e("dma_fence_default_wait", crate::export_align::w_dma_fence_default_wait as usize as u64),
+        e("dma_fence_signal", crate::export_align::w_dma_fence_signal as usize as u64),
+        e("downgrade_write", crate::export_align::w_downgrade_write as usize as u64),
+        e("drm_atomic_add_affected_connectors", crate::export_align::w_drm_atomic_add_affected_connectors as usize as u64),
+        e("drm_atomic_add_affected_planes", crate::export_align::w_drm_atomic_add_affected_planes as usize as u64),
+        e("drm_atomic_commit", crate::export_align::w_drm_atomic_commit as usize as u64),
+        e("drm_atomic_get_connector_state", crate::export_align::w_drm_atomic_get_connector_state as usize as u64),
+        e("drm_atomic_get_plane_state", crate::export_align::w_drm_atomic_get_plane_state as usize as u64),
+        e("drm_atomic_helper_prepare_planes", crate::export_align::w_drm_atomic_helper_prepare_planes as usize as u64),
+        e("drm_atomic_helper_swap_state", crate::export_align::w_drm_atomic_helper_swap_state as usize as u64),
+        e("drm_atomic_helper_update_legacy_modeset_state", crate::export_align::w_drm_atomic_helper_update_legacy_modeset_state as usize as u64),
+        e("drm_atomic_set_crtc_for_connector", crate::export_align::w_drm_atomic_set_crtc_for_connector as usize as u64),
+        e("drm_atomic_set_crtc_for_plane", crate::export_align::w_drm_atomic_set_crtc_for_plane as usize as u64),
+        e("drm_atomic_set_fb_for_plane", crate::export_align::w_drm_atomic_set_fb_for_plane as usize as u64),
+        e("drm_atomic_set_mode_prop_for_crtc", crate::export_align::w_drm_atomic_set_mode_prop_for_crtc as usize as u64),
+        e("drm_atomic_state_alloc", crate::export_align::w_drm_atomic_state_alloc as usize as u64),
+        e("drm_atomic_state_default_clear", crate::export_align::w_drm_atomic_state_default_clear as usize as u64),
+        e("drm_atomic_state_default_release", crate::export_align::w_drm_atomic_state_default_release as usize as u64),
+        e("drm_atomic_state_init", crate::export_align::w_drm_atomic_state_init as usize as u64),
+        e("drm_connector_atomic_hdr_metadata_equal", crate::export_align::w_drm_connector_atomic_hdr_metadata_equal as usize as u64),
+        e("drm_connector_attach_colorspace_property", crate::export_align::w_drm_connector_attach_colorspace_property as usize as u64),
+        e("drm_connector_attach_hdr_output_metadata_property", crate::export_align::w_drm_connector_attach_hdr_output_metadata_property as usize as u64),
+        e("drm_connector_attach_vrr_capable_property", crate::export_align::w_drm_connector_attach_vrr_capable_property as usize as u64),
+        e("drm_connector_list_iter_begin", crate::export_align::w_drm_connector_list_iter_begin as usize as u64),
+        e("drm_connector_list_iter_end", crate::export_align::w_drm_connector_list_iter_end as usize as u64),
+        e("drm_connector_list_iter_next", crate::export_align::w_drm_connector_list_iter_next as usize as u64),
+        e("drm_connector_set_vrr_capable_property", crate::export_align::w_drm_connector_set_vrr_capable_property as usize as u64),
+        e("drm_connector_update_edid_property", crate::export_align::w_drm_connector_update_edid_property as usize as u64),
+        e("drm_crtc_enable_color_mgmt", crate::export_align::w_drm_crtc_enable_color_mgmt as usize as u64),
+        e("drm_dev_unregister", crate::export_align::w_drm_dev_unregister as usize as u64),
+        e("drm_edid_override_connector_update", crate::export_align::w_drm_edid_override_connector_update as usize as u64),
+        e("drm_encoder_cleanup", crate::export_align::w_drm_encoder_cleanup as usize as u64),
+        e("drm_encoder_init", crate::export_align::w_drm_encoder_init as usize as u64),
+        e("drm_fb_helper_set_suspend_unlocked", crate::export_align::w_drm_fb_helper_set_suspend_unlocked as usize as u64),
+        e("drm_fbdev_ttm_driver_fbdev_probe", crate::export_align::w_drm_fbdev_ttm_driver_fbdev_probe as usize as u64),
+        e("drm_file_get_master", crate::export_align::w_drm_file_get_master as usize as u64),
+        e("drm_format_info", crate::export_align::w_drm_format_info as usize as u64),
+        e("drm_framebuffer_cleanup", crate::export_align::w_drm_framebuffer_cleanup as usize as u64),
+        e("drm_gem_mmap_obj", crate::export_align::w_drm_gem_mmap_obj as usize as u64),
+        e("drm_gem_prime_export", crate::export_align::w_drm_gem_prime_export as usize as u64),
+        e("drm_gem_prime_fd_to_handle", crate::export_align::w_drm_gem_prime_fd_to_handle as usize as u64),
+        e("drm_gem_prime_handle_to_fd", crate::export_align::w_drm_gem_prime_handle_to_fd as usize as u64),
+        e("drm_helper_hpd_irq_event", crate::export_align::w_drm_helper_hpd_irq_event as usize as u64),
+        e("drm_kms_helper_poll_disable", crate::export_align::w_drm_kms_helper_poll_disable as usize as u64),
+        e("drm_kms_helper_poll_enable", crate::export_align::w_drm_kms_helper_poll_enable as usize as u64),
+        e("drm_kms_helper_poll_fini", crate::export_align::w_drm_kms_helper_poll_fini as usize as u64),
+        e("drm_kms_helper_poll_init", crate::export_align::w_drm_kms_helper_poll_init as usize as u64),
+        e("drm_master_put", crate::export_align::w_drm_master_put as usize as u64),
+        e("drm_mode_config_cleanup", crate::export_align::w_drm_mode_config_cleanup as usize as u64),
+        e("drm_mode_create", crate::export_align::w_drm_mode_create as usize as u64),
+        e("drm_mode_create_dp_colorspace_property", crate::export_align::w_drm_mode_create_dp_colorspace_property as usize as u64),
+        e("drm_mode_create_dvi_i_properties", crate::export_align::w_drm_mode_create_dvi_i_properties as usize as u64),
+        e("drm_mode_create_hdmi_colorspace_property", crate::export_align::w_drm_mode_create_hdmi_colorspace_property as usize as u64),
+        e("drm_mode_crtc_set_gamma_size", crate::export_align::w_drm_mode_crtc_set_gamma_size as usize as u64),
+        e("drm_mode_object_find", crate::export_align::w_drm_mode_object_find as usize as u64),
+        e("drm_mode_object_put", crate::export_align::w_drm_mode_object_put as usize as u64),
+        e("drm_mode_set_name", crate::export_align::w_drm_mode_set_name as usize as u64),
+        e("drm_mode_vrefresh", crate::export_align::w_drm_mode_vrefresh as usize as u64),
+        e("drm_modeset_acquire_fini", crate::export_align::w_drm_modeset_acquire_fini as usize as u64),
+        e("drm_modeset_acquire_init", crate::export_align::w_drm_modeset_acquire_init as usize as u64),
+        e("drm_modeset_backoff", crate::export_align::w_drm_modeset_backoff as usize as u64),
+        e("drm_modeset_drop_locks", crate::export_align::w_drm_modeset_drop_locks as usize as u64),
+        e("drm_modeset_lock_all", crate::export_align::w_drm_modeset_lock_all as usize as u64),
+        e("drm_modeset_lock_all_ctx", crate::export_align::w_drm_modeset_lock_all_ctx as usize as u64),
+        e("drm_modeset_unlock_all", crate::export_align::w_drm_modeset_unlock_all as usize as u64),
+        e("drm_object_attach_property", crate::export_align::w_drm_object_attach_property as usize as u64),
+        e("drm_object_property_set_value", crate::export_align::w_drm_object_property_set_value as usize as u64),
+        e("drm_plane_cleanup", crate::export_align::w_drm_plane_cleanup as usize as u64),
+        e("drm_plane_create_alpha_property", crate::export_align::w_drm_plane_create_alpha_property as usize as u64),
+        e("drm_plane_create_blend_mode_property", crate::export_align::w_drm_plane_create_blend_mode_property as usize as u64),
+        e("drm_plane_create_color_properties", crate::export_align::w_drm_plane_create_color_properties as usize as u64),
+        e("drm_plane_create_rotation_property", crate::export_align::w_drm_plane_create_rotation_property as usize as u64),
+        e("drm_prime_gem_destroy", crate::export_align::w_drm_prime_gem_destroy as usize as u64),
+        e("drm_prime_pages_to_sg", crate::export_align::w_drm_prime_pages_to_sg as usize as u64),
+        e("drm_property_blob_get", crate::export_align::w_drm_property_blob_get as usize as u64),
+        e("drm_property_blob_put", crate::export_align::w_drm_property_blob_put as usize as u64),
+        e("drm_property_create", crate::export_align::w_drm_property_create as usize as u64),
+        e("drm_property_create_enum", crate::export_align::w_drm_property_create_enum as usize as u64),
+        e("drm_property_create_range", crate::export_align::w_drm_property_create_range as usize as u64),
+        e("drm_property_lookup_blob", crate::export_align::w_drm_property_lookup_blob as usize as u64),
+        e("drm_universal_plane_init", crate::export_align::w_drm_universal_plane_init as usize as u64),
+        e("drm_vma_node_is_allowed", crate::export_align::w_drm_vma_node_is_allowed as usize as u64),
+        e("drm_vma_offset_lookup_locked", crate::export_align::w_drm_vma_offset_lookup_locked as usize as u64),
+        e("find_vma", crate::export_align::w_find_vma as usize as u64),
+        e("get_mem_cgroup_from_mm", crate::export_align::w_get_mem_cgroup_from_mm as usize as u64),
+        e("get_user_pages_remote", crate::export_align::w_get_user_pages_remote as usize as u64),
+        e("handle_mm_fault", crate::export_align::w_handle_mm_fault as usize as u64),
+        e("hmm_range_fault", crate::export_align::w_hmm_range_fault as usize as u64),
+        e("idr_get_next", crate::export_align::w_idr_get_next as usize as u64),
+        e("krealloc_node_align_noprof", crate::export_align::w_krealloc_node_align_noprof as usize as u64),
+        e("make_device_exclusive", crate::export_align::w_make_device_exclusive as usize as u64),
+        e("memremap_pages", crate::export_align::w_memremap_pages as usize as u64),
+        e("memset_io", crate::export_align::w_memset_io as usize as u64),
+        e("memunmap_pages", crate::export_align::w_memunmap_pages as usize as u64),
+        e("migrate_device_finalize", crate::export_align::w_migrate_device_finalize as usize as u64),
+        e("migrate_device_pages", crate::export_align::w_migrate_device_pages as usize as u64),
+        e("migrate_device_range", crate::export_align::w_migrate_device_range as usize as u64),
+        e("migrate_vma_finalize", crate::export_align::w_migrate_vma_finalize as usize as u64),
+        e("migrate_vma_pages", crate::export_align::w_migrate_vma_pages as usize as u64),
+        e("migrate_vma_setup", crate::export_align::w_migrate_vma_setup as usize as u64),
+        e("mmput", crate::export_align::w_mmput as usize as u64),
+        e("mmu_interval_notifier_insert", crate::export_align::w_mmu_interval_notifier_insert as usize as u64),
+        e("mmu_interval_notifier_remove", crate::export_align::w_mmu_interval_notifier_remove as usize as u64),
+        e("mmu_interval_read_begin", crate::export_align::w_mmu_interval_read_begin as usize as u64),
+        e("mtree_load", crate::export_align::w_mtree_load as usize as u64),
+        e("mutex_is_locked", crate::export_align::w_mutex_is_locked as usize as u64),
+        e("mutex_trylock", crate::export_align::w_mutex_trylock as usize as u64),
+        e("out_of_line_wait_on_bit_lock", crate::export_align::w_out_of_line_wait_on_bit_lock as usize as u64),
+        e("pci_device_is_present", crate::export_align::w_pci_device_is_present as usize as u64),
+        e("pci_p2pdma_add_resource", crate::export_align::w_pci_p2pdma_add_resource as usize as u64),
+        e("pin_user_pages_remote", crate::export_align::w_pin_user_pages_remote as usize as u64),
+        e("proc_symlink", crate::export_align::w_proc_symlink as usize as u64),
+        e("radix_tree_delete", crate::export_align::w_radix_tree_delete as usize as u64),
+        e("radix_tree_gang_lookup", crate::export_align::w_radix_tree_gang_lookup as usize as u64),
+        e("radix_tree_insert", crate::export_align::w_radix_tree_insert as usize as u64),
+        e("radix_tree_lookup", crate::export_align::w_radix_tree_lookup as usize as u64),
+        e("radix_tree_next_chunk", crate::export_align::w_radix_tree_next_chunk as usize as u64),
+        e("request_free_mem_region", crate::export_align::w_request_free_mem_region as usize as u64),
+        e("set_cpus_allowed_ptr", crate::export_align::w_set_cpus_allowed_ptr as usize as u64),
+        e("set_page_dirty", crate::export_align::w_set_page_dirty as usize as u64),
+        e("sort", crate::export_align::w_sort as usize as u64),
+        e("strrchr", crate::export_align::w_strrchr as usize as u64),
+        e("unlock_page", crate::export_align::w_unlock_page as usize as u64),
+        e("usleep_range_state", crate::export_align::w_usleep_range_state as usize as u64),
+        e("vmf_insert_mixed", crate::export_align::w_vmf_insert_mixed as usize as u64),
+        e("vmf_insert_pfn", crate::export_align::w_vmf_insert_pfn as usize as u64),
+        e("vzalloc_noprof", crate::export_align::w_vzalloc_noprof as usize as u64),
+        e("wake_up_bit", crate::export_align::w_wake_up_bit as usize as u64),
+        e("zone_device_page_init", crate::export_align::w_zone_device_page_init as usize as u64),
+        e("empty_zero_page", nc::empty_zero_page_addr()),
+        e("node_to_cpumask_map", nc::node_to_cpumask_map_addr()),
+        e("int_active_memcg", nc::int_active_memcg_addr()),
+        e("param_ops_ulong", nc::param_ops_ulong_addr()),
     ];
     let mut t = [Export { name: "", addr: 0 }; EXPORT_TABLE_SIZE];
     let n = core::cmp::min(list.len(), EXPORT_TABLE_SIZE);
@@ -1023,12 +1233,127 @@ fn export_lookup(name: &str) -> Option<u64> {
     for e in export_table() {
         if !e.name.is_empty() && e.name == name { return Some(e.addr); }
     }
+    let nb = name.as_bytes();
+    let ex = MOD_EXPORTS.lock();
+    for e in ex.iter() {
+        if e.used && e.namelen == nb.len() && &e.name[..e.namelen] == nb {
+            return Some(e.addr);
+        }
+    }
     None
 }
 
 /* ---- Loader ---- */
 #[derive(Clone, Copy)]
 struct LoadedSec { used: bool, va: u64, size: u64 }
+
+/* Section tables can be large (nvidia-modeset.ko has ~1300 section headers). */
+struct SecTable {
+    ptr: *mut LoadedSec,
+    len: usize,
+}
+impl SecTable {
+    fn new(n: usize) -> Result<Self, &'static str> {
+        let bytes = n.checked_mul(core::mem::size_of::<LoadedSec>()).ok_or("sec table overflow")?;
+        let ptr = crate::kheap::kzalloc(bytes) as *mut LoadedSec;
+        if ptr.is_null() { return Err("oom sec table"); }
+        Ok(Self { ptr, len: n })
+    }
+    fn as_slice(&self) -> &[LoadedSec] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    fn as_mut_slice(&mut self) -> &mut [LoadedSec] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+impl Drop for SecTable {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            crate::kheap::kfree(self.ptr as *mut u8);
+        }
+    }
+}
+
+fn register_exports_inner(
+    base: u64,
+    total_pages: usize,
+    frames: &[u64],
+    img: &[u8],
+    shoff: u64,
+    shentsize: usize,
+    shnum: usize,
+    shstrtab: &[u8],
+    secs: &[LoadedSec],
+    ex: &mut [ModExport],
+) -> Result<(), &'static str> {
+    let size = (total_pages as u64).checked_mul(4096).ok_or("module size overflow")?;
+    let end = base.checked_add(size).ok_or("module range overflow")?;
+    for i in 0..shnum {
+        if !secs[i].used { continue; }
+        let sh = read_shdr(img, shoff, shentsize, i)?;
+        let secname = cstr(shstrtab, sh.name as usize)?;
+        if secname != "__ksymtab" && secname != "__ksymtab_gpl"
+            && secname != "__ksymtab_gpl_future" && secname != "__ksymtab_unused"
+            && secname != "__ksymtab_unused_gpl"
+        {
+            continue;
+        }
+        if sh.size % 12 != 0 { return Err("bad ksymtab size"); }
+        let entries = (sh.size / 12) as usize;
+        for k in 0..entries {
+            let eva = secs[i].va + (k * 12) as u64;
+            let voff = module_read_u64(base, frames, eva) as u32 as i32;
+            let noff = module_read_u64(base, frames, eva + 4) as u32 as i32;
+            let addr = (eva as i64).wrapping_add(voff as i64) as u64;
+            let nptr = (eva as i64).wrapping_add(4).wrapping_add(noff as i64) as u64;
+            if addr < base || addr >= end || nptr < base || nptr >= end {
+                crate::println!("module: bad ksymtab entry sec={} idx={}", secname, k);
+                return Err("bad ksymtab entry");
+            }
+            let mut name = [0u8; MOD_EXPORT_NAME];
+            let mut len = 0usize;
+            loop {
+                if len + 1 >= MOD_EXPORT_NAME { return Err("export name too long"); }
+                let va = nptr + len as u64;
+                if va >= end { return Err("export name truncated"); }
+                let p = module_write_ptr(base, frames, va) as *const u8;
+                let b = unsafe { core::ptr::read_volatile(p) };
+                if b == 0 { break; }
+                name[len] = b;
+                len += 1;
+            }
+            if len == 0 { continue; }
+            let slot = match ex.iter().position(|e| !e.used) {
+                Some(s) => s,
+                None => return Err("module export table full"),
+            };
+            ex[slot] = ModExport { used: true, owner: base, addr, namelen: len, name };
+        }
+    }
+    Ok(())
+}
+fn register_exports(
+    base: u64,
+    total_pages: usize,
+    frames: &[u64],
+    img: &[u8],
+    shoff: u64,
+    shentsize: usize,
+    shnum: usize,
+    shstrtab: &[u8],
+    secs: &[LoadedSec],
+) -> Result<(), &'static str> {
+    let mut ex = MOD_EXPORTS.lock();
+    let r = register_exports_inner(
+        base, total_pages, frames, img, shoff, shentsize, shnum, shstrtab, secs, &mut ex[..],
+    );
+    if r.is_err() {
+        for e in ex.iter_mut() {
+            if e.used && e.owner == base { *e = EMPTY_MOD_EXPORT; }
+        }
+    }
+    r
+}
 
 pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     if img.len() < 64 { return Err("too small"); }
@@ -1053,7 +1378,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     let shentsize = u16at(img, 58)? as usize;
     let shnum = u16at(img, 60)? as usize;
     let shstrndx = u16at(img, 62)? as usize;
-    if shentsize < 64 || shnum == 0 || shnum > 128 { return Err("bad shdr table"); }
+    if shentsize < 64 || shnum == 0 || shnum > 4096 { return Err("bad shdr table"); }
     if shstrndx >= shnum { return Err("bad shstrndx"); }
     // Section names.
     let shstr = read_shdr(img, shoff, shentsize, shstrndx)?;
@@ -1149,12 +1474,12 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         }
     }
     // Layout SHF_ALLOC sections (page-granular, in file order).
-    let mut secs = [LoadedSec { used: false, va: 0, size: 0 }; 128];
+    let mut sec_table = SecTable::new(shnum)?;
+    let secs = sec_table.as_mut_slice();
     let mut total_pages: usize = 0;
     for i in 0..shnum {
         let sh = read_shdr(img, shoff, shentsize, i)?;
         if sh.stype == SHT_NULL || (sh.flags & SHF_ALLOC) == 0 { continue; }
-        if i >= 128 { return Err("too many sections"); }
         let pages = ((sh.size as usize + 4095) / 4096).max(1);
         secs[i].used = true;
         secs[i].size = (pages * 4096) as u64;
@@ -1178,12 +1503,10 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     let acc = Identity;
     let mut va = base;
     let frames_mut = unsafe { core::slice::from_raw_parts_mut(frame_map, total_pages) };
-    let mut is_text = [false; 128];
     for i in 0..shnum {
         if !secs[i].used { continue; }
         let sh = read_shdr(img, shoff, shentsize, i)?;
         let rx = (sh.flags & SHF_EXECINSTR) != 0;
-        if i < 128 { is_text[i] = rx; }
         let pages = (secs[i].size / 4096) as usize;
         for _ in 0..pages {
             let pa = alloc_frame().ok_or("oom")?;
@@ -1222,7 +1545,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         let sh = read_shdr(img, shoff, shentsize, i)?;
         if sh.stype != SHT_RELA { continue; }
         let tgt = sh.info as usize; // section index this rela applies to
-        if tgt >= 128 { return Err("bad rela target"); }
+        if tgt >= shnum { return Err("bad rela target"); }
         if !secs[tgt].used {
             continue; // debug/non-allocated target: nothing to relocate
         }
@@ -1258,7 +1581,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                 sval
             } else {
                 let si = sshndx as usize;
-                if si >= 128 || !secs[si].used { return Err("bad rela sym"); }
+                if si >= shnum || !secs[si].used { return Err("bad rela sym"); }
                 secs[si].va + sval
             };
             let loc = secs[tgt].va + offset;
@@ -1378,7 +1701,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         let val = u64at(syms, o + 8)?;
         if shndx == SHN_UNDEF || shndx == SHN_ABS { continue; }
         let si = shndx as usize;
-        if si >= 128 || !secs[si].used { continue; }
+        if si >= shnum || !secs[si].used { continue; }
         if let Ok(n) = cstr(strs, nm as usize) {
             if n == "init_module" { init = secs[si].va + val; }
             if n == "cleanup_module" { exit = secs[si].va + val; }
@@ -1390,6 +1713,9 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
     if no_init {
         crate::println!("module: {} has no init_module (library module)", modname);
     }
+    // Publish this module's EXPORT_SYMBOL entries before init runs. Resolution
+    // for other modules consults these after the built-in export table.
+    register_exports(base, total_pages, frames, img, shoff, shentsize, shnum, shstrtab, secs)?;
     // Register before calling init (so init can use our registry consistently).
     let slot = {
         let mut mods = MODS.lock();
@@ -1407,7 +1733,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                 m.exit = exit;
                 i
             }
-            None => return Err("too many modules"),
+            None => { remove_exports(base); return Err("too many modules"); }
         }
     };
     // DIAG-ABI: dump .init.text bytes via direct map to verify loader wrote file content.
@@ -1494,6 +1820,7 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
         // failed init registered (exit won't run, so no normal cleanup).
         crate::linux_compat::force_unregister_all_irqs();
         crate::linux_compat::force_unregister_all_pci();
+        remove_exports(base);
         let mut mods = MODS.lock();
         mods[slot] = EMPTY_MOD;
         crate::println!("module: {} init failed rc={}", modname, rc);
@@ -1534,6 +1861,7 @@ pub fn unload(name: &str) -> Result<(), i64> {
             f();
         }
     }
+    remove_exports(base);
     // Unload safety net: drop any Linux IRQ/PCI registrations the module left
     // behind (Slop core waits out in-flight handlers; no UAF). Slop-native
     // drivers are unaffected (separate paths). Report DMA leaks (don't

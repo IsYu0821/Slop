@@ -1626,6 +1626,8 @@ static INDIRECT_JMP_R8: [u8; 3] = [0x41, 0xFF, 0xE0]; // jmp *%r8
 pub fn indirect_thunk_r8_addr() -> u64 { &INDIRECT_JMP_R8 as *const u8 as u64 }
 static INDIRECT_JMP_RDX: [u8; 2] = [0xFF, 0xE2]; // jmp *%rdx
 pub fn indirect_thunk_rdx_addr() -> u64 { &INDIRECT_JMP_RDX as *const u8 as u64 }
+static INDIRECT_JMP_RBP: [u8; 2] = [0xFF, 0xE5]; // jmp *%rbp
+pub fn indirect_thunk_rbp_addr() -> u64 { &INDIRECT_JMP_RBP as *const u8 as u64 }
 /* Static-call trampoline for might_resched (voluntary preemption point);
    yield the CPU (real, safe to call from .ko sleep loops). */
 #[unsafe(no_mangle)]
@@ -1918,6 +1920,16 @@ pub unsafe extern "sysv64" fn _raw_spin_unlock(lock: *mut u32) {
 pub unsafe extern "sysv64" fn _raw_spin_unlock_irq(lock: *mut u32) {
     unsafe { _raw_spin_unlock(lock); }
 }
+/* rwlock_t raw read side: Slop serializes readers/writers on the same
+   lock word (safe mutual exclusion; fairness/parallel readers not modeled). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_read_lock(lock: *mut u32) {
+    unsafe { _raw_spin_lock(lock); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _raw_read_unlock(lock: *mut u32) {
+    unsafe { _raw_spin_unlock(lock); }
+}
 /* ---- mutexes / ww_mutexes: table-keyed blocking locks (no Linux layout) ----
    Slop never touches the driver's struct mutex/ww_mutex bytes; the lock
    address keys a small table. No deadlock detection (ww semantics beyond
@@ -1972,6 +1984,19 @@ fn mod_lock_drop(addr: u64) {
 pub unsafe extern "sysv64" fn mutex_lock(lock: *mut u8) { mod_lock_take(lock as u64); }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn mutex_unlock(lock: *mut u8) { mod_lock_drop(lock as u64); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_trylock(lock: *mut u8) -> i32 {
+    mod_lock_try_take(lock as u64) as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_is_locked(lock: *const u8) -> i32 {
+    let addr = lock as u64;
+    let t = MOD_LOCKS.lock();
+    for e in t.iter() {
+        if e.0 == addr { return e.1 as i32; }
+    }
+    0
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn ww_mutex_lock(lock: *mut u8, _ctx: *mut u8) -> i32 {
     mod_lock_take(lock as u64);
@@ -2976,6 +3001,30 @@ pub fn init_param_ops() {
         }
     }
 }
+/* ---- nvidia-modeset / ACPI backlight / freezer prerequisites ---- */
+pub static mut param_ops_bool: [u8; 32] = [0; 32];
+pub static mut param_ops_uint: [u8; 32] = [0; 32];
+/* DECLARE_STATIC_KEY_FALSE(freezer_active): struct static_key (16 bytes,
+   enabled=0 -> static_branch_unlikely false). */
+pub static mut freezer_active: [u64; 2] = [0; 2];
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __acpi_video_get_backlight_type(_native: u64, _auto_detect: u64) -> i32 {
+    0 // acpi_backlight_none; Slop has no ACPI video backlight registration
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_video_register_backlight() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn backlight_device_register(
+    _name: u64, _dev: u64, _devdata: u64, _ops: u64, _props: u64,
+) -> u64 {
+    (-19i64) as u64 // ERR_PTR(-ENODEV)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn backlight_device_unregister(_bd: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn freezing_slow_path(_p: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __refrigerator(_check_kthr_stop: u64) -> u64 { 0 }
 /* ---- trace / perf / bpf link stubs (never fire without a backend) ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn trace_event_buffer_reserve(_a: u64, _b: u64, _c: u64) -> u64 { 0 }
@@ -3125,6 +3174,30 @@ pub unsafe extern "sysv64" fn dma_fence_signal_locked(fence: *mut u8) {
             cur = next;
         }
     }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_add_callback(fence: *mut u8, cb: *mut u8, func: u64) -> i32 {
+    if fence.is_null() || cb.is_null() || func == 0 { return -22; }
+    if fence_is_signaled(fence) { return -2; } // -ENOENT: already signaled
+    unsafe {
+        let head = fence.add(16) as u64;
+        let prev = core::ptr::read_unaligned((fence as *const u64).add(3));
+        let cbu = cb as u64;
+        core::ptr::write_unaligned(cb as *mut u64, head);
+        core::ptr::write_unaligned((cb as *mut u64).add(1), prev);
+        core::ptr::write_unaligned(prev as *mut u64, cbu); // prev->next (head.next = fence+16)
+        core::ptr::write_unaligned((fence as *mut u64).add(3), cbu);
+        core::ptr::write_unaligned((cb as *mut u64).add(2), func);
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_signal(fence: *mut u8) {
+    unsafe { dma_fence_signal_locked(fence); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_fence_default_wait(fence: *const u8, intr: bool, timeout: i64) -> i64 {
+    unsafe { dma_fence_wait_timeout(fence, intr, timeout) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn dma_fence_unwrap_first(fence: *mut u8, cursor: *mut u8) -> u64 {
@@ -3545,6 +3618,14 @@ pub unsafe extern "sysv64" fn drm_dev_register(dev: u64, _flags: u64) -> i32 {
 pub unsafe extern "sysv64" fn drm_dev_unplug(dev: u64) {
     if let Some(i) = drm_find(dev) {
         DRMDEVS.lock()[i].flags |= DRM_FLAG_UNPLUGGED;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn drm_dev_unregister(dev: u64) {
+    if let Some(i) = drm_find(dev) {
+        let mut t = DRMDEVS.lock();
+        t[i].flags &= !DRM_FLAG_REGISTERED;
+        t[i].flags |= DRM_FLAG_UNPLUGGED;
     }
 }
 #[unsafe(no_mangle)]

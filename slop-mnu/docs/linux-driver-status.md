@@ -26,20 +26,18 @@ limits. Slop does NOT claim general `.ko` compatibility.
   reports `NVRM: No NVIDIA GPU found.` and returns clean `-ENODEV`;
   guest exits normally (33). This validates the loader + kernel-API
   compatibility surface, not GPU hardware support.
-- NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): not currently
-  supported or hardware-validated. Current 595.91.07 / 7.0.0-38
-  relocation inventory against Slop's exported names (weak imports
-  excluded; module-to-module exports not counted): nvidia.ko 450 undef /
-  299 missing, nvidia-drm.ko 259 / 136, nvidia-uvm.ko 328 / 241,
-  nvidia-modeset.ko 106 / 53, nvidia-peermem.ko 3 / 0 — hundreds of
-  missing symbols spanning DRM GEM/KMS-atomic,
-  MM/RCU/workqueue, DMA/IOMMU/firmware loader, procfs/sysfs,
-  driver model. No QEMU NVIDIA device exists, so probe/DMA/IRQ/
-  modeset are untestable without VFIO passthrough of real HW. The
-  host RTX 4060 is bound to the host NVIDIA stack; it was not detached
-  or passed through. Slop has no guest IOMMU/VFIO stack.
-  Same verdict for nouveau (needs the same subsystems + GSP
-  firmware loader + real HW).
+- NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): not hardware-
+  validated. Current 595.91.07 / 7.0.0-38 relocation inventory against
+  Slop's kernel exports plus module-to-module `__ksymtab` exports is
+  **0 missing** for nvidia.ko (450 undef), nvidia-modeset.ko (106),
+  nvidia-drm.ko (259), nvidia-uvm.ko (328), and nvidia-peermem.ko (3)
+  (weak imports excluded). The loader resolves `__ksymtab`/`__ksymtab_gpl`
+  exports from previously loaded modules and removes them on unload; it
+  still does not auto-load `depends=` modules or enforce unload refcounts.
+  No QEMU NVIDIA device exists, so real probe/DMA/IRQ/modeset/UVM are
+  untestable without VFIO passthrough of real HW. The host RTX 4060 is
+  bound to the host NVIDIA stack; it was not detached or passed through.
+  Slop has no guest IOMMU/VFIO stack. Same verdict for nouveau.
 - Proprietary NVIDIA GPU support is not present. QEMU virtio-gpu.ko has
   reached probe success, but its GEM/KMS runtime remains incomplete and
   this is not a GPU-acceleration claim. Sound, Wi-Fi and USB function/class
@@ -424,4 +422,48 @@ future virgl-capable environment.
   `tools/check-source.sh` passes.
 - Remaining gaps unchanged: no real NVIDIA hardware/VFIO validation, no
   GPU acceleration claim for virtio-gpu (GEM/KMS runtime stubs remain),
-  no inter-module symbol resolution, no firmware loader.
+  no firmware loader, no full DRM atomic KMS / UVM MMU backend.
+
+
+## NVIDIA companion stack: module-to-module exports + 0-missing (2026-12-16)
+
+- Loader module-to-module exports: after applying relocations, each loaded
+  module's `__ksymtab`/`__ksymtab_gpl` entries (PREL32 kernel_symbol layout)
+  are parsed into a 512-entry registry keyed by owner base. Undefined
+  symbols resolve against kernel exports first, then loaded-module exports;
+  entries are removed on init failure/unload. Data and function exports both
+  work (`prod.ko`/`cons.ko` QEMU pair test verifies function + data values,
+  load order, and clean unload; temporary, not committed).
+- Loader dynamic section tables: `nvidia-modeset.ko` has 1296 ELF section
+  headers (previously refused by the fixed 128-section limit). SHF_ALLOC
+  layout state is now heap-allocated per shnum (bounded 4096); the loader
+  maps all sections correctly (modeset uses 915 pages).
+- Companion inventory with kernel + module exports: nvidia-modeset 106 undef
+  / 0 missing (adds `nvidia_get_rm_ops` from nvidia.ko plus backlight/ACPI-
+  video/freezer/param_ops_bool/uint/`__x86_indirect_thunk_rbp`),
+  nvidia-drm 259 / 0, nvidia-uvm 328 / 0, nvidia-peermem 3 / 0.
+- New `kernel/nvidia_compat.rs` covers nvidia-drm/nvidia-uvm link needs:
+  real bitmap operations (and/andnot/or/clear/set/complement/equal/
+  intersects/subset/shift), `_find_last_bit`, `_find_next_zero_bit`,
+  `__sw_hweight32/64`, generic `sort`, `strrchr`, `vzalloc_noprof`,
+  `krealloc_node_align_noprof`, `memset_io`, `cancel_delayed_work`,
+  `drm_property_blob_get`, cpumask/zero-page/memcg/param-ops data exports.
+  DRM atomic/KMS helpers provide link-compatible minimal behavior; UVM
+  MMU-notifier/migration/GUP/pagemap interfaces return honest errors
+  (`-EOPNOTSUPP`) or no-op for unsupported runtime features. `dma_fence_
+  {add_callback,signal,default_wait}`, `drm_dev_unregister`,
+  `_raw_read_{lock,unlock}`, `mutex_{trylock,is_locked}` added to the
+  existing compat core.
+- Runtime QEMU validation with temporary fake nvidia export module (not
+  committed): real distro `nvidia-modeset.ko` loads rc=0, real
+  `nvidia-drm.ko` loads rc=0 (`[drm] [nvidia-drm] No NVIDIA GPUs found`),
+  both unload cleanly; exit 33. `nvidia-uvm.ko` resolves all symbols,
+  reaches its global init/kthread setup and exits `-ENODEV` in the fake
+  no-RM/no-GPU environment (not a hardware/UVM claim). Regression:
+  unmodified `nvidia.ko` still reaches `No NVIDIA GPU found` + clean
+  `-ENODEV` (exit 33); `virtio-gpu.ko` probe/unload regression PASS;
+  `tools/check-source.sh` PASS.
+- Still no real NVIDIA hardware/VFIO validation, no auto-loading of
+  `depends=`, no module-unload reference counts, no GSP firmware loader,
+  and no full DRM atomic/KMS or UVM MMU/migration implementation. Those
+  remain prerequisites before a real GPU can be initialized.

@@ -42,6 +42,7 @@ pub mod vdso;
 pub mod kheap;
 pub mod module;
 pub mod linux_compat;
+pub mod nvidia_compat;
 pub mod export_align;
 pub mod virtio_transport;
 pub mod irq;
