@@ -398,7 +398,30 @@ fn apply_sgr_param(fb: &mut Fb, p: u8) {
     }
 }
 
-pub fn write_str(s: &str) {
+/* Naked IF guard: the framebuffer writer takes FB (an IrqSpinLock) and may
+   be entered with IF=1 from module init/print paths; run the whole body with
+   interrupts masked so the internal IrqSpinLock save/restore never has to
+   carry caller IF state through compiled code (and console output is
+   atomic with respect to timer/device interrupts). */
+pub fn write_str(s: &str) { unsafe { write_str_asm(s) } }
+#[unsafe(naked)]
+unsafe extern "sysv64" fn write_str_asm(_s: &str) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "cli",
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "call {inner}",
+        "mov rsp, rbx",
+        "pop rbx",
+        "popfq",
+        "ret",
+        inner = sym write_str_inner,
+    )
+}
+#[inline(never)]
+unsafe extern "sysv64" fn write_str_inner(s: &str) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }

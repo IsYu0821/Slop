@@ -157,7 +157,8 @@ fn prime_idle(slot:usize){
  unsafe{
   core::ptr::write((top-8) as *mut u64,idle_resume as usize as u64);
   core::ptr::write_bytes((top-56) as *mut u8,0,48);
-  IDLE_CTX_RSP[slot]=top-56;
+  core::ptr::write((top-64) as *mut u64,0x202);
+  IDLE_CTX_RSP[slot]=top-64;
  }
 }
 #[unsafe(no_mangle)]pub extern "sysv64" fn idle_resume()->!{let c=cpu();idle_loop(c)}
@@ -361,7 +362,7 @@ fn reap_thread_slot(c:usize)->Result<usize,i64>{
    None=>return Err(crate::errno::EAGAIN),
   }
   };
- KERNEL_ENTRIES.lock()[victim]=None;USER_STARTS.lock()[victim]=None;FORK_RESUMES.lock()[victim]=None;
+ KERNEL_ENTRIES.lock()[victim]=None;KERNEL_ARG_ENTRIES.lock()[victim]=None;USER_STARTS.lock()[victim]=None;FORK_RESUMES.lock()[victim]=None;
  let (ut,st,ct,cst)={let mut procs=PROCS.lock();match procs[victim].take(){Some(p)=>(p.utime_ns,p.stime_ns,p.cutime_ns,p.cstime_ns),_=>(0,0,0,0)}};
  {
   let mut procs=PROCS.lock();
@@ -394,18 +395,33 @@ fn publish_spawn(slot:usize,task:Task,child_set_tid:u64){
  RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);
 }
 fn alloc_pid(s:&mut Scheduler)->u32{let pid=s.next_pid;s.next_pid=s.next_pid.wrapping_add(1).max(2);pid}
-fn build_kernel_stack(slot:usize,entry:u64)->u64{let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let mut sp=(top&!15)-8;unsafe{sp-=8;*(sp as*mut u64)=entry;for _ in 0..6{sp-=8;*(sp as*mut u64)=0;}}sp}
+fn build_kernel_stack(slot:usize,entry:u64)->u64{let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let mut sp=(top&!15)-8;unsafe{sp-=8;*(sp as*mut u64)=entry;for _ in 0..6{sp-=8;*(sp as*mut u64)=0;}sp-=8;*(sp as*mut u64)=0x202;}sp}
 pub fn spawn_kernel(entry:fn())->Result<u32,i64>{
  let c=cpu();
  let (ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid)}};
  let (slot,pid)=reserve_slot(c)?;
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  KERNEL_ENTRIES.lock()[slot]=Some(entry);
+ KERNEL_ARG_ENTRIES.lock()[slot]=None;
  let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
   publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }
+pub fn spawn_kernel_arg(entry:unsafe extern "sysv64" fn(u64)->i32,arg:u64)->Result<u32,i64>{
+ let c=cpu();
+ let (ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid)}};
+ let (slot,pid)=reserve_slot(c)?;
+ let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
+ KERNEL_ARG_ENTRIES.lock()[slot]=Some(entry);
+ KERNEL_ARGS[slot].store(arg,Ordering::Relaxed);
+ KERNEL_ENTRIES.lock()[slot]=None;
+ let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
+ publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
+ poke_idle(c);Ok(pid)
+}
 static KERNEL_ENTRIES:IrqSpinLock<[Option<fn()>;MAX_TASKS]>=IrqSpinLock::new([None;MAX_TASKS]);
+static KERNEL_ARG_ENTRIES:IrqSpinLock<[Option<unsafe extern "sysv64" fn(u64)->i32>;MAX_TASKS]>=IrqSpinLock::new([None;MAX_TASKS]);
+static KERNEL_ARGS:[AtomicU64;MAX_TASKS]=[const{AtomicU64::new(0)};MAX_TASKS];
 static USER_STARTS:IrqSpinLock<[Option<crate::exec_runtime::Loaded>;MAX_TASKS]>=IrqSpinLock::new([None;MAX_TASKS]);
 static FORK_RESUMES:IrqSpinLock<[Option<crate::arch::x86_64::syscall::UserFrame>;MAX_TASKS]>=IrqSpinLock::new([const{None};MAX_TASKS]);
 pub fn spawn_user(loaded:crate::exec_runtime::Loaded)->Result<u32,i64>{
@@ -487,13 +503,18 @@ extern "sysv64" fn kernel_thread_trampoline()->!{
  let c=cpu();let slot=SCHED.lock().cpu_current[c];
  crate::println!("smp: cpu{} kthread-tramp slot={}",c,slot);
  let entry_opt=KERNEL_ENTRIES.lock()[slot].take();
- let entry=match entry_opt{Some(f)=>f,None=>{
-  let (pid,state,owner)= {let s=SCHED.lock();(s.tasks[slot].pid,s.tasks[slot].state as u8,TASK_OWNER[slot].load(Ordering::Relaxed))};
-  crate::println!("smp: DOUBLE-KTHREAD cpu={} slot={} pid={} state={} owner={:#x} cur0={} cur1={}",
-   c,slot,pid,state,owner,SCHED.lock().cpu_current[0],SCHED.lock().cpu_current[1]);
-  crate::arch::halt();
- }};
- unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}entry();finish_current(0)}
+ if let Some(f)=entry_opt {
+  unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));}f();finish_current(0)
+ }
+ let arg_opt=KERNEL_ARG_ENTRIES.lock()[slot].take();
+ if let Some(f)=arg_opt {
+  let arg=KERNEL_ARGS[slot].load(Ordering::Relaxed);
+  unsafe{core::arch::asm!("sti",options(nomem,nostack,preserves_flags));let _=f(arg);}unsafe{finish_current(0)}
+ }
+ let (pid,state,owner)= {let s=SCHED.lock();(s.tasks[slot].pid,s.tasks[slot].state as u8,TASK_OWNER[slot].load(Ordering::Relaxed))};
+ crate::println!("smp: DOUBLE-KTHREAD cpu={} slot={} pid={} state={} owner={:#x} cur0={} cur1={}",
+  c,slot,pid,state,owner,SCHED.lock().cpu_current[0],SCHED.lock().cpu_current[1]);
+ crate::arch::halt()}
 pub fn yield_now(){crate::console::write_bytes(b"YLD\n");schedule(false);crate::console::write_bytes(b"YLD2\n");}
 /* Soft-lockup detector. A CPU that keeps running kernel code without a
    syscall entry or a reschedule for SOFTLOCKUP_TICKS timer ticks is wedged
@@ -631,6 +652,13 @@ pub fn wake_pid_status(pid:u32)->u8{
   result
 }
 pub fn wake_pid(pid:u32)->bool{wake_pid_status(pid)!=0}
+pub fn pid_is_zombie(pid:u32)->bool{
+ let s=SCHED.lock();
+ match s.tasks.iter().find(|t|t.pid==pid&&t.state!=State::Unused){
+  Some(t)=>t.state==State::Zombie,
+  None=>true,
+ }
+}
 /* Diagnostic view of one task: (state code, wake_pending, sleeping deadline).
    state codes: 0 unused, 1 running, 2 runnable, 3 sleeping, 4 stopped, 5 zombie. */
 pub fn task_debug(pid:u32)->(u8,bool,u64){

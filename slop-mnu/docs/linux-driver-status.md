@@ -21,10 +21,11 @@ limits. Slop does NOT claim general `.ko` compatibility.
 - Arbitrary third-party `.ko` (out-of-tree, proprietary, version-skewed):
   load is attempted only if vermagic/symbols match the Slop profile;
   otherwise clean refusal (no fake success). Demonstrated: 21 MB
-  distro nvidia.ko now passes the staging/large-section-loader path in a
-  no-NVIDIA-device QEMU guest, then finit returns clean `ENOEXEC` on the
-  first missing export (`__tracepoint_sched_set_state_tp`); guest exits
-  normally. This validates bounded input handling, not driver support.
+  distro nvidia.ko (595.91.07 / 7.0.0-38) resolves all 450 undefined
+  symbols in a no-NVIDIA-device QEMU guest, runs full nvlink/RM init,
+  reports `NVRM: No NVIDIA GPU found.` and returns clean `-ENODEV`;
+  guest exits normally (33). This validates the loader + kernel-API
+  compatibility surface, not GPU hardware support.
 - NVIDIA GPUs (proprietary nvidia.ko stack and nouveau): not currently
   supported or hardware-validated. Current 595.91.07 / 7.0.0-38
   relocation inventory against Slop's exported names (weak imports
@@ -383,3 +384,44 @@ future virgl-capable environment.
 - -19 persists despite VIRGL/BLOB forcing, KMS stubs never called,
   drm_dev_register never called, no alloc failures. Likely correct
   refusal for headless no-3D QEMU (needs verification with virgl).
+
+
+## NVIDIA 0-missing + virtio-gpu full probe/unload (2026-12-16)
+
+- `nvidia.ko` (595.91.07, 7.0.0-38): all 450 undefined symbols resolve
+  (0 missing). QEMU no-GPU guest runs real nvlink/RM init through
+  `rm_init_rm()`, logs `NVRM: No NVIDIA GPU found.`, fails init with
+  `-ENODEV`, and `delete_module` returns cleanly (guest exit 33; no
+  #PF/#GP). Implemented for this: real workqueue/hrtimer/timer_list
+  callbacks from the BSP timer tick, completion/semaphore/kthread
+  primitives, char/cdev/class/device + procfs cookies, PCI config/caps/
+  save-restore, PM/clk/devfreq/OPP/ICC/ACPI/GPIO stubs with honest
+  errors, crypto/ECC/MPI honest `-ENOSYS`, firmware `-ENOENT`, fake
+  current/kernel task structs, GS `numa_node`/`const_current_task`,
+  `pv_ops` MSR/IRQ/CPUID hooks, and `__GFP_ZERO` honoring. (%s printf
+  varargs remain register-only as documented.)
+- Data-symbol classification fixed for module exports: Linux 7.0's
+  `__num_possible_cpus` and `random_kmalloc_seed` are variables, not
+  functions; exporting trampoline code bytes for them made RM read a
+  bogus huge allocation size. Both are now real data-address exports
+  (verified against host `/proc/kallsyms` + `System.map-7.0.0-38`).
+- Export-entry stack alignment is now systematic: all 617 non-naked
+  exported functions go through generated `kernel/export_align.rs`
+  SysV trampolines (16-byte-aligning RSP before entering Rust; stack
+  args copied for the >6-arg cases), avoiding `movaps` #GP when
+  distro modules (built with kernel stack alignment) call SSE-spilling
+  compat functions. Naked/aligned wrappers stay direct.
+- Fixed a latent scheduler context-switch bug exposed by long module
+  waits: `switch_context`/`switch_context_nosave` now save/restore
+  RFLAGS (`pushfq`/`popfq`) per task (`build_kernel_stack`/`prime_idle`
+  seed IF=1 frames). Previously a waiting task in `sti; hlt; cli`
+  yielded with IF=0 and leaked cleared interrupts into the next task,
+  wedging `schedule_timeout` polling loops.
+- QEMU `virtio-gpu-pci` regression re-verified end-to-end after these
+  changes: `/tmp/opencode/ko-harness.sh vgpu 70` → `VGPU_SHIM_OK`,
+  `virtio: probe dev=16 OK`, `vgpu-check: finit virtio_gpu rc=0`,
+  `VGPU_LOADED`, `VGPU_UNLOADED`, delete both modules rc=0, exit 33.
+  `tools/check-source.sh` passes.
+- Remaining gaps unchanged: no real NVIDIA hardware/VFIO validation, no
+  GPU acceleration claim for virtio-gpu (GEM/KMS runtime stubs remain),
+  no inter-module symbol resolution, no firmware loader.

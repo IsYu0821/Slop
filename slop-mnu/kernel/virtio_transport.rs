@@ -67,8 +67,8 @@ const NO_VRTDEV: VrtDev = VrtDev {
     notify_mult: 0, isr_va: 0, device_va: 0, vdev: 0, offered: 0,
     driver: 0, pdev: 0, irq_vec: 0, probed: false,
 };
-static VRTDEVS: crate::sync::SpinLock<[VrtDev; MAX_VRTDEVS]> =
-    crate::sync::SpinLock::new([NO_VRTDEV; MAX_VRTDEVS]);
+static VRTDEVS: crate::sync::IrqSpinLock<[VrtDev; MAX_VRTDEVS]> =
+    crate::sync::IrqSpinLock::new([NO_VRTDEV; MAX_VRTDEVS]);
 
 #[derive(Clone, Copy)]
 struct Vq {
@@ -98,8 +98,8 @@ const NO_VQ: Vq = Vq {
     region_size: 0, free_head: 0, nfree: 0, last_used: 0, cb: 0,
     notify: 0, cb_enabled: true, tokens: [0; MAX_QSIZE],
 };
-static VQS: crate::sync::SpinLock<[Vq; MAX_VQS]> =
-    crate::sync::SpinLock::new([NO_VQ; MAX_VQS]);
+static VQS: crate::sync::IrqSpinLock<[Vq; MAX_VQS]> =
+    crate::sync::IrqSpinLock::new([NO_VQ; MAX_VQS]);
 // DIAG-TMP: vgdev base stash (for post-find_vqs dump to diagnose fetch fault).
 pub static mut VGDEV_DBG: u64 = 0;
 

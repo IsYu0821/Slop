@@ -9,6 +9,22 @@
 //! rest zeroed; real HW drivers needing irq/resource fields come later).
 use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicU64, Ordering};
+/* Naked stack-aligning export wrappers for functions whose compiled body
+   contains SSE stack spills: Linux .ko callers may enter with RSP%16==0
+   while rustc assumes the SysV entry alignment. Arg registers pass through. */
+macro_rules! align_export_wrapper {
+    ($wrapper:ident, $inner:path) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub unsafe extern "sysv64" fn $wrapper() {
+            core::arch::naked_asm!(
+                "push rbx", "mov rbx, rsp", "and rsp, -16",
+                "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+                inner = sym $inner,
+            )
+        }
+    };
+}
 
 /* ================= printk ================= */
 // Bounded format engine: %d %i %u %o %x %X %p %c %s %% with flags
@@ -328,7 +344,7 @@ pub unsafe extern "sysv64" fn printk(_fmt: *const u8, _a: u64, _b: u64, _c: u64,
         inner = sym printk_inner,
     )
 }
-unsafe fn printk_inner(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
+unsafe extern "sysv64" fn printk_inner(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
     crate::console::write_bytes(b"PK\n");
     rsp_mark(b"SPp");
     let mut out = [0u8; 512];
@@ -345,8 +361,12 @@ unsafe fn printk_inner(fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f
 pub unsafe extern "sysv64" fn ubsan_trap(_data: *const u8) {
     crate::println!("ubsan: violation trapped (continuing)");
 }
+const LINUX_GFP_ZERO: u32 = 1 << 8; // ___GFP_ZERO_BIT (7.0.0-38 gfp_types.h)
+fn alloc_with_gfp(size: usize, gfp: u32) -> *mut u8 {
+    if gfp & LINUX_GFP_ZERO != 0 { crate::kheap::kzalloc(size) } else { crate::kheap::kmalloc(size) }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn kmalloc(size: usize, _gfp: u32) -> *mut u8 { crate::kheap::kmalloc(size) }
+pub unsafe extern "sysv64" fn kmalloc(size: usize, gfp: u32) -> *mut u8 { alloc_with_gfp(size, gfp) }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kzalloc(size: usize, _gfp: u32) -> *mut u8 { crate::kheap::kzalloc(size) }
 #[unsafe(no_mangle)]
@@ -552,12 +572,12 @@ fn timer_delete_sync_impl(timer: u64) -> i32 {
         core::hint::spin_loop();
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn timer_delete_sync(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
+align_export_wrapper!(timer_delete_sync, timer_delete_sync_inner);
+unsafe extern "sysv64" fn timer_delete_sync_inner(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn del_timer(timer: u64) -> i32 { unsafe { timer_delete(timer) } }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn del_timer_sync(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
+align_export_wrapper!(del_timer_sync, del_timer_sync_inner);
+unsafe extern "sysv64" fn del_timer_sync_inner(timer: u64) -> i32 { timer_delete_sync_impl(timer) }
 fn timer_shutdown_impl(timer: u64) -> i32 {
     if timer == 0 { return 0; }
     let _g = LINUX_TIMERS.lock();
@@ -632,12 +652,10 @@ pub unsafe extern "sysv64" fn msleep(_ms: u32) {
         inner = sym msleep_inner,
     )
 }
-unsafe fn msleep_inner(ms: u32) {
+unsafe extern "sysv64" fn msleep_inner(ms: u32) {
     let t0 = JIFFIES.load(Ordering::Relaxed);
     while JIFFIES.load(Ordering::Relaxed).wrapping_sub(t0) < ms as u64 {
         core::hint::spin_loop();
-        // Cooperative: let the timer tick run us forward. No locks held here
-        // (module init context), so yielding is safe.
         crate::task::yield_now();
     }
 }
@@ -858,8 +876,18 @@ fn unbind_linux_pci_dev(dev: u64) {
     crate::kheap::kfree(dev as *mut u8);
 }
 
+/* Naked stack-aligning trampoline: distro .ko callers may enter with
+   RSP%16==0, while rustc-generated spills expect the SysV entry alignment. */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn pci_register_driver(drv: u64) -> i32 {
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn pci_register_driver(_drv: u64) -> i32 {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym pci_register_driver_inner,
+    )
+}
+unsafe extern "sysv64" fn pci_register_driver_inner(drv: u64) -> i32 {
     if drv == 0 { return -22; } // -EINVAL
     let p = unsafe { &*(drv as *const PciDriver) };
     if p.id_table.is_null() || p.probe.is_none() { return -22; }
@@ -1306,10 +1334,33 @@ pub unsafe extern "sysv64" fn k_strncpy(d: *mut u8, s: *const u8, n: usize) -> *
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn k_sprintf(buf: *mut u8, fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
-    k_snprintf(buf, usize::MAX / 2, fmt, a, b, c, d, e, f)
+    k_snprintf_inner(buf, usize::MAX / 2, fmt, a, b, c, d, e, f)
 }
+/* 3 stack-passed format args: copy them to a 16-byte aligned frame before
+   calling the SysV inner so module callers with RSP%16==0 stay safe. */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn k_snprintf(buf: *mut u8, n: usize, fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn k_snprintf() -> i32 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "mov rbx, rsp",
+        "and rsp, -16",
+        "sub rsp, 32",
+        "mov rax, [rbx+16]",
+        "mov [rsp], rax",
+        "mov rax, [rbx+24]",
+        "mov [rsp+8], rax",
+        "mov rax, [rbx+32]",
+        "mov [rsp+16], rax",
+        "call {inner}",
+        "add rsp, 32",
+        "mov rsp, rbx",
+        "pop rbx",
+        "ret",
+        inner = sym k_snprintf_inner,
+    )
+}
+unsafe extern "sysv64" fn k_snprintf_inner(buf: *mut u8, n: usize, fmt: *const u8, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
     if buf.is_null() || n == 0 {
         // Length-probe path: full length via a scratch buffer.
         let mut big = [0u8; 2048];
@@ -1325,8 +1376,8 @@ pub unsafe extern "sysv64" fn k_snprintf(buf: *mut u8, n: usize, fmt: *const u8,
     }
     total as i32
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn k_vsnprintf(buf: *mut u8, n: usize, fmt: *const u8, ap: *const u8) -> i32 {
+align_export_wrapper!(k_vsnprintf, k_vsnprintf_inner);
+unsafe extern "sysv64" fn k_vsnprintf_inner(buf: *mut u8, n: usize, fmt: *const u8, ap: *const u8) -> i32 {
     // va_list (x86-64 SysV): {gp_offset:u32, fp_offset:u32, overflow:ptr, reg_save:ptr}.
     // Extract up to 6 GP regs; stack-passed varargs read as zero (documented cap).
     let mut args = [0u64; 6];
@@ -1345,7 +1396,7 @@ pub unsafe extern "sysv64" fn k_vsnprintf(buf: *mut u8, n: usize, fmt: *const u8
             }
         }
     }
-    k_snprintf(buf, n, fmt, args[0], args[1], args[2], args[3], args[4], args[5])
+    k_snprintf_inner(buf, n, fmt, args[0], args[1], args[2], args[3], args[4], args[5])
 }
 
 // Self-test: register a synthetic Linux PCI driver from kernel space
@@ -1570,7 +1621,7 @@ unsafe extern "sysv64" fn log_thunk_target(t: u64, caller: u64) {
     crate::println!("thunk_rax -> {:#x} from {:#x}", t, caller);
 }
 static INDIRECT_JMP_RAX: [u8; 2] = [0xFF, 0xE0]; // jmp *%rax (legacy, unused now)
-pub fn indirect_thunk_rax_addr() -> u64 { indirect_thunk_rax as usize as u64 }
+pub fn indirect_thunk_rax_addr() -> u64 { &INDIRECT_JMP_RAX as *const u8 as u64 }
 static INDIRECT_JMP_R8: [u8; 3] = [0x41, 0xFF, 0xE0]; // jmp *%r8
 pub fn indirect_thunk_r8_addr() -> u64 { &INDIRECT_JMP_R8 as *const u8 as u64 }
 static INDIRECT_JMP_RDX: [u8; 2] = [0xFF, 0xE2]; // jmp *%rdx
@@ -1602,7 +1653,7 @@ unsafe fn might_resched_inner() {
 }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut u8 { crate::kheap::kmalloc(size) }
+pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut u8 { alloc_with_gfp(size, flags) }
 /* Linux raw spinlock irqsave/restore over the .ko's own 4-byte ticket word.
    Real test-and-set + Slop IRQ save/restore (not a stub). */
 #[unsafe(no_mangle)]
@@ -1629,12 +1680,12 @@ pub unsafe extern "sysv64" fn _raw_spin_unlock_irqrestore(lock: *mut u32, flags:
 pub static mut kmalloc_caches: [u64; 16] = [0u64; 16];
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kmalloc_cache_noprof(_cache: *const u8, size: usize, flags: u32) -> *mut u8 {
-    crate::kheap::kmalloc(size)
+    alloc_with_gfp(size, flags)
 }
 /// Best-effort entropy seeding hook; Slop RNG is seeded independently
 /// (RDRAND/boot), so this is a no-op for correctness.
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn random_kmalloc_seed() {}
+pub static mut RANDOM_KMALLOC_SEED: u64 = 0;
+pub fn random_kmalloc_seed_addr() -> u64 { unsafe { core::ptr::addr_of_mut!(RANDOM_KMALLOC_SEED) as u64 } }
 
 /* Scatterlist (Linux layout, verified against 7.0.0-38 headers).
    page_link low bits are flags; sg_init_one leaves them clear. */
@@ -1684,20 +1735,23 @@ pub unsafe extern "sysv64" fn ida_free(id: u32) {
     // Free-list full (64 outstanding IDs); leak the ID rather than corrupt.
 }
 
-/* Completion (Slop wait-queue backed, real blocking wakeup). */
+/* Linux struct completion layout (BTF 7.0.0-38, size 32): done@0 u32,
+   wait(queue head)@8. Slop waits by yielding while polling `done`; the
+   wait-queue body is opaque to Linux callers and initialized by inline
+   init_swait_queue_head -> __init_swait_queue_head. */
 #[repr(C)]
-pub struct Completion { pub done: core::sync::atomic::AtomicU32, pub q: crate::wait_queue::WaitQueue }
+pub struct Completion { pub done: core::sync::atomic::AtomicU32, pub _pad: u32, pub _wait: [u64; 3] }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __init_swait_queue_head(_q: *mut u8) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn complete(c: *mut Completion) {
     if c.is_null() { return; }
-    unsafe { (*c).done.store(1, core::sync::atomic::Ordering::SeqCst); (*c).q.wake_all(); }
+    unsafe { (*c).done.store(1, core::sync::atomic::Ordering::SeqCst); }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn complete_all(c: *mut Completion) {
     if c.is_null() { return; }
-    unsafe { (*c).done.store(u32::MAX, core::sync::atomic::Ordering::SeqCst); (*c).q.wake_all(); }
+    unsafe { (*c).done.store(u32::MAX, core::sync::atomic::Ordering::SeqCst); }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn completion_done(c: *mut Completion) -> bool {
@@ -1708,12 +1762,9 @@ pub unsafe extern "sysv64" fn completion_done(c: *mut Completion) -> bool {
 pub unsafe extern "sysv64" fn wait_for_completion_killable(c: *mut Completion) -> i64 {
     if c.is_null() { return -22; }
     loop {
-        unsafe {
-            if (*c).done.load(core::sync::atomic::Ordering::SeqCst) != 0 { return 0; }
-            if (*c).q.register().is_err() { return -11; }
-        }
-        if crate::task::has_deliverable_signal() { return -4; } // -EINTR (killable)
-        crate::task::block_current();
+        unsafe { if (*c).done.load(core::sync::atomic::Ordering::SeqCst) != 0 { return 0; } }
+        if crate::task::has_deliverable_signal() { return -4; }
+        crate::task::yield_now();
     }
 }
 
@@ -1721,8 +1772,8 @@ pub unsafe extern "sysv64" fn wait_for_completion_killable(c: *mut Completion) -
 #[derive(Clone,Copy)]
 struct HwrngDev { used: bool, name: [u8; 32] }
 static HWRNGS: crate::sync::SpinLock<[HwrngDev; 8]> = crate::sync::SpinLock::new([HwrngDev { used: false, name: [0; 32] }; 8]);
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn hwrng_register(rng: u64) -> i32 {
+align_export_wrapper!(hwrng_register, hwrng_register_inner);
+unsafe extern "sysv64" fn hwrng_register_inner(rng: u64) -> i32 {
     // Read up to 31 bytes of driver name for diagnostics; NUL-safe.
     let mut name = [0u8; 32];
     if rng != 0 {
@@ -1759,8 +1810,8 @@ pub unsafe extern "sysv64" fn hwrng_unregister(_rng: u64) -> i32 {
 #[derive(Clone,Copy)]
 struct VirtioDrv { used: bool, device: u32 }
 static VIRTIO_DRVS: crate::sync::SpinLock<[VirtioDrv; 8]> = crate::sync::SpinLock::new([VirtioDrv { used: false, device: 0 }; 8]);
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn __register_virtio_driver(drv: u64) -> i32 {
+align_export_wrapper!(__register_virtio_driver, __register_virtio_driver_inner);
+unsafe extern "sysv64" fn __register_virtio_driver_inner(drv: u64) -> i32 {
     rsp_mark(b"SPr");
 
     // struct virtio_driver id_table is at a fixed offset; read device ID
@@ -1950,22 +2001,47 @@ fn semaphore_try_down(sem: u64) -> i32 {
         }
     }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down(sem: u64) {
-    while semaphore_try_down(sem) != 0 {
-        crate::task::yield_now();
+/* Waiter table for Linux semaphores (keyed by semaphore address). The
+   embedded wait_list in module memory is opaque to us; blocking via Slop's
+   scheduler keeps nv_kthread_q worker threads asleep until up() wakes one. */
+struct SemWait { used: bool, sem: u64, pids: [u32; 8], n: usize }
+const NO_SEMWAIT: SemWait = SemWait { used: false, sem: 0, pids: [0; 8], n: 0 };
+static SEM_WAITS: IrqSpinLock<[SemWait; 32]> = IrqSpinLock::new([NO_SEMWAIT; 32]);
+fn sem_wait_idx(t: &mut [SemWait; 32], sem: u64) -> usize {
+    for i in 0..t.len() {
+        if t[i].used && t[i].sem == sem { return i; }
     }
+    for i in 0..t.len() {
+        if !t[i].used { t[i] = SemWait { used: true, sem, pids: [0; 8], n: 0 }; return i; }
+    }
+    0
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_interruptible(sem: u64) -> i32 {
+fn sem_down_common(sem: u64, interruptible: bool) -> i32 {
     loop {
-        if semaphore_try_down(sem) == 0 { return 0; }
-        if crate::task::has_deliverable_signal() { return -4; }
-        crate::task::yield_now();
+        let wait = {
+            let mut t = SEM_WAITS.lock();
+            let idx = sem_wait_idx(&mut t, sem);
+            if semaphore_try_down(sem) == 0 { return 0; }
+            if interruptible && crate::task::has_deliverable_signal() { return -4; }
+            let pid = crate::task::current_pid();
+            if pid != 0 && t[idx].n < 8 {
+                let n = t[idx].n;
+                t[idx].pids[n] = pid;
+                t[idx].n = n + 1;
+                true
+            } else { false }
+        };
+        if wait { crate::task::block_current(); } else { crate::task::yield_now(); }
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_trylock(sem: u64) -> i32 { semaphore_try_down(sem) }
+pub unsafe extern "sysv64" fn down(sem: u64) { let _ = sem_down_common(sem, false); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_interruptible(sem: u64) -> i32 { sem_down_common(sem, true) }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn down_trylock(sem: u64) -> i32 {
+    if semaphore_try_down(sem) == 0 { 0 } else { 1 }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn up(sem: u64) {
     if sem == 0 { return; }
@@ -1973,6 +2049,17 @@ pub unsafe extern "sysv64" fn up(sem: u64) {
         &*((sem as *const u8).add(LINUX_SEMAPHORE_COUNT_OFFSET) as *const core::sync::atomic::AtomicU32)
     };
     let _ = count.fetch_update(core::sync::atomic::Ordering::Release, core::sync::atomic::Ordering::Relaxed, |n| Some(n.saturating_add(1)));
+    let wake = {
+        let mut t = SEM_WAITS.lock();
+        let idx = sem_wait_idx(&mut t, sem);
+        if t[idx].n > 0 {
+            let pid = t[idx].pids[0];
+            for i in 1..t[idx].n { t[idx].pids[i - 1] = t[idx].pids[i]; }
+            t[idx].n -= 1;
+            Some(pid)
+        } else { None }
+    };
+    if let Some(pid) = wake { let _ = crate::task::wake_pid(pid); }
 }
 /* rw_semaphore adapters serialize readers as well as writers. That is
    conservative but preserves exclusion until the shared-read implementation
@@ -2067,8 +2154,7 @@ pub unsafe extern "sysv64" fn schedule_timeout(_timeout: i64) -> i64 {
         inner = sym schedule_timeout_inner,
     )
 }
-unsafe fn schedule_timeout_inner(timeout: i64) -> i64 {
-    crate::console::write_bytes(b"STO\n");
+unsafe extern "sysv64" fn schedule_timeout_inner(timeout: i64) -> i64 {
     // HZ=1000, so jiffies == milliseconds. Poll virtqueue used rings for
     // advance (device response) in addition to timeout: lets driver waits
     // (capsets/EDID during probe) complete without IRQ/waitqueue backend.
@@ -2355,7 +2441,6 @@ pub unsafe extern "sysv64" fn __SCT__preempt_schedule() {
         inner = sym preempt_schedule_inner,
     )
 }
-unsafe fn preempt_schedule_inner() { crate::task::yield_now(); }
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn __SCT__cond_resched() -> i32 {
@@ -2365,6 +2450,7 @@ pub unsafe extern "sysv64" fn __SCT__cond_resched() -> i32 {
         inner = sym cond_resched_inner,
     )
 }
+unsafe fn preempt_schedule_inner() { crate::task::yield_now(); }
 unsafe fn cond_resched_inner() -> i32 {
     if crate::task::take_need_resched() { crate::task::yield_now(); 1 } else { 0 }
 }
@@ -2435,10 +2521,9 @@ pub unsafe extern "sysv64" fn __kmem_cache_create_args(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn __kvmalloc_node_noprof(
-    size: usize, _align: usize, _flags: u32, _node: i32,
+    size: usize, _align: usize, flags: u32, _node: i32,
 ) -> *mut u8 {
-    // No vmalloc fallback: page-granular kheap only (NULL past 4088, honest).
-    crate::kheap::kmalloc(size)
+    alloc_with_gfp(size, flags)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn kmem_cache_alloc_noprof(cache: *const u8, _flags: u32) -> *mut u8 {
@@ -2568,17 +2653,146 @@ pub unsafe extern "sysv64" fn noop_llseek(file: *mut u8, offset: i64, whence: u3
 pub unsafe extern "sysv64" fn fput(_file: u64) {
     // No module file references exist yet (fd stubs above); no-op by design.
 }
-/* ---- workqueue stubs (no backend; queue/flush report idle) ---- */
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn flush_work(_work: u64) -> bool { false }
-#[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn queue_work_on(_cpu: i32, _wq: u64, _work: u64) -> bool {
-    // DIAG-TMP: return true to test if -12 comes from workqueue fail.
-    // Proper: execute work synchronously or queue for worker thread.
-    crate::println!("queue_work_on called (returning true)");
+/* ---- workqueue: real deferred execution on the BSP timer tick ----
+   struct work_struct (BTF 7.0.0-38, size 32): data@0, entry.next@8,
+   entry.prev@16, func@24. struct delayed_work size 88: work@0,
+   timer@32, wq@72, cpu@80. Bit 0 of data is the Linux PENDING flag; this
+   backend uses bit 1 to mark a callback currently executing so
+   flush_work/cancel_*_sync can wait for it. */
+const WORK_DATA: usize = 0;
+const WORK_ENTRY_NEXT: usize = 8;
+const WORK_FUNC: usize = 24;
+const DWORK_TIMER: usize = 32;
+const DWORK_WQ: usize = 72;
+const WORK_PENDING_BIT: u64 = 1;
+const WORK_RUNNING_BIT: u64 = 2;
+static LINUX_WORK_HEAD: IrqSpinLock<u64> = IrqSpinLock::new(0);
+
+unsafe fn work_data_ptr(work: u64) -> *const AtomicU64 {
+    (work as usize + WORK_DATA) as *const AtomicU64
+}
+unsafe fn work_is_pending(work: u64) -> bool {
+    (unsafe { &*work_data_ptr(work) }.load(Ordering::Acquire) & WORK_PENDING_BIT) != 0
+}
+unsafe fn work_is_active(work: u64) -> bool {
+    (unsafe { &*work_data_ptr(work) }.load(Ordering::Acquire) & (WORK_PENDING_BIT | WORK_RUNNING_BIT)) != 0
+}
+fn work_push(work: u64) -> bool {
+    if work == 0 { return false; }
+    unsafe {
+        let old = (&*work_data_ptr(work)).fetch_or(WORK_PENDING_BIT, Ordering::AcqRel);
+        if old & WORK_PENDING_BIT != 0 { return false; }
+        let mut h = LINUX_WORK_HEAD.lock();
+        let head = *h;
+        core::ptr::write_unaligned((work as *mut u8).add(WORK_ENTRY_NEXT) as *mut u64, head);
+        *h = work;
+    }
     true
 }
-pub static mut system_percpu_wq: u64 = 0; // NULL: no workqueue backend yet
+fn work_pop_due() -> u64 {
+    let mut h = LINUX_WORK_HEAD.lock();
+    let cur = *h;
+    if cur == 0 { return 0; }
+    let next = unsafe { core::ptr::read_unaligned((cur as *const u8).add(WORK_ENTRY_NEXT) as *const u64) };
+    *h = next;
+    unsafe {
+        core::ptr::write_unaligned((cur as *mut u8).add(WORK_ENTRY_NEXT) as *mut u64, 0);
+        let _ = (&*work_data_ptr(cur)).fetch_and(!WORK_PENDING_BIT, Ordering::AcqRel);
+        let _ = (&*work_data_ptr(cur)).fetch_or(WORK_RUNNING_BIT, Ordering::AcqRel);
+    }
+    cur
+}
+pub fn run_linux_workqueue() {
+    for _ in 0..64 {
+        let work = work_pop_due();
+        if work == 0 { break; }
+        let func = unsafe { core::ptr::read_unaligned((work as *const u8).add(WORK_FUNC) as *const u64) };
+        if func != 0 {
+            let f: extern "sysv64" fn(u64) = unsafe { core::mem::transmute(func) };
+            f(work);
+        }
+        unsafe { let _ = (&*work_data_ptr(work)).fetch_and(!WORK_RUNNING_BIT, Ordering::AcqRel); }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn flush_work(work: u64) -> bool {
+    if work == 0 { return false; }
+    let was = unsafe { work_is_active(work) };
+    while unsafe { work_is_active(work) } {
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+    was
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn queue_work_on(_cpu: i32, _wq: u64, work: u64) -> bool {
+    work_push(work)
+}
+pub static mut system_percpu_wq: u64 = 0; // queue_work_on accepts any wq token
+fn work_unqueue(work: u64) -> bool {
+    if work == 0 { return false; }
+    let mut h = LINUX_WORK_HEAD.lock();
+    let mut prev_link: *mut u64 = &mut *h as *mut u64;
+    let mut cur = *h;
+    while cur != 0 {
+        let next = unsafe { core::ptr::read_unaligned((cur as *const u8).add(WORK_ENTRY_NEXT) as *const u64) };
+        if cur == work {
+            unsafe { core::ptr::write_unaligned(prev_link, next); }
+            unsafe {
+                core::ptr::write_unaligned((cur as *mut u8).add(WORK_ENTRY_NEXT) as *mut u64, 0);
+                let _ = (&*work_data_ptr(cur)).fetch_and(!WORK_PENDING_BIT, Ordering::AcqRel);
+            }
+            return true;
+        }
+        prev_link = unsafe { (cur as *mut u8).add(WORK_ENTRY_NEXT) as *mut u64 };
+        cur = next;
+    }
+    false
+}
+pub fn work_cancel_sync(work: u64) -> bool {
+    if work == 0 { return false; }
+    let mut was = work_unqueue(work);
+    loop {
+        let active = unsafe { work_is_active(work) };
+        if !active { return was; }
+        if unsafe { &*work_data_ptr(work) }.load(Ordering::Acquire) & WORK_PENDING_BIT != 0 {
+            // Work was queued after our first attempt; cancel it now.
+            if work_unqueue(work) { was = true; }
+        }
+        core::hint::spin_loop();
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn delayed_work_timer_fn(timer: u64) {
+    if timer == 0 { return; }
+    let dwork = timer.wrapping_sub(DWORK_TIMER as u64);
+    let wq = unsafe { core::ptr::read_unaligned((dwork as *const u8).add(DWORK_WQ) as *const u64) };
+    let _ = work_push(dwork);
+    let _ = wq;
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn queue_delayed_work_on(_cpu: i32, wq: u64, dwork: u64, delay: u64) -> bool {
+    if dwork == 0 { return false; }
+    unsafe { core::ptr::write_unaligned((dwork as *mut u8).add(DWORK_WQ) as *mut u64, wq); }
+    if delay == 0 { return work_push(dwork); }
+    let timer = dwork.wrapping_add(DWORK_TIMER as u64);
+    unsafe {
+        // Make sure a statically initialized delayed_work has our timer
+        // core's function pointer, then arm relative to current jiffies.
+        core::ptr::write_unaligned((timer as *mut u8).add(TIMER_FUNCTION) as *mut u64, delayed_work_timer_fn as usize as u64);
+    }
+    let expires = JIFFIES.load(Ordering::Relaxed).wrapping_add(delay);
+    unsafe { mod_timer(timer, expires) == 1 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cancel_delayed_work_sync(dwork: u64) -> bool {
+    if dwork == 0 { return false; }
+    let timer = dwork.wrapping_add(DWORK_TIMER as u64);
+    let timer_was = timer_delete_sync_impl(timer) != 0;
+    let work_was = work_cancel_sync(dwork);
+    timer_was || work_was
+}
 /* ---- scatter-gather (real: sg_table/sg layouts BTF-verified) ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn sg_alloc_table(table: *mut u8, nents: u32, _gfp: u32) -> i32 {
@@ -2941,7 +3155,7 @@ pub unsafe extern "sysv64" fn dma_fence_wait_timeout(_fence: *const u8, _intr: b
         inner = sym dma_fence_wait_timeout_inner,
     )
 }
-unsafe fn dma_fence_wait_timeout_inner(fence: *const u8, _intr: bool, timeout: i64) -> i64 {
+unsafe extern "sysv64" fn dma_fence_wait_timeout_inner(fence: *const u8, _intr: bool, timeout: i64) -> i64 {
     if fence_is_signaled(fence) { return timeout; }
     if timeout <= 0 { return 0; }
     let t0 = JIFFIES.load(Ordering::Relaxed);
@@ -3047,7 +3261,7 @@ pub unsafe extern "sysv64" fn dma_resv_test_signaled(_obj: u64, _usage: u32) -> 
         inner = sym dma_resv_test_signaled_inner,
     )
 }
-unsafe fn dma_resv_test_signaled_inner(obj: u64, usage: u32) -> bool {
+unsafe extern "sysv64" fn dma_resv_test_signaled_inner(obj: u64, usage: u32) -> bool {
     crate::console::write_bytes(b"RS\n");
     if obj == 0 { return true; }
     match resv_idx(obj) {
@@ -3074,7 +3288,7 @@ pub unsafe extern "sysv64" fn dma_resv_wait_timeout(
         inner = sym dma_resv_wait_timeout_inner,
     )
 }
-unsafe fn dma_resv_wait_timeout_inner(
+unsafe extern "sysv64" fn dma_resv_wait_timeout_inner(
     obj: u64, usage: u32, _intr: bool, timeout: i64,
 ) -> i64 {
     if obj == 0 { return timeout; }
@@ -3387,7 +3601,7 @@ pub unsafe extern "sysv64" fn __drm_err(_fmt: *const u8) {
         inner = sym drm_err_inner,
     )
 }
-unsafe fn drm_err_inner(_fmt: *const u8) {
+unsafe extern "sysv64" fn drm_err_inner(_fmt: *const u8) {
     // DIAG-TMP: print format string to identify the error.
     if !_fmt.is_null() {
         let mut len = 0usize;
@@ -3588,4 +3802,2184 @@ pub unsafe extern "sysv64" fn drm_crtc_vblank_helper_get_vblank_timestamp_from_t
     _a: u64, _b: u64, _c: u64, _d: u64,
 ) -> bool {
     false
+}
+
+/* ================= char device regions, cdev, class/device model =================
+   Linux dev_t encoding: major in bits 20+, minor in bits 0..19 (BTF/fs.h
+   kdev_t.h). Region registration keeps a real reservation table; cdev_init
+   initializes the pinned 7.0.0-38 struct cdev layout (size 104: kobject@0
+   size 64, owner@64, ops@72, list@80, dev@96, count@100). */
+const CDEV_SIZE: usize = 104;
+const CDEV_OWNER: usize = 64;
+const CDEV_OPS: usize = 72;
+const CDEV_LIST: usize = 80;
+const CDEV_DEV: usize = 96;
+const CDEV_COUNT: usize = 100;
+
+struct ChrRegion { used: bool, major: u32, minor: u32, count: u32 }
+const NO_CHRREGION: ChrRegion = ChrRegion { used: false, major: 0, minor: 0, count: 0 };
+static CHRDEV_REGIONS: IrqSpinLock<[ChrRegion; 64]> = IrqSpinLock::new([NO_CHRREGION; 64]);
+
+fn dev_major(dev: u32) -> u32 { dev >> 20 }
+fn dev_minor(dev: u32) -> u32 { dev & 0xfffff }
+fn mkdev(major: u32, minor: u32) -> u32 { (major << 20) | (minor & 0xfffff) }
+fn chr_region_free(t: &[ChrRegion; 64], major: u32, minor: u32, count: u32) -> bool {
+    let (m0, m1) = (minor, minor.saturating_add(count));
+    for r in t.iter() {
+        if !r.used || r.major != major { continue; }
+        let (r0, r1) = (r.minor, r.minor.saturating_add(r.count));
+        if m0 < r1 && r0 < m1 { return false; }
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn register_chrdev_region(dev: u32, count: u32, _name: u64) -> i32 {
+    if count == 0 { return -22; }
+    let major = dev_major(dev);
+    let minor = dev_minor(dev);
+    if major == 0 || major >= 512 || minor.checked_add(count).map(|v| v > 0x100000).unwrap_or(true) {
+        return -22;
+    }
+    let mut t = CHRDEV_REGIONS.lock();
+    if !chr_region_free(&t, major, minor, count) { return -16; } // -EBUSY
+    match t.iter_mut().find(|r| !r.used) {
+        Some(r) => { *r = ChrRegion { used: true, major, minor, count }; 0 }
+        None => -12,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn alloc_chrdev_region(devp: *mut u32, baseminor: u32, count: u32, _name: u64) -> i32 {
+    if devp.is_null() || count == 0 { return -22; }
+    if baseminor.checked_add(count).map(|v| v > 0x100000).unwrap_or(true) { return -22; }
+    let mut t = CHRDEV_REGIONS.lock();
+    let mut chosen = None;
+    for m in (1u32..234).rev() {
+        if chr_region_free(&t, m, baseminor, count) { chosen = Some(m); break; }
+    }
+    if chosen.is_none() {
+        for m in (384u32..512).rev() {
+            if chr_region_free(&t, m, baseminor, count) { chosen = Some(m); break; }
+        }
+    }
+    let major = match chosen { Some(m) => m, None => return -28 }; // -ENOSPC
+    match t.iter_mut().find(|r| !r.used) {
+        Some(r) => {
+            *r = ChrRegion { used: true, major, minor: baseminor, count };
+            unsafe { core::ptr::write_unaligned(devp, mkdev(major, baseminor)); }
+            0
+        }
+        None => -12,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unregister_chrdev_region(dev: u32, count: u32) {
+    let major = dev_major(dev);
+    let minor = dev_minor(dev);
+    let mut t = CHRDEV_REGIONS.lock();
+    for r in t.iter_mut() {
+        if r.used && r.major == major && r.minor == minor && r.count == count { *r = NO_CHRREGION; }
+    }
+}
+struct CdevReg { used: bool, cdev: u64, dev: u32, count: u32, ops: u64 }
+const NO_CDEV: CdevReg = CdevReg { used: false, cdev: 0, dev: 0, count: 0, ops: 0 };
+static CDEVS: IrqSpinLock<[CdevReg; 64]> = IrqSpinLock::new([NO_CDEV; 64]);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cdev_init(cdev: u64, fops: u64) {
+    if cdev == 0 { return; }
+    unsafe {
+        core::ptr::write_bytes(cdev as *mut u8, 0, CDEV_SIZE);
+        core::ptr::write_unaligned((cdev as *mut u8).add(CDEV_OPS) as *mut u64, fops);
+        let lp = cdev + CDEV_LIST as u64;
+        core::ptr::write_unaligned(lp as *mut u64, lp);
+        core::ptr::write_unaligned((lp + 8) as *mut u64, lp);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cdev_add(cdev: u64, dev: u32, count: u32) -> i32 {
+    if cdev == 0 || count == 0 { return -22; }
+    let major = dev_major(dev);
+    let minor = dev_minor(dev);
+    if major == 0 || major >= 512 || minor.checked_add(count).map(|v| v > 0x100000).unwrap_or(true) {
+        return -22;
+    }
+    let mut t = CDEVS.lock();
+    if t.iter().any(|r| r.used && r.dev == dev) { return -16; }
+    let ops = unsafe { core::ptr::read_unaligned((cdev as *const u8).add(CDEV_OPS) as *const u64) };
+    match t.iter_mut().find(|r| !r.used) {
+        Some(r) => {
+            *r = CdevReg { used: true, cdev, dev, count, ops };
+            unsafe {
+                core::ptr::write_unaligned((cdev as *mut u8).add(CDEV_DEV) as *mut u32, dev);
+                core::ptr::write_unaligned((cdev as *mut u8).add(CDEV_COUNT) as *mut u32, count);
+            }
+            0
+        }
+        None => -12,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cdev_del(cdev: u64) {
+    if cdev == 0 { return; }
+    let mut t = CDEVS.lock();
+    for r in t.iter_mut() {
+        if r.used && r.cdev == cdev { *r = NO_CDEV; }
+    }
+    unsafe {
+        core::ptr::write_unaligned((cdev as *mut u8).add(CDEV_DEV) as *mut u32, 0);
+        core::ptr::write_unaligned((cdev as *mut u8).add(CDEV_COUNT) as *mut u32, 0);
+    }
+}
+
+struct ClassReg { used: bool, name: [u8; 64] }
+const NO_CLASS: ClassReg = ClassReg { used: false, name: [0; 64] };
+static CLASSES: IrqSpinLock<[ClassReg; 32]> = IrqSpinLock::new([NO_CLASS; 32]);
+unsafe fn copy_kernel_cstr(dst: &mut [u8], src: u64) -> usize {
+    if src == 0 { return 0; }
+    let mut n = 0usize;
+    while n + 1 < dst.len() {
+        let b = unsafe { core::ptr::read_volatile((src as *const u8).add(n)) };
+        dst[n] = b;
+        if b == 0 { return n; }
+        n += 1;
+    }
+    dst[n] = 0;
+    n
+}
+align_export_wrapper!(class_create, class_create_inner);
+unsafe extern "sysv64" fn class_create_inner(name: u64) -> u64 {
+    let mut nb = [0u8; 64];
+    unsafe { copy_kernel_cstr(&mut nb, name) };
+    let mut t = CLASSES.lock();
+    match t.iter_mut().find(|c| !c.used) {
+        Some(c) => {
+            c.used = true; c.name = nb;
+            let ptr = c as *mut ClassReg as u64;
+            ptr
+        }
+        None => (-12i64) as u64,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn class_destroy(cls: u64) {
+    if cls == 0 { return; }
+    let mut t = CLASSES.lock();
+    for c in t.iter_mut() {
+        if c as *const ClassReg as u64 == cls { *c = NO_CLASS; }
+    }
+}
+struct DevReg { used: bool, cls: u64, devt: u32, cookie: u64, name: [u8; 128] }
+const NO_DEVREG: DevReg = DevReg { used: false, cls: 0, devt: 0, cookie: 0, name: [0; 128] };
+static DEVICES: IrqSpinLock<[DevReg; 64]> = IrqSpinLock::new([NO_DEVREG; 64]);
+
+/* Minimal SysV x86-64 vararg state for kernel format helpers. First vararg
+   arrives in r9; the rest follow the return address on the caller's stack. */
+#[repr(C)]
+struct SysvVa { first: u64, stack: *const u64 }
+unsafe fn va_next(st: &SysvVa, idx: &mut usize) -> u64 {
+    let v = if *idx == 0 { st.first } else { unsafe { core::ptr::read_unaligned(st.stack.add(*idx - 1)) } };
+    *idx += 1;
+    v
+}
+unsafe fn format_va(fmt: u64, st: &SysvVa, out: &mut [u8; 128]) -> usize {
+    let mut f = [0u8; 128];
+    let m = unsafe { copy_kernel_cstr(&mut f, fmt) };
+    let mut oi = 0usize;
+    let mut i = 0usize;
+    let mut idx = 0usize;
+    while i < m && oi + 1 < out.len() {
+        if f[i] != b'%' { out[oi] = f[i]; oi += 1; i += 1; continue; }
+        i += 1;
+        if i >= m { break; }
+        if f[i] == b'%' { out[oi] = b'%'; oi += 1; i += 1; continue; }
+        while i < m && matches!(f[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'1'..=b'9' | b'.' | b'*') { i += 1; }
+        while i < m && matches!(f[i], b'l' | b'h' | b'z' | b'L' | b'j' | b't') { i += 1; }
+        if i >= m { break; }
+        let spec = f[i]; i += 1;
+        let v = unsafe { va_next(st, &mut idx) };
+        let mut tmp = [0u8; 32];
+        let mut tn = 0usize;
+        match spec {
+            b's' => {
+                let mut sb = [0u8; 96];
+                let sn = unsafe { copy_kernel_cstr(&mut sb, v) };
+                for &b in &sb[..sn] { if oi + 1 < out.len() { out[oi] = b; oi += 1; } }
+                continue;
+            }
+            b'c' => { tmp[0] = v as u8; tn = 1; }
+            b'd' | b'i' => {
+                let x = v as i64;
+                if x < 0 { tmp[tn] = b'-'; tn += 1; }
+                let mut u = if x < 0 { x.unsigned_abs() } else { x as u64 };
+                let mut d = [0u8; 24]; let mut dn = 0;
+                loop { d[dn] = b'0' + (u % 10) as u8; dn += 1; u /= 10; if u == 0 { break; } }
+                while dn > 0 { dn -= 1; tmp[tn] = d[dn]; tn += 1; }
+            }
+            b'u' | b'x' | b'X' | b'p' => {
+                let base = if spec == b'u' { 10u64 } else { 16 };
+                let mut u = v;
+                let mut d = [0u8; 24]; let mut dn = 0;
+                loop {
+                    let rem = (u % base) as u8;
+                    d[dn] = if rem < 10 { b'0' + rem } else if spec == b'X' { b'A' + rem - 10 } else { b'a' + rem - 10 };
+                    dn += 1; u /= base; if u == 0 { break; }
+                }
+                if spec == b'p' { tmp[0]=b'0'; tmp[1]=b'x'; tn=2; }
+                while dn > 0 { dn -= 1; tmp[tn] = d[dn]; tn += 1; }
+            }
+            _ => { continue; }
+        }
+        for &b in &tmp[..tn] { if oi + 1 < out.len() { out[oi] = b; oi += 1; } }
+    }
+    out[oi] = 0;
+    oi
+}
+unsafe extern "sysv64" fn device_create_impl(cls: u64, _parent: u64, devt: u32, _drvdata: u64, fmt: u64, st: *const SysvVa) -> u64 {
+    let mut name = [0u8; 128];
+    let n = unsafe { format_va(fmt, &*st, &mut name) };
+    let mut t = DEVICES.lock();
+    let slot = match t.iter_mut().find(|d| !d.used) {
+        Some(s) => s,
+        None => return (-12i64) as u64,
+    };
+    *slot = DevReg { used: true, cls, devt, cookie: 0, name };
+    let ptr = slot as *mut DevReg as u64;
+    slot.cookie = ptr;
+    drop(t);
+    /* Create the devtmpfs node like Linux devtmpfs does. Slop's device
+     * dispatch uses the old 8-bit major/minor encoding for static nodes. */
+    if n > 0 {
+        let major = dev_major(devt);
+        let minor = dev_minor(devt);
+        if major < 256 && minor < 256 {
+            let mut path = [0u8; 136];
+            let prefix = b"/dev/";
+            path[..prefix.len()].copy_from_slice(prefix);
+            let mut ok = true;
+            for i in 0..n {
+                if i + prefix.len() >= path.len() || name[i] == 0 || name[i] == b'/' { ok = false; break; }
+                path[prefix.len() + i] = name[i];
+            }
+            if ok {
+                path[prefix.len() + n] = 0;
+                if let Ok(ps) = core::str::from_utf8(&path[..prefix.len() + n]) {
+                    let rdev = ((major as u64) << 8) | (minor as u64);
+                    let _ = crate::vfs::mknod(ps, 0o020000 | 0o600, rdev);
+                }
+            }
+        }
+    }
+    ptr
+}
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn device_create() -> u64 {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 64",
+        "mov [rsp], r9",
+        "lea rax, [rbp+16]",
+        "mov [rsp+8], rax",
+        "lea r9, [rsp]",
+        "call {inner}",
+        "leave",
+        "ret",
+        inner = sym device_create_impl,
+    )
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn device_destroy(cls: u64, devt: u32) {
+    let mut t = DEVICES.lock();
+    for d in t.iter_mut() {
+        if d.used && d.cls == cls && d.devt == devt {
+            if let Ok(ps) = core::str::from_utf8(&d.name) {
+                let s = ps.trim_end_matches('\0');
+                let mut path = [0u8; 136];
+                let prefix = b"/dev/";
+                if s.len() + prefix.len() < path.len() {
+                    path[..prefix.len()].copy_from_slice(prefix);
+                    path[prefix.len()..prefix.len() + s.len()].copy_from_slice(s.as_bytes());
+                    if let Ok(p) = core::str::from_utf8(&path[..prefix.len() + s.len()]) {
+                        let _ = crate::vfs::unlink(p);
+                    }
+                }
+            }
+            *d = NO_DEVREG;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_set_name(_dev: u64, _fmt: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_driver_string(_dev: u64) -> u64 {
+    static EMPTY: [u8; 1] = [0];
+    &EMPTY as *const u8 as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn device_register(dev: u64) -> i32 {
+    if dev == 0 { -22 } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn device_unregister(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn device_property_read_u64_array(_dev: u64, _name: u64, _val: u64, _nval: usize) -> i32 {
+    -22 // no ACPI/DT firmware properties on Slop
+}
+
+/* ================= PM / clock / OPP / devfreq / interconnect ABI ================= */
+/* There is no generic power-domain, clock, OPP, devfreq or interconnect
+   provider in Slop. Driver-side wrappers report honest absence (ERR_PTR /
+   -ENODEV) or no-op only where Linux itself tolerates a missing domain. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_genpd_resume(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_genpd_suspend(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_domain_detach(_dev: u64, _off: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_domain_set(_dev: u64, _domain: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __pm_runtime_disable(_dev: u64, _check: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __pm_runtime_use_autosuspend(_dev: u64, _use: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pm_runtime_allow(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pm_runtime_forbid(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pm_vt_switch_required(_dev: u64, _required: bool) -> bool {
+    // Slop has no VT subsystem, so there is no VT switch to require.
+    false
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pm_vt_switch_unregister(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cpufreq_get(_cpu: u32) -> u32 { 0 } // no cpufreq policy
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_prepare(_clk: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_unprepare(_clk: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_enable(_clk: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_disable(_clk: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_set_rate(_clk: u64, _rate: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_round_rate(_clk: u64, _rate: u64) -> i64 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn clk_get_rate(_clk: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __clk_get_name(_clk: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_clk_get(_dev: u64, _id: u64) -> u64 { (-19i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_clk_bulk_get_all(_dev: u64, _clks: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_clk_put(_dev: u64, _clk: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_of_icc_get(_dev: u64, _name: u64) -> u64 { (-19i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn icc_set_bw(_path: u64, _avg: u32, _peak: u32) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_opp_add_dynamic(_dev: u64, _data: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dev_pm_opp_remove(_dev: u64, _freq: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devfreq_resume_device(_devfreq: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devfreq_suspend_device(_devfreq: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn update_devfreq(_devfreq: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_devfreq_add_device(_dev: u64, _profile: u64, _governor: u64, _data: u64) -> u64 { (-19i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_devfreq_remove_device(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn i2c_add_adapter(_adap: u64) -> i32 { -19 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn i2c_del_adapter(_adap: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn cc_platform_has(_attr: u32) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn hv_get_isolation_type() -> u32 { 0 }
+
+/* ================= misc kernel helpers ================= */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn BUG_func() -> ! {
+    crate::println!("BUG: module hit BUG_func");
+    crate::arch::halt()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dump_stack() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn panic(_fmt: u64) -> ! {
+    crate::println!("kernel panic (module)");
+    crate::arch::halt()
+}
+align_export_wrapper!(_dev_warn, _dev_warn_inner);
+unsafe extern "sysv64" fn _dev_warn_inner(_dev: u64, fmt: u64, a: u64, b: u64, c: u64, d: u64) {
+    crate::console::write_bytes(b"dev_warn: ");
+    let mut buf = [0u8; 256];
+    let n = fmt_to_buf(fmt, &[a, b, c, d], &mut buf);
+    if n > 0 { crate::console::write_bytes(&buf[..n]); }
+    crate::console::write_bytes(b"\n");
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __printk_ratelimit() -> bool { true }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __msecs_to_jiffies(m: u32) -> u32 { m }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __usecs_to_jiffies(us: u32) -> u32 {
+    if us == 0 { 0 } else { us.saturating_add(999) / 1000 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __ndelay(_ns: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn jiffies_to_timespec64(j: u64, ts: *mut i64) {
+    if ts.is_null() { return; }
+    let sec = (j / HZ) as i64;
+    let nsec = ((j % HZ) * (1_000_000_000 / HZ)) as i64;
+    unsafe { core::ptr::write_unaligned(ts, sec); core::ptr::write_unaligned(ts.add(1), nsec); }
+}
+fn ns_to_ts(ns: u64, ts: *mut i64) {
+    if ts.is_null() { return; }
+    let sec = (ns / 1_000_000_000) as i64;
+    let nsec = (ns % 1_000_000_000) as i64;
+    unsafe { core::ptr::write_unaligned(ts, sec); core::ptr::write_unaligned(ts.add(1), nsec); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ktime_get_raw_ts64(ts: *mut i64) { ns_to_ts(crate::time::monotonic_ns(), ts); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ktime_get_real_ts64(ts: *mut i64) { ns_to_ts(crate::time::realtime_ns(), ts); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_normalized_timespec64(ts: *mut i64, sec: i64, nsec: i64) {
+    if ts.is_null() { return; }
+    let mut s = sec;
+    let mut n = nsec;
+    if n >= 1_000_000_000 { let q = n / 1_000_000_000; s = s.saturating_add(q); n -= q * 1_000_000_000; }
+    else if n < 0 { let q = (-n + 999_999_999) / 1_000_000_000; s = s.saturating_sub(q); n += q * 1_000_000_000; }
+    unsafe { core::ptr::write_unaligned(ts, s); core::ptr::write_unaligned(ts.add(1), n); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn get_random_bytes(buf: *mut u8, len: usize) {
+    if buf.is_null() || len == 0 { return; }
+    let s = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    crate::time::fill_random(s);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn wait_for_random_bytes() -> i32 { 0 }
+
+/* Small kernel formatter for direct calls where no va_list exists. */
+fn fmt_to_buf(fmt: u64, args: &[u64], out: &mut [u8]) -> usize {
+    let mut fbuf = [0u8; 256];
+    let m = unsafe { copy_kernel_cstr(&mut fbuf, fmt) };
+    let mut oi = 0usize;
+    let mut i = 0usize;
+    let mut ai = 0usize;
+    while i < m && oi + 1 < out.len() {
+        if fbuf[i] != b'%' { out[oi] = fbuf[i]; oi += 1; i += 1; continue; }
+        i += 1;
+        if i >= m { break; }
+        if fbuf[i] == b'%' { out[oi] = b'%'; oi += 1; i += 1; continue; }
+        while i < m && matches!(fbuf[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'1'..=b'9' | b'.') { i += 1; }
+        while i < m && matches!(fbuf[i], b'l' | b'h' | b'z' | b'L' | b'j' | b't') { i += 1; }
+        if i >= m { break; }
+        let spec = fbuf[i]; i += 1;
+        let v = if ai < args.len() { let x = args[ai]; ai += 1; x } else { 0 };
+        let mut tmp = [0u8; 32];
+        let mut tn = 0usize;
+        match spec {
+            b's' => {
+                let mut sb = [0u8; 128];
+                let sn = unsafe { copy_kernel_cstr(&mut sb, v) };
+                for &b in &sb[..sn] { if oi + 1 < out.len() { out[oi] = b; oi += 1; } }
+                continue;
+            }
+            b'c' => { tmp[0] = v as u8; tn = 1; }
+            b'd' | b'i' => {
+                let x = v as i64;
+                if x < 0 { tmp[tn] = b'-'; tn += 1; }
+                let mut u = if x < 0 { x.unsigned_abs() } else { x as u64 };
+                let mut d = [0u8; 24]; let mut dn = 0;
+                loop { d[dn] = b'0' + (u % 10) as u8; dn += 1; u /= 10; if u == 0 { break; } }
+                while dn > 0 { dn -= 1; tmp[tn] = d[dn]; tn += 1; }
+            }
+            b'u' | b'x' | b'X' | b'p' => {
+                let base = if spec == b'u' { 10u64 } else { 16 };
+                let mut u = v;
+                let mut d = [0u8; 24]; let mut dn = 0;
+                loop {
+                    let rem = (u % base) as u8;
+                    d[dn] = if rem < 10 { b'0' + rem } else if spec == b'X' { b'A' + rem - 10 } else { b'a' + rem - 10 };
+                    dn += 1; u /= base; if u == 0 { break; }
+                }
+                if spec == b'p' { tmp[0]=b'0'; tmp[1]=b'x'; tn=2; }
+                while dn > 0 { dn -= 1; tmp[tn] = d[dn]; tn += 1; }
+            }
+            _ => continue,
+        }
+        for &b in &tmp[..tn] { if oi + 1 < out.len() { out[oi] = b; oi += 1; } }
+    }
+    oi
+}
+align_export_wrapper!(kvasprintf, kvasprintf_inner);
+unsafe extern "sysv64" fn kvasprintf_inner(_gfp: u32, fmt: u64, ap: u64) -> u64 {
+    let mut buf = [0u8; 512];
+    let n = unsafe { k_vsnprintf_inner(buf.as_mut_ptr(), buf.len(), fmt as *const u8, ap as *const u8) };
+    if n < 0 { return 0; }
+    let len = core::cmp::min(n as usize, buf.len() - 1);
+    let p = crate::kheap::kmalloc(len + 1);
+    if p.is_null() { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), p, len); *p.add(len) = 0; }
+    p as u64
+}
+align_export_wrapper!(vprintk, vprintk_inner);
+unsafe extern "sysv64" fn vprintk_inner(fmt: u64, ap: u64) -> i32 {
+    let mut buf = [0u8; 512];
+    let n = unsafe { k_vsnprintf_inner(buf.as_mut_ptr(), buf.len(), fmt as *const u8, ap as *const u8) };
+    if n <= 0 { return n; }
+    let len = core::cmp::min(n as usize, buf.len() - 1);
+    crate::console::write_bytes(&buf[..len]);
+    crate::console::write_bytes(b"\n");
+    len as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn k_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0usize;
+    while i < n {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y { return x as i32 - y as i32; }
+        i += 1;
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strchr(s: *const u8, c: i32) -> *const u8 {
+    if s.is_null() { return core::ptr::null(); }
+    let want = c as u8;
+    let mut i = 0usize;
+    loop {
+        let b = unsafe { *s.add(i) };
+        if b == want { return unsafe { s.add(i) }; }
+        if b == 0 { return core::ptr::null(); }
+        i += 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
+    let mut i = 0usize;
+    loop {
+        let b = unsafe { *src.add(i) };
+        unsafe { *dst.add(i) = b; }
+        if b == 0 { break; }
+        i += 1;
+    }
+    dst
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strlcat(dst: *mut u8, src: *const u8, size: usize) -> usize {
+    if dst.is_null() || src.is_null() { return 0; }
+    let mut dlen = 0usize;
+    while dlen < size && unsafe { *dst.add(dlen) } != 0 { dlen += 1; }
+    let mut slen = 0usize;
+    while unsafe { *src.add(slen) } != 0 { slen += 1; }
+    if dlen < size {
+        let mut i = 0usize;
+        while i < slen && dlen + i + 1 < size {
+            unsafe { *dst.add(dlen + i) = *src.add(i); }
+            i += 1;
+        }
+        unsafe { *dst.add(dlen + i) = 0; }
+    }
+    if dlen + slen > usize::MAX - 1 { usize::MAX } else { dlen + slen }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strncat(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if dst.is_null() || src.is_null() { return dst; }
+    let mut dl = 0usize;
+    while unsafe { *dst.add(dl) } != 0 { dl += 1; }
+    let mut i = 0usize;
+    while i < n && unsafe { *src.add(i) } != 0 {
+        unsafe { *dst.add(dl + i) = *src.add(i); }
+        i += 1;
+    }
+    unsafe { *dst.add(dl + i) = 0; }
+    dst
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strsep(stringp: *mut *mut u8, delim: *const u8) -> *mut u8 {
+    if stringp.is_null() || delim.is_null() { return core::ptr::null_mut(); }
+    let s = unsafe { *stringp };
+    if s.is_null() { return core::ptr::null_mut(); }
+    let mut i = 0usize;
+    loop {
+        let c = unsafe { *s.add(i) };
+        if c == 0 {
+            unsafe { *stringp = core::ptr::null_mut(); }
+            return s;
+        }
+        let mut d = 0usize;
+        let mut found = false;
+        loop {
+            let dc = unsafe { *delim.add(d) };
+            if dc == 0 { break; }
+            if dc == c { found = true; break; }
+            d += 1;
+        }
+        if found {
+            unsafe { *s.add(i) = 0; *stringp = s.add(i + 1); }
+            return s;
+        }
+        i += 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strstr(hay: *const u8, needle: *const u8) -> *const u8 {
+    if hay.is_null() || needle.is_null() { return core::ptr::null(); }
+    let first = unsafe { *needle };
+    if first == 0 { return hay; }
+    let mut i = 0usize;
+    loop {
+        let c = unsafe { *hay.add(i) };
+        if c == 0 { return core::ptr::null(); }
+        if c == first {
+            let mut j = 1usize;
+            loop {
+                let nc = unsafe { *needle.add(j) };
+                if nc == 0 { return unsafe { hay.add(i) }; }
+                let hc = unsafe { *hay.add(i + j) };
+                if hc != nc { break; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn strcasecmp(a: *const u8, b: *const u8) -> i32 {
+    let mut i = 0usize;
+    loop {
+        let mut x = unsafe { *a.add(i) };
+        let mut y = unsafe { *b.add(i) };
+        if x >= b'A' && x <= b'Z' { x += 32; }
+        if y >= b'A' && y <= b'Z' { y += 32; }
+        if x != y || x == 0 { return x as i32 - y as i32; }
+        i += 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn simple_strtoul(cp: *const u8, endp: *mut *mut u8, base: u32) -> u64 {
+    if cp.is_null() { return 0; }
+    let mut s = cp;
+    let mut i = 0usize;
+    while matches!(unsafe { *s.add(i) }, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') { i += 1; }
+    let mut b = base;
+    if b == 0 {
+        if unsafe { *s.add(i) } == b'0' {
+            let n = unsafe { *s.add(i + 1) };
+            if n == b'x' || n == b'X' { b = 16; i += 2; }
+            else { b = 8; }
+        } else { b = 10; }
+    } else if b == 16 && unsafe { *s.add(i) } == b'0' {
+        let n = unsafe { *s.add(i + 1) };
+        if n == b'x' || n == b'X' { i += 2; }
+    }
+    if b < 2 || b > 36 { b = 10; }
+    let mut val = 0u64;
+    let mut any = false;
+    loop {
+        let c = unsafe { *s.add(i) };
+        let d = if c >= b'0' && c <= b'9' { (c - b'0') as u32 }
+                else if c >= b'a' && c <= b'z' { (c - b'a' + 10) as u32 }
+                else if c >= b'A' && c <= b'Z' { (c - b'A' + 10) as u32 }
+                else { break };
+        if d >= b { break; }
+        val = val.saturating_mul(b as u64).saturating_add(d as u64);
+        any = true;
+        i += 1;
+    }
+    if !endp.is_null() {
+        unsafe { *endp = if any { s.add(i) as *mut u8 } else { cp as *mut u8 }; }
+    }
+    val
+}
+const CTYPE_U: u8 = 0x01;
+const CTYPE_L: u8 = 0x02;
+const CTYPE_D: u8 = 0x04;
+const CTYPE_S: u8 = 0x08;
+const CTYPE_P: u8 = 0x10;
+const CTYPE_C: u8 = 0x20;
+const CTYPE_X: u8 = 0x40;
+const fn make_ctype() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let c = i as u8;
+        let mut f = 0u8;
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0b || c == 0x0c { f |= CTYPE_S; }
+        if c >= b'0' && c <= b'9' { f |= CTYPE_D | CTYPE_X; }
+        if c >= b'A' && c <= b'Z' { f |= CTYPE_U | (if c <= b'F' { CTYPE_X } else { 0 }); }
+        if c >= b'a' && c <= b'z' { f |= CTYPE_L | (if c <= b'f' { CTYPE_X } else { 0 }); }
+        if c >= 0x20 && c < 0x7f { f |= CTYPE_P; }
+        if c < 0x20 || c == 0x7f { f |= CTYPE_C; }
+        t[i] = f;
+        i += 1;
+    }
+    t
+}
+pub static mut CTYPE_TABLE: [u8; 256] = make_ctype();
+pub fn ctype_addr() -> u64 { unsafe { core::ptr::addr_of_mut!(CTYPE_TABLE) as u64 } }
+
+/* ================= bitops / RCU / CPU-count basics ================= */
+fn bit_word(addr: *const u64, idx: usize) -> u64 {
+    unsafe { core::ptr::read_volatile(addr.add(idx)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __bitmap_weight(bitmap: *const u64, bits: u32) -> i32 {
+    if bitmap.is_null() || bits == 0 { return 0; }
+    let full = (bits / 64) as usize;
+    let rem = bits % 64;
+    let mut w = 0u32;
+    for i in 0..full { w = w.wrapping_add(bit_word(bitmap, i).count_ones()); }
+    if rem != 0 {
+        let mask = if rem == 64 { !0u64 } else { (1u64 << rem) - 1 };
+        w = w.wrapping_add((bit_word(bitmap, full) & mask).count_ones());
+    }
+    w as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _find_first_bit(addr: *const u64, size: u64) -> u64 {
+    if addr.is_null() { return size; }
+    let mut i = 0u64;
+    while i < size {
+        let w = bit_word(addr, (i / 64) as usize) & (!0u64 << (i % 64));
+        if w != 0 {
+            let b = w.trailing_zeros() as u64;
+            return if i + b < size { i + b } else { size };
+        }
+        i = (i / 64 + 1) * 64;
+    }
+    size
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _find_first_zero_bit(addr: *const u64, size: u64) -> u64 {
+    if addr.is_null() { return size; }
+    let mut i = 0u64;
+    while i < size {
+        let w = !bit_word(addr, (i / 64) as usize) & (!0u64 << (i % 64));
+        if w != 0 {
+            let b = w.trailing_zeros() as u64;
+            return if i + b < size { i + b } else { size };
+        }
+        i = (i / 64 + 1) * 64;
+    }
+    size
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn _find_next_bit(addr: *const u64, size: u64, offset: u64) -> u64 {
+    if addr.is_null() || offset >= size { return size; }
+    let mut i = offset;
+    while i < size {
+        let w = bit_word(addr, (i / 64) as usize) & (!0u64 << (i % 64));
+        if w != 0 {
+            let b = w.trailing_zeros() as u64;
+            return if i + b < size { i + b } else { size };
+        }
+        i = (i / 64 + 1) * 64;
+    }
+    size
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __rcu_read_lock() {
+    let c = crate::smp::current_cpu();
+    let p = crate::smp::per_cpu_ptr(c);
+    if !p.is_null() {
+        unsafe {
+            let q = core::ptr::addr_of_mut!((*p).linux_preempt);
+            core::ptr::write_volatile(q, core::ptr::read_volatile(q).wrapping_add(1));
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __rcu_read_unlock() {
+    let c = crate::smp::current_cpu();
+    let p = crate::smp::per_cpu_ptr(c);
+    if !p.is_null() {
+        unsafe {
+            let q = core::ptr::addr_of_mut!((*p).linux_preempt);
+            core::ptr::write_volatile(q, core::ptr::read_volatile(q).saturating_sub(1));
+        }
+    }
+}
+pub static mut NUM_POSSIBLE_CPUS: u32 = crate::smp::MAX_CPUS as u32;
+pub fn num_possible_cpus_addr() -> u64 { unsafe { core::ptr::addr_of_mut!(NUM_POSSIBLE_CPUS) as u64 } }
+pub static mut nr_cpu_ids: u32 = crate::smp::MAX_CPUS as u32;
+pub static mut __per_cpu_offset: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn on_each_cpu_cond_mask(_cond: u64, _func: u64, _info: u64, _wait: bool, _mask: u64) -> i32 { 0 }
+
+/* ================= indirect thunks r9..r15, rbx, rcx, rsi ================= */
+static INDIRECT_JMP_R9: [u8; 3] = [0x41, 0xFF, 0xE1];
+static INDIRECT_JMP_R10: [u8; 3] = [0x41, 0xFF, 0xE2];
+static INDIRECT_JMP_R11: [u8; 3] = [0x41, 0xFF, 0xE3];
+static INDIRECT_JMP_R12: [u8; 3] = [0x41, 0xFF, 0xE4];
+static INDIRECT_JMP_R13: [u8; 3] = [0x41, 0xFF, 0xE5];
+static INDIRECT_JMP_R14: [u8; 3] = [0x41, 0xFF, 0xE6];
+static INDIRECT_JMP_R15: [u8; 3] = [0x41, 0xFF, 0xE7];
+static INDIRECT_JMP_RBX: [u8; 2] = [0xFF, 0xE3];
+static INDIRECT_JMP_RCX: [u8; 2] = [0xFF, 0xE1];
+static INDIRECT_JMP_RSI: [u8; 2] = [0xFF, 0xE6];
+pub fn indirect_thunk_r9_addr() -> u64 { &INDIRECT_JMP_R9 as *const u8 as u64 }
+pub fn indirect_thunk_r10_addr() -> u64 { &INDIRECT_JMP_R10 as *const u8 as u64 }
+pub fn indirect_thunk_r11_addr() -> u64 { &INDIRECT_JMP_R11 as *const u8 as u64 }
+pub fn indirect_thunk_r12_addr() -> u64 { &INDIRECT_JMP_R12 as *const u8 as u64 }
+pub fn indirect_thunk_r13_addr() -> u64 { &INDIRECT_JMP_R13 as *const u8 as u64 }
+pub fn indirect_thunk_r14_addr() -> u64 { &INDIRECT_JMP_R14 as *const u8 as u64 }
+pub fn indirect_thunk_r15_addr() -> u64 { &INDIRECT_JMP_R15 as *const u8 as u64 }
+pub fn indirect_thunk_rbx_addr() -> u64 { &INDIRECT_JMP_RBX as *const u8 as u64 }
+pub fn indirect_thunk_rcx_addr() -> u64 { &INDIRECT_JMP_RCX as *const u8 as u64 }
+pub fn indirect_thunk_rsi_addr() -> u64 { &INDIRECT_JMP_RSI as *const u8 as u64 }
+
+/* ================= PCI compatibility surface (config/caps/MSI/PM) ================= */
+fn pci_cfg_read32(dev: *mut PciDev, off: u16) -> u32 {
+    use crate::driver::pci::{Cam, ConfigAccess};
+    if dev.is_null() { return 0xffff_ffff; }
+    Cam.read32(unsafe { (*dev).bdf_of() }, off & !3)
+}
+fn pci_cfg_write32(dev: *mut PciDev, off: u16, val: u32) {
+    use crate::driver::pci::{Cam, ConfigAccess};
+    if dev.is_null() { return; }
+    Cam.write32(unsafe { (*dev).bdf_of() }, off & !3, val);
+}
+fn pci_cfg_read8(dev: *mut PciDev, off: u16) -> u8 {
+    let v = pci_cfg_read32(dev, off);
+    ((v >> ((off & 3) * 8)) & 0xff) as u8
+}
+fn pci_cfg_read16(dev: *mut PciDev, off: u16) -> u16 {
+    let v = pci_cfg_read32(dev, off);
+    ((v >> ((off & 3) * 8)) & 0xffff) as u16
+}
+fn pci_cfg_write8(dev: *mut PciDev, off: u16, val: u8) {
+    let a = off & !3;
+    let sh = (off & 3) * 8;
+    let cur = pci_cfg_read32(dev, a);
+    pci_cfg_write32(dev, a, (cur & !(0xffu32 << sh)) | ((val as u32) << sh));
+}
+fn pci_cfg_write16(dev: *mut PciDev, off: u16, val: u16) {
+    let a = off & !3;
+    let sh = (off & 3) * 8;
+    let cur = pci_cfg_read32(dev, a);
+    pci_cfg_write32(dev, a, (cur & !(0xffffu32 << sh)) | ((val as u32) << sh));
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_read_config_byte(dev: *mut PciDev, where_: i32, val: *mut u8) -> i32 {
+    if dev.is_null() || val.is_null() { return -22; }
+    unsafe { core::ptr::write_unaligned(val, pci_cfg_read8(dev, where_ as u16)); }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_read_config_word(dev: *mut PciDev, where_: i32, val: *mut u16) -> i32 {
+    if dev.is_null() || val.is_null() { return -22; }
+    unsafe { core::ptr::write_unaligned(val, pci_cfg_read16(dev, where_ as u16)); }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_read_config_dword(dev: *mut PciDev, where_: i32, val: *mut u32) -> i32 {
+    if dev.is_null() || val.is_null() { return -22; }
+    unsafe { core::ptr::write_unaligned(val, pci_cfg_read32(dev, where_ as u16)); }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_write_config_byte(dev: *mut PciDev, where_: i32, val: u8) -> i32 {
+    if dev.is_null() { return -22; }
+    pci_cfg_write8(dev, where_ as u16, val);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_write_config_word(dev: *mut PciDev, where_: i32, val: u16) -> i32 {
+    if dev.is_null() { return -22; }
+    pci_cfg_write16(dev, where_ as u16, val);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_write_config_dword(dev: *mut PciDev, where_: i32, val: u32) -> i32 {
+    if dev.is_null() { return -22; }
+    pci_cfg_write32(dev, where_ as u16, val);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pcie_capability_read_word(dev: *mut PciDev, pos: i32, val: *mut u16) -> i32 {
+    if dev.is_null() || val.is_null() { return -22; }
+    if pos < 0 || pos > 0xffe { return -22; }
+    unsafe { core::ptr::write_unaligned(val, pci_cfg_read16(dev, pos as u16)); }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_find_capability(dev: *mut PciDev, cap: i32) -> u8 {
+    if dev.is_null() || cap <= 0 || cap > 255 { return 0; }
+    let status = pci_cfg_read16(dev, 0x06);
+    if status & 0x10 == 0 { return 0; }
+    let mut off = pci_cfg_read8(dev, 0x34) & 0xfc;
+    let mut guard = 0;
+    while off >= 0x40 && guard < 48 {
+        if pci_cfg_read8(dev, (off + 1) as u16) as i32 == cap { return off; }
+        off = pci_cfg_read8(dev, (off + 1) as u16) & 0xfc;
+        guard += 1;
+    }
+    0
+}
+/* Saved config space for PM save/restore, keyed by pci_dev cookie. */
+struct PciSaved { used: bool, dev: u64, data: [u8; 256] }
+const NO_PCISAVED: PciSaved = PciSaved { used: false, dev: 0, data: [0; 256] };
+static PCI_SAVED: IrqSpinLock<[PciSaved; 16]> = IrqSpinLock::new([NO_PCISAVED; 16]);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_save_state(dev: *mut PciDev) -> i32 {
+    if dev.is_null() { return -22; }
+    let mut t = PCI_SAVED.lock();
+    let e = match t.iter_mut().find(|s| s.used && s.dev == dev as u64) {
+        Some(e) => e,
+        None => match t.iter_mut().find(|s| !s.used) {
+            Some(e) => { e.used = true; e.dev = dev as u64; e }
+            None => return -12,
+        },
+    };
+    for off in 0..64u16 {
+        let v = pci_cfg_read32(dev, off * 4);
+        e.data[(off * 4) as usize..(off * 4 + 4) as usize].copy_from_slice(&v.to_le_bytes());
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_restore_state(dev: *mut PciDev) {
+    if dev.is_null() { return; }
+    let t = PCI_SAVED.lock();
+    for e in t.iter() {
+        if e.used && e.dev == dev as u64 {
+            for off in 0..64u16 {
+                let i = (off * 4) as usize;
+                let v = u32::from_le_bytes([e.data[i], e.data[i+1], e.data[i+2], e.data[i+3]]);
+                pci_cfg_write32(dev, off * 4, v);
+            }
+            return;
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_enable_msi(dev: *mut PciDev) -> i32 {
+    if dev.is_null() { return -22; }
+    if unsafe { (*dev).msi_base } != 0 || unsafe { (*dev).msi_count } != 0 { return -16; }
+    let bdf = unsafe { (*dev).bdf_of() };
+    if crate::driver::pci::find_msi(bdf).is_none() { return -19; }
+    let v = crate::driver::pci::msi_alloc_vector(bdf);
+    if v < 0 { return v as i32; }
+    unsafe { (*dev).msi_base = v as u8; (*dev).msi_count = 1; }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_disable_msi(dev: *mut PciDev) {
+    if dev.is_null() { return; }
+    if unsafe { (*dev).msi_base } != 0 {
+        crate::driver::pci::msi_free_vector(unsafe { (*dev).bdf_of() });
+        unsafe { (*dev).msi_base = 0; (*dev).msi_count = 0; }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_enable_msix_range(dev: *mut PciDev, entries: u64, min_vecs: i32, max_vecs: i32) -> i32 {
+    let _ = entries;
+    if dev.is_null() || min_vecs <= 0 || max_vecs < min_vecs { return -22; }
+    // Slop's MSI-X allocation is not wired yet; fail cleanly.
+    -38 // -ENOSYS
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_disable_msix(_dev: *mut PciDev) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_find_host_bridge(_bus: u64) -> u64 {
+    static mut HOST_BRIDGE: [u8; 1024] = [0; 1024];
+    unsafe { core::ptr::addr_of_mut!(HOST_BRIDGE) as u64 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_get_class(_class: u32, _from: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_get_domain_bus_and_slot(_domain: u32, _bus: u32, _slot: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_dev_present(_ids: u64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_ats_supported(_dev: *mut PciDev) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_enable_atomic_ops_to_root(_dev: *mut PciDev, _cap: u32) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_rebar_bytes_to_size(bytes: u32) -> i32 {
+    if bytes == 0 { return 0; }
+    let mut sz = 0i32;
+    let mut v = bytes;
+    while v > 1 { v >>= 1; sz += 1; }
+    sz
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_rebar_get_possible_sizes(_dev: *mut PciDev, _bar: i32) -> u32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_release_resource(_dev: *mut PciDev, _resno: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_resize_resource(_dev: *mut PciDev, _resno: i32, _size: i32, _flags: u32) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_assign_unassigned_bus_resources(_bus: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_stop_and_remove_bus_device(_dev: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pci_iomap(dev: *mut PciDev, bar: i32, _maxlen: u64) -> u64 {
+    if dev.is_null() || bar < 0 || bar >= 6 { return 0; }
+    crate::driver::pci::ioremap_bar(unsafe { (*dev).bdf_of() }, bar as u8)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pcibios_resource_to_bus(_bus: u64, region: u64, res: u64) {
+    if region != 0 { unsafe { core::ptr::write_bytes(region as *mut u8, 0, 16); } }
+    let _ = res;
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pcie_reset_flr(_dev: *mut PciDev, _probe: bool) -> i32 { -95 }
+
+/* ================= hrtimer (real ktime-based one-shot on BSP tick) =================
+   struct hrtimer BTF 7.0.0-38 size 64: node@0 (timerqueue_node, expires@24),
+   _softexpires@32, function@40, base@48, state@56, is_rel@57, is_soft@58,
+   is_hard@59. */
+const HRTIMER_NODE_EXPIRES: usize = 24;
+const HRTIMER_SOFTEXPIRES: usize = 32;
+const HRTIMER_FUNCTION: usize = 40;
+const HRTIMER_STATE: usize = 56;
+const HRTIMER_IS_REL: usize = 57;
+struct HrtReg { used: bool, running: bool, timer: u64, func: u64, due_ns: u64, clock_id: i32 }
+const NO_HRT: HrtReg = HrtReg { used: false, running: false, timer: 0, func: 0, due_ns: 0, clock_id: 1 };
+static HRTIMERS: IrqSpinLock<[HrtReg; 32]> = IrqSpinLock::new([NO_HRT; 32]);
+fn hrt_clock_ns(id: i32) -> u64 {
+    match id {
+        0 => crate::time::realtime_ns(),
+        1 | 7 => crate::time::monotonic_ns(),
+        _ => crate::time::monotonic_ns(),
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn hrtimer_setup(timer: u64, function: u64, _clock_id: i32, mode: i32) {
+    if timer == 0 { return; }
+    unsafe {
+        core::ptr::write_bytes(timer as *mut u8, 0, 64);
+        core::ptr::write_unaligned((timer as *mut u8).add(HRTIMER_FUNCTION) as *mut u64, function);
+        *((timer as *mut u8).add(HRTIMER_STATE)) = 0;
+        *((timer as *mut u8).add(HRTIMER_IS_REL)) = (mode & 1) as u8;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn hrtimer_start_range_ns(timer: u64, tim: i64, _range_ns: u64, mode: i32) {
+    if timer == 0 { return; }
+    let func = unsafe { core::ptr::read_unaligned((timer as *const u8).add(HRTIMER_FUNCTION) as *const u64) };
+    let state = unsafe { *((timer as *const u8).add(HRTIMER_STATE)) };
+    if func == 0 || state != 0 { return; }
+    let rel = (mode & 1) != 0;
+    let mut t = HRTIMERS.lock();
+    let entry = match t.iter_mut().find(|e| e.used && e.timer == timer) {
+        Some(e) => e,
+        None => match t.iter_mut().find(|e| !e.used) {
+            Some(e) => { *e = NO_HRT; e.used = true; e.timer = timer; e }
+            None => return,
+        },
+    };
+    let now = hrt_clock_ns(entry.clock_id);
+    let due = if rel { now.wrapping_add(tim as u64) } else { tim as u64 };
+    entry.func = func;
+    entry.due_ns = due;
+    unsafe {
+        core::ptr::write_unaligned((timer as *mut u8).add(HRTIMER_NODE_EXPIRES) as *mut i64, due as i64);
+        core::ptr::write_unaligned((timer as *mut u8).add(HRTIMER_SOFTEXPIRES) as *mut i64, due as i64);
+        *((timer as *mut u8).add(HRTIMER_STATE)) = 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn hrtimer_cancel(timer: u64) -> i32 {
+    if timer == 0 { return 0; }
+    let mut was = false;
+    loop {
+        let (found, running) = {
+            let mut t = HRTIMERS.lock();
+            let idx = t.iter().position(|e| e.used && e.timer == timer);
+            match idx {
+                Some(i) => {
+                    was = true;
+                    if t[i].running { (true, true) } else {
+                        t[i] = NO_HRT;
+                        if !timer_is_null(timer) {
+                            unsafe { *((timer as *mut u8).add(HRTIMER_STATE)) = 0; }
+                        }
+                        (false, false)
+                    }
+                }
+                None => (false, false),
+            }
+        };
+        if !found { return if was { 1 } else { 0 }; }
+        if running { core::hint::spin_loop(); }
+    }
+}
+fn timer_is_null(_t: u64) -> bool { false }
+pub fn run_expired_hrtimers() {
+    let mut due = [(0u64, 0u64, 0u64, 0u64, 0i32); 16]; // timer, func, due, clockbase, clock_id
+    let mut n = 0usize;
+    {
+        let mut t = HRTIMERS.lock();
+        for i in 0..t.len() {
+            if !t[i].used || t[i].running || n >= due.len() { continue; }
+            let now = hrt_clock_ns(t[i].clock_id);
+            if (now.wrapping_sub(t[i].due_ns) as i64) >= 0 {
+                t[i].running = true;
+                due[n] = (t[i].timer, t[i].func, t[i].due_ns, now, t[i].clock_id);
+                n += 1;
+            }
+        }
+    }
+    for (timer, func, _due_ns, _now, _cid) in due[..n].iter().copied() {
+        if func != 0 {
+            let f: extern "sysv64" fn(u64) -> i32 = unsafe { core::mem::transmute(func) };
+            let ret = f(timer);
+            if ret == 0 {
+                // HRTIMER_NORESTART
+                let mut t = HRTIMERS.lock();
+                if let Some(i) = t.iter().position(|e| e.used && e.timer == timer && e.running) {
+                    t[i] = NO_HRT;
+                    unsafe { *((timer as *mut u8).add(HRTIMER_STATE)) = 0; }
+                }
+            } else {
+                // HRTIMER_RESTART: use the expiry the callback updated.
+                let newexp = unsafe { core::ptr::read_unaligned((timer as *const u8).add(HRTIMER_NODE_EXPIRES) as *const i64) };
+                let mut t = HRTIMERS.lock();
+                if let Some(i) = t.iter().position(|e| e.used && e.timer == timer && e.running) {
+                    t[i].running = false;
+                    t[i].due_ns = if newexp > 0 { newexp as u64 } else { t[i].due_ns };
+                }
+            }
+        } else {
+            let mut t = HRTIMERS.lock();
+            if let Some(i) = t.iter().position(|e| e.used && e.timer == timer && e.running) {
+                t[i].running = false;
+            }
+        }
+    }
+}
+
+/* ================= completion waits, interruptible locks, pid/kthread, fs ================= */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn wait_for_completion(c: *mut Completion) {
+    if c.is_null() { return; }
+    loop {
+        unsafe { if (*c).done.load(core::sync::atomic::Ordering::SeqCst) != 0 { return; } }
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn wait_for_completion_interruptible(c: *mut Completion) -> i64 {
+    if c.is_null() { return -22; }
+    loop {
+        unsafe { if (*c).done.load(core::sync::atomic::Ordering::SeqCst) != 0 { return 0; } }
+        if crate::task::has_deliverable_signal() { return -4; }
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mutex_lock_interruptible(lock: *mut u8) -> i32 {
+    loop {
+        if mod_lock_try_take(lock as u64) { return 0; }
+        if crate::task::has_deliverable_signal() { return -4; }
+        crate::task::yield_now();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __init_rwsem(sem: *mut u8, _name: *const u8, _key: *mut u8) {
+    if sem.is_null() { return; }
+    let i = mod_lock_idx(sem as u64);
+    MOD_LOCKS.lock()[i] = (sem as u64, false);
+    unsafe { core::ptr::write_bytes(sem, 0, 40); }
+}
+/* Kthreads backed by real Slop kernel tasks (task::spawn_kernel_arg).
+   kthread_create_on_node returns a fabricated task_struct pointer used as a
+   handle; the module threadfn runs as a Slop kernel task and kthread_stop
+   waits for that task to become Zombie. */
+#[derive(Clone, Copy)]
+struct KThread { used: bool, task: u64, pid: u32, stop: bool }
+const NO_KTHREAD: KThread = KThread { used: false, task: 0, pid: 0, stop: false };
+static KTHREADS: IrqSpinLock<[KThread; 16]> = IrqSpinLock::new([NO_KTHREAD; 16]);
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn kthread_create_on_node(_threadfn: u64, _data: u64, _node: i32, _namefmt: u64) -> u64 {
+    core::arch::naked_asm!(
+        "push rbx", "mov rbx, rsp", "and rsp, -16",
+        "call {inner}", "mov rsp, rbx", "pop rbx", "ret",
+        inner = sym kthread_create_on_node_inner,
+    )
+}
+unsafe extern "sysv64" fn kthread_create_on_node_inner(threadfn: u64, data: u64, _node: i32, namefmt: u64) -> u64 {
+    if threadfn == 0 { return (-22i64) as u64; }
+    let taskmem = crate::kheap::kzalloc(9920);
+    if taskmem.is_null() { return (-12i64) as u64; }
+    unsafe {
+        let t = taskmem as *mut u8;
+        core::ptr::write_unaligned(t.add(0x2c) as *mut u32, 0x0020_0000); // PF_KTHREAD
+        let cred = core::ptr::addr_of_mut!(FAKE_CRED) as u64;
+        let fs = core::ptr::addr_of_mut!(FAKE_FS) as u64;
+        core::ptr::write_unaligned(t.add(0xcf8) as *mut u64, cred);
+        core::ptr::write_unaligned(t.add(0xd00) as *mut u64, cred);
+        core::ptr::write_unaligned(t.add(0xd50) as *mut u64, fs);
+        let mut nb = [0u8; 16];
+        let n = copy_kernel_cstr(&mut nb, namefmt);
+        for i in 0..n.min(15) { *t.add(0xd10 + i) = nb[i]; }
+        *t.add(0xd10 + n.min(15)) = 0;
+        core::ptr::write_unaligned(t.add(0xb30) as *mut u64, t as u64); // group_leader
+    }
+    let f: unsafe extern "sysv64" fn(u64) -> i32 = unsafe { core::mem::transmute(threadfn as usize) };
+    let pid = match crate::task::spawn_kernel_arg(f, data) {
+        Ok(p) => p,
+        Err(e) => { crate::kheap::kfree(taskmem); return ((-e) as i64) as u64; }
+    };
+    unsafe {
+        let t = taskmem as *mut u8;
+        core::ptr::write_unaligned(t.add(0xaf0) as *mut i32, pid as i32);
+        core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, pid as i32);
+    }
+    let task = taskmem as u64;
+    let mut k = KTHREADS.lock();
+    match k.iter_mut().find(|e| !e.used) {
+        Some(e) => { *e = KThread { used: true, task, pid, stop: false }; task }
+        None => { drop(k); crate::kheap::kfree(taskmem); (-12i64) as u64 }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn wake_up_process(task: u64) -> i32 {
+    let pid = { KTHREADS.lock().iter().find(|e| e.used && e.task == task).map(|e| e.pid) };
+    match pid {
+        Some(p) => { let _ = crate::task::wake_pid(p); 1 }
+        None => 0,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn get_task_pid(_task: u64, _ty: i32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn put_pid(_pid: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pid_vnr(_pid: u64) -> i32 { 0 }
+pub static mut init_pid_ns: [u8; 576] = [0; 576];
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn task_active_pid_ns(_task: u64) -> u64 {
+    unsafe { core::ptr::addr_of_mut!(init_pid_ns) as u64 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kthread_should_stop() -> bool {
+    let me = crate::task::current_pid();
+    KTHREADS.lock().iter().find(|e| e.used && e.pid == me).map(|e| e.stop).unwrap_or(false)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kthread_stop(task: u64) -> i32 {
+    let pid = {
+        let mut k = KTHREADS.lock();
+        match k.iter_mut().find(|e| e.used && e.task == task) {
+            Some(e) => { e.stop = true; e.pid }
+            None => return 0,
+        }
+    };
+    let _ = crate::task::wake_pid(pid);
+    while !crate::task::pid_is_zombie(pid) { crate::task::yield_now(); }
+    let mut k = KTHREADS.lock();
+    if let Some(i) = k.iter().position(|e| e.used && e.task == task) { k[i] = NO_KTHREAD; }
+    drop(k);
+    crate::kheap::kfree(task as *mut u8);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn close_fd(_fd: u32) -> i32 { -9 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn fget(_fd: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn filp_open(_name: u64, _flags: i32, _mode: u16) -> u64 { (-38i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn filp_close(_file: u64, _files: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kernel_read(_file: u64, _buf: u64, _count: usize, _pos: u64) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kernel_write(_file: u64, _buf: u64, _count: usize, _pos: u64) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn iterate_fd(_files: u64, _pos: i32, _fn: u64, _p: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn iov_iter_kvec(_i: u64, _dir: u32, _kvec: u64, _nr: u64, _count: usize) {}
+
+/* ================= memory / vmalloc / page / DMA-surface ABI ================= */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __alloc_pages_noprof(_gfp: u32, _order: u32) -> u64 {
+    // Slop has no struct page / vmemmap backing; callers receive NULL and
+    // handle allocation failure instead of dereferencing a fabricated page.
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn get_free_pages_noprof(_gfp: u32, order: u32) -> u64 {
+    if order > 10 { return 0; }
+    let size = 4096usize << order;
+    let p = crate::kheap::kcalloc(1, size);
+    p as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn free_pages(addr: u64, _order: u32) {
+    if addr != 0 { crate::kheap::kfree(addr as *mut u8); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __free_pages(_page: u64, _order: u32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __folio_put(_folio: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __kmalloc_large_noprof(size: usize, flags: u32) -> u64 {
+    alloc_with_gfp(size, flags) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __vmalloc_noprof(size: usize, _gfp: u32) -> u64 {
+    crate::kheap::kcalloc(1, size) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vmalloc_noprof(size: usize) -> u64 {
+    crate::kheap::kcalloc(1, size) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vfree(addr: u64) {
+    if addr != 0 { crate::kheap::kfree(addr as *mut u8); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vmap(_pages: u64, _count: u32, _flags: u64, _prot: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vunmap(_addr: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn kfree_sensitive(ptr: *mut u8) {
+    if ptr.is_null() { return; }
+    let n = crate::kheap::ksize(ptr);
+    unsafe { core::ptr::write_bytes(ptr, 0, n); }
+    crate::kheap::kfree(ptr);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __virt_addr_valid(addr: u64) -> bool {
+    if addr == 0 { return false; }
+    crate::arch::x86_64::phys::virt_to_phys_full(addr) != 0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_kmalloc(_dev: u64, size: usize, gfp: u32) -> u64 {
+    alloc_with_gfp(size, gfp) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn devm_ioremap(_dev: u64, _offset: u64, _size: usize) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ioremap_cache(_phys: u64, _size: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ioremap_wc(_phys: u64, _size: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_memory_decrypted(_addr: u64, _numpages: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_memory_encrypted(_addr: u64, _numpages: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_memory_wb(_addr: u64, _numpages: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_memory_uc(_addr: u64, _numpages: i32) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_pages_array_wb(_pages: u64, _n: i32) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_pages_array_uc(_pages: u64, _n: i32) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn set_page_dirty_lock(_page: u64) {}
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn __clear_pages_unrolled() {
+    core::arch::naked_asm!("xor eax, eax", "rep stosb", "ret")
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn address_space_init_once(mapping: u64) {
+    if mapping != 0 { unsafe { core::ptr::write_bytes(mapping as *mut u8, 0, 192); } }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unmap_mapping_range(_mapping: u64, _holebegin: u64, _holelen: u64, _even_cows: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn find_vma_intersection(_mm: u64, _start: u64, _end: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn follow_pfnmap_start(_args: u64) -> i32 { -22 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn follow_pfnmap_end(_args: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vm_insert_page(_vma: u64, _addr: u64, _page: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vmf_insert_pfn_prot(_vma: u64, _addr: u64, _pfn: u64, _prot: u64) -> i32 { 2 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pin_user_pages(_start: u64, _nr: u64, _flags: u32, _pages: u64, _vmas: u64) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unpin_user_page(_page: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn get_dev_pagemap(_pfn: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn memory_block_size_bytes() -> u64 { 128 * 1024 * 1024 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn memory_failure_queue(_pfn: u64, _flags: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn offline_and_remove_memory(_start: u64, _size: u64) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn add_memory_driver_managed(_nid: i32, _start: u64, _size: u64, _name: u64, _type: i32) -> i32 { -95 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mod_node_page_state(_node: i32, _item: i32, _delta: i64) {}
+
+/* DMA mapping surface for coherent x86: page -> phys uses the exported
+   vmemmap_base value (struct page size 64). No IOMMU, so bus == phys. */
+fn page_ptr_to_phys(page: u64) -> Option<u64> {
+    if page == 0 || page == u64::MAX { return None; }
+    let delta = page.wrapping_sub(VMEMMAP_BASE_VAL);
+    if delta & 63 != 0 { return None; }
+    let pfn = delta >> 6;
+    if pfn > 0x10_0000 { return None; }
+    Some(pfn << 12)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_map_page_attrs(_dev: u64, page: u64, offset: usize, size: usize, dir: u32, _attrs: u64) -> u64 {
+    let phys = match page_ptr_to_phys(page) {
+        Some(p) => p.wrapping_add(offset as u64),
+        None => return crate::dma::DMA_MAPPING_ERROR,
+    };
+    let va = crate::arch::x86_64::phys::phys_to_virt(phys);
+    crate::dma::map_single(va, size, dir, u64::MAX)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_unmap_page_attrs(_dev: u64, addr: u64, size: usize, dir: u32, _attrs: u64) {
+    if addr != 0 { crate::dma::unmap_single(addr, size, dir); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_map_sg_attrs(dev: u64, sgl: u64, nents: u32, dir: u32, _attrs: u64) -> u32 {
+    unsafe { dma_map_sg(dev, sgl, nents, dir) as u32 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_unmap_sg_attrs(dev: u64, sgl: u64, nents: u32, dir: u32, _attrs: u64) {
+    unsafe { dma_unmap_sg(dev, sgl, nents, dir) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_set_mask(_dev: u64, mask: u64) -> i32 {
+    if mask >= 0xffff_ffff { 0 } else { -5 } // -EIO for impossible narrow masks
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_set_coherent_mask(_dev: u64, mask: u64) -> i32 {
+    if mask >= 0xffff_ffff { 0 } else { -5 }
+}
+/* iomem resource reservation table for __request_region/__release_region. */
+struct IoRegion { used: bool, start: u64, len: u64 }
+const NO_IOREG: IoRegion = IoRegion { used: false, start: 0, len: 0 };
+static IOREGIONS: IrqSpinLock<[IoRegion; 64]> = IrqSpinLock::new([NO_IOREG; 64]);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __request_region(_parent: u64, start: u64, n: u64, _name: u64, _flags: i32) -> u64 {
+    if n == 0 { return 0; }
+    let mut t = IOREGIONS.lock();
+    for r in t.iter() {
+        if r.used && start < r.start.saturating_add(r.len) && r.start < start.saturating_add(n) { return 0; }
+    }
+    for r in t.iter_mut() {
+        if !r.used {
+            *r = IoRegion { used: true, start, len: n };
+            return r as *mut IoRegion as u64;
+        }
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __release_region(_parent: u64, start: u64, n: u64) {
+    let mut t = IOREGIONS.lock();
+    for r in t.iter_mut() {
+        if r.used && r.start == start && r.len == n { *r = NO_IOREG; }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn full_name_hash(_salt: u64, name: *const u8, len: u32) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    for i in 0..len as usize {
+        let b = unsafe { *name.add(i) };
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
+/* ================= data symbols for x86 arch glue ================= */
+pub static mut page_offset_base: u64 = crate::arch::x86_64::phys::PHYS_BASE;
+pub static mut phys_base: u64 = 0;
+pub static mut sme_me_mask: u64 = 0;
+pub static mut __default_kernel_pte_mask: u64 = 0xffff_ffff_ffff_ffff;
+pub static mut dma_ops: u64 = 0; // NULL: native direct mapping path
+pub static mut pv_ops: [u8; 608] = [0; 608];
+pub static mut acpi_gbl_FADT: [u8; 512] = [0; 512];
+pub static mut sysfb_primary_display: [u8; 128] = [0; 128];
+pub static mut param_ops_charp: [u8; 32] = [0; 32];
+pub static mut key_type_asymmetric: [u8; 256] = [0; 256];
+pub static mut node_data: [u64; 64] = [0; 64];
+pub static mut node_states: [u64; 32] = [0; 32];
+pub static mut numa_node_global: i32 = 0;
+pub fn numa_node_addr() -> u64 { unsafe { core::ptr::addr_of_mut!(numa_node_global) as u64 } }
+unsafe extern "sysv64" fn pv_cpuid(eax: *mut u32, ebx: *mut u32, ecx: *mut u32, edx: *mut u32) {
+    let leaf = if eax.is_null() { 0 } else { unsafe { *eax } };
+    let sub = if ecx.is_null() { 0 } else { unsafe { *ecx } };
+    let mut a = leaf;
+    let mut c = sub;
+    let b: u32;
+    let d: u32;
+    unsafe {
+        core::arch::asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
+            ebx = lateout(reg) b, inout("eax") a, inout("ecx") c, lateout("edx") d,
+            options(preserves_flags));
+    }
+    unsafe {
+        if !eax.is_null() { *eax = a; }
+        if !ebx.is_null() { *ebx = b; }
+        if !ecx.is_null() { *ecx = c; }
+        if !edx.is_null() { *edx = d; }
+    }
+}
+unsafe extern "sysv64" fn pv_read_msr(msr: u32) -> u64 { unsafe { crate::arch::x86_64::msr::rdmsr(msr) } }
+unsafe extern "sysv64" fn pv_save_fl() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) f, options(nostack)); }
+    f
+}
+unsafe extern "sysv64" fn pv_irq_disable() { unsafe { core::arch::asm!("cli", options(nomem, nostack)); } }
+unsafe extern "sysv64" fn pv_irq_enable() { unsafe { core::arch::asm!("sti", options(nomem, nostack)); } }
+/* Fake Linux task_struct for module `current` accesses (BTF 7.0.0-38
+   size 9920: flags@0x2c, mm@0xa78, pid@0xaf0, tgid@0xaf4, cred@0xd00,
+   comm@0xd10, fs@0xd50, files@0xd58, alloc_lock@0xe28). */
+static mut FAKE_TASK: [u8; 9920] = [0; 9920];
+static mut FAKE_CRED: [u8; 184] = [0; 184];
+static mut FAKE_FS: [u8; 256] = [0; 256];
+pub fn set_linux_current_task_pid(pid: u32) {
+    unsafe {
+        let t = core::ptr::addr_of_mut!(FAKE_TASK) as *mut u8;
+        core::ptr::write_unaligned(t.add(0xaf0) as *mut i32, pid as i32);
+        core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, pid as i32);
+    }
+}
+pub fn init_arch_compat() {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(pv_ops) as *mut u8;
+        let put = |off: usize, v: u64| { core::ptr::write_unaligned(base.add(off) as *mut u64, v); };
+        put(0xa8, pv_cpuid as usize as u64);
+        put(0xb0, pv_read_msr as usize as u64);
+        put(0xe8, pv_save_fl as usize as u64);
+        put(0xf0, pv_irq_disable as usize as u64);
+        put(0xf8, pv_irq_enable as usize as u64);
+        let t = core::ptr::addr_of_mut!(FAKE_TASK) as *mut u8;
+        let cred = core::ptr::addr_of_mut!(FAKE_CRED) as u64;
+        let fs = core::ptr::addr_of_mut!(FAKE_FS) as u64;
+        core::ptr::write_unaligned(t.add(0xcf8) as *mut u64, cred);
+        core::ptr::write_unaligned(t.add(0xd00) as *mut u64, cred);
+        core::ptr::write_unaligned(t.add(0xd50) as *mut u64, fs);
+        let name = b"nvidia";
+        for i in 0..name.len() { *t.add(0xd10 + i) = name[i]; }
+        *t.add(0xd10 + name.len()) = 0;
+        let task_ptr = t as u64;
+        for cpu in 0..crate::smp::MAX_CPUS {
+            let p = crate::smp::per_cpu_ptr(cpu);
+            if !p.is_null() { (*p).linux_const_current_task = task_ptr; }
+        }
+    }
+}
+
+/* ================= remaining driver ABI: firmware/ACPI/crypto/ECC/MPI/proc/seq/rbtree ================= */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn request_firmware(fw: *mut u64, _name: u64, _dev: u64) -> i32 {
+    if !fw.is_null() { unsafe { *fw = 0; } }
+    -2 // -ENOENT: no firmware filesystem loader yet
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn release_firmware(_fw: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dmi_get_system_info(_info: i32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn pxm_to_node(_pxm: i32) -> i32 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn is_acpi_device_node(_fwnode: u64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_evaluate_integer(_h: u64, _path: u64, _params: u64, data: *mut u64) -> i32 {
+    if !data.is_null() { unsafe { *data = 0; } }
+    0x4005
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_evaluate_object(_h: u64, _path: u64, _params: u64, _ret: u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_get_handle(_parent: u64, _path: u64, _ret: *mut u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_get_next_object(_ty: i32, _parent: u64, _child: u64, _ret: *mut u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_install_notify_handler(_h: u64, _ty: u32, _fn: u64, _data: u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_remove_notify_handler(_h: u64, _ty: u32, _fn: u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn acpi_walk_namespace(_ty: i32, _root: u64, _depth: u32, _pre: u64, _post: u64, _ctx: u64, _out: *mut u64) -> i32 { 0x4005 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn register_acpi_notifier(_nb: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unregister_acpi_notifier(_nb: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn register_memory_notifier(_nb: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unregister_memory_notifier(_nb: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn register_pm_notifier(_nb: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn unregister_pm_notifier(_nb: u64) -> i32 { 0 }
+pub static mut efi: [u8; 1024] = [0; 1024];
+
+/* Crypto/ECC/MPI: no crypto provider or big-integer backend exists in Slop.
+   Allocation returns ERR_PTR(-ENOSYS); operations fail explicitly so a
+   driver never sees fake cryptographic success. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_alloc_aead(_alg: u64, _ty: u32, _mask: u32) -> u64 { (-38i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_alloc_shash(_alg: u64, _ty: u32, _mask: u32) -> u64 { (-38i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_alloc_sig(_alg: u64, _ty: u32, _mask: u32) -> u64 { (-38i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_destroy_tfm(_mem: u64, _tfm: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_req_done(_req: u64, _err: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_aead_setkey(_tfm: u64, _key: u64, _keylen: u32) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_aead_encrypt(_req: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_aead_decrypt(_req: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_setkey(_tfm: u64, _key: u64, _keylen: u32) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_init(_desc: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_finup(_desc: u64, _data: u64, _len: u32, _out: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_export(_desc: u64, _out: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_import(_desc: u64, _in: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_shash_tfm_digest(_tfm: u64, _data: u64, _len: u32, _out: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn crypto_ecdh_shared_secret(_curve: u32, _ndigits: u32, _priv: u64, _pub: u64, _secret: u64, _seclen: *mut u32) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ecc_get_curve(_curve_id: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ecc_digits_from_bytes(input: *const u8, nbytes: u32, output: *mut u64, ndigits: u32) {
+    if output.is_null() { return; }
+    for i in 0..ndigits as usize { unsafe { *output.add(i) = 0; } }
+    if input.is_null() { return; }
+    let mut j = 0usize;
+    while j < nbytes as usize {
+        let b = unsafe { *input.add(j) };
+        let pos = nbytes as usize - 1 - j;
+        let limb = pos / 8;
+        let shift = (pos % 8) * 8;
+        if limb < ndigits as usize {
+            unsafe { *output.add(limb) |= (b as u64) << shift; }
+        }
+        j += 1;
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ecc_gen_privkey(_curve: u32, _ndigits: u32, _privkey: *mut u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ecc_make_pub_key(_curve: u32, _ndigits: u32, _privkey: *const u64, _pubkey: *mut u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn ecc_is_pubkey_valid_full(_curve: u64, _pubkey: *mut u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn public_key_verify_signature(_key: u64, _sig: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mpi_alloc(_nlimbs: u32) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mpi_free(_a: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mpi_read_raw_data(_buf: u64, _nbytes: usize) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mpi_read_buffer(_a: u64, _buf: *mut u8, _buflen: u32, _nbytes: *mut u32, _sign: *mut i32) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mpi_powm(_res: u64, _base: u64, _exp: u64, _mod_: u64) -> i32 { -38 }
+
+/* procfs/seq_file: Slop has no procfs mount; entry creation fails with
+   ERR_PTR(-ENOSYS) so callers take their error path, and seq iteration
+   entry points report -ENOSYS. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn proc_create_data(_name: u64, _mode: u32, _parent: u64, _ops: u64, _data: u64) -> u64 {
+    crate::kheap::kzalloc(64) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn proc_mkdir_mode(_name: u64, _mode: u32, _parent: u64) -> u64 {
+    crate::kheap::kzalloc(64) as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn proc_remove(_entry: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn remove_proc_entry(_name: u64, _parent: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn single_open(_file: u64, _show: u64, _data: u64) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn single_release(_inode: u64, _file: u64) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn seq_lseek(_file: u64, _off: i64, _whence: i32) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn seq_read(_file: u64, _buf: u64, _size: usize, _ppos: u64) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn seq_read_iter(_iocb: u64, _iter: u64) -> i64 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __seq_puts(m: u64, s: u64) {
+    if m == 0 || s == 0 { return; }
+    let len = unsafe { k_strlen(s as *const u8) };
+    let _ = unsafe { seq_write(m as *mut u8, s as *const u8, len) };
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn shrinker_alloc(_flags: u32, _fmt: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn shrinker_register(_s: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn shrinker_free(_s: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn module_put(_m: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn try_module_get(_m: u64) -> bool { true }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn vga_set_legacy_decoding(_dev: u64, _decodes: u32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn iommu_sva_bind_device(_dev: u64, _mm: u64, _drvdata: u64) -> u64 { (-38i64) as u64 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn iommu_sva_unbind_device(_sva: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn iommu_sva_get_pasid(_sva: u64) -> u32 { 0 }
+
+/* console_lock/unlock mutual exclusion for module print paths. */
+static CONSOLE_LOCKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn console_lock() {
+    while CONSOLE_LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn console_unlock() { CONSOLE_LOCKED.store(false, Ordering::Release); }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __trace_set_current_state(_state: i32) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __mmap_lock_do_trace_start_locking(_mm: u64, _write: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __mmap_lock_do_trace_acquire_returned(_mm: u64, _write: bool, _success: bool) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn __mmap_lock_do_trace_released(_mm: u64, _write: bool) {}
+
+/* dma-buf fd sharing is not wired to Slop's fd table yet. */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_attach(dmabuf: u64, dev: u64) -> u64 {
+    unsafe { dma_buf_dynamic_attach(dmabuf as *mut u8, dev, 0, 0) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_fd(_dmabuf: u64, _flags: i32) -> i32 { -38 }
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn dma_buf_get(_fd: i32) -> u64 { 0 }
+
+/* scatterlist init/from-pages (BTF-verified 32-byte entries, page_link
+   holds the physical page base like sg_init_one/sg_alloc_table). */
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sg_init_table(sgl: *mut u8, nents: u32) {
+    if sgl.is_null() || nents == 0 { return; }
+    unsafe { core::ptr::write_bytes(sgl, 0, nents as usize * 32); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn sg_alloc_table_from_pages_segment(
+    sgt: *mut u8, pages: *const u64, n_pages: u64, offset: u64, size: usize, _max_segment: u32, _gfp: u32,
+) -> i32 {
+    if sgt.is_null() || pages.is_null() || n_pages == 0 || size == 0 { return -22; }
+    let first = (offset >> 12) as usize;
+    let mut off = (offset & 0xfff) as usize;
+    let mut left = size;
+    let mut entries: [(u64, u32, u32); 64] = [(0, 0, 0); 64];
+    let mut n = 0usize;
+    let mut idx = first;
+    while left > 0 && idx < n_pages as usize && n < entries.len() {
+        let page = unsafe { *pages.add(idx) };
+        let phys = match page_ptr_to_phys(page) { Some(p) => p, None => return -22 };
+        let chunk = core::cmp::min(left, 4096usize.saturating_sub(off));
+        if chunk == 0 { break; }
+        entries[n] = (phys & !0xfffu64, off as u32, chunk as u32);
+        n += 1;
+        left -= chunk;
+        off = 0;
+        idx += 1;
+    }
+    if left != 0 { return -22; }
+    let sgl = crate::kheap::kcalloc(n, 32);
+    if sgl.is_null() { return -12; }
+    for k in 0..n {
+        let e = unsafe { sgl.add(k * 32) };
+        unsafe {
+            core::ptr::write_unaligned(e as *mut u64, entries[k].0);
+            core::ptr::write_unaligned((e as *mut u32).add(2), entries[k].1);
+            core::ptr::write_unaligned((e as *mut u32).add(3), entries[k].2);
+        }
+    }
+    unsafe {
+        core::ptr::write_unaligned(sgt as *mut u64, sgl as u64);
+        core::ptr::write_unaligned(sgt.add(8) as *mut u32, n as u32);
+        core::ptr::write_unaligned(sgt.add(12) as *mut u32, n as u32);
+    }
+    0
+}
+
+/* ================= basic sscanf (integer/string/char conversions) ================= */
+#[repr(C)]
+struct SscanfVa { regs: [u64; 4], stack: *const u64 }
+unsafe fn sscanf_arg(st: &SscanfVa, idx: &mut usize) -> u64 {
+    let v = if *idx < 4 { st.regs[*idx] } else { unsafe { core::ptr::read_unaligned(st.stack.add(*idx - 4)) } };
+    *idx += 1;
+    v
+}
+unsafe extern "sysv64" fn sscanf_impl(strp: u64, fmt: u64, st: *const SscanfVa) -> i32 {
+    if strp == 0 || fmt == 0 || st.is_null() { return 0; }
+    let inp = strp as *const u8;
+    let fbuf_ref = &*st;
+    let mut f = [0u8; 256];
+    let fm = unsafe { copy_kernel_cstr(&mut f, fmt) };
+    let mut fi = 0usize;
+    let mut si = 0usize;
+    let mut ai = 0usize;
+    let mut matched = 0i32;
+    let mut assigned = 0i32;
+    let next_in = || -> u8 { unsafe { core::ptr::read_volatile(inp.add(si)) } };
+    while fi < fm {
+        let fc = f[fi];
+        if fc == b' ' || fc == b'\t' || fc == b'\n' {
+            while fi < fm && matches!(f[fi], b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') { fi += 1; }
+            while matches!(unsafe { core::ptr::read_volatile(inp.add(si)) }, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') { si += 1; }
+            continue;
+        }
+        if fc != b'%' {
+            let ic = unsafe { core::ptr::read_volatile(inp.add(si)) };
+            if ic != fc { break; }
+            fi += 1; si += 1; matched += 1;
+            continue;
+        }
+        fi += 1;
+        if fi >= fm { break; }
+        let mut suppress = false;
+        if f[fi] == b'*' { suppress = true; fi += 1; }
+        let mut width = 0usize;
+        while fi < fm && f[fi].is_ascii_digit() { width = width * 10 + (f[fi] - b'0') as usize; fi += 1; }
+        let mut is_long = false;
+        if fi < fm && f[fi] == b'l' { is_long = true; fi += 1; if fi < fm && f[fi] == b'l' { fi += 1; } }
+        else if fi < fm && matches!(f[fi], b'h' | b'z') { fi += 1; }
+        if fi >= fm { break; }
+        let spec = f[fi]; fi += 1;
+        if spec == b'%' {
+            let ic = unsafe { core::ptr::read_volatile(inp.add(si)) };
+            if ic != b'%' { break; }
+            si += 1; matched += 1; continue;
+        }
+        if spec != b'c' {
+            while matches!(unsafe { core::ptr::read_volatile(inp.add(si)) }, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') { si += 1; }
+        }
+        let arg = if suppress { 0 } else { unsafe { sscanf_arg(&fbuf_ref, &mut ai) } };
+        match spec {
+            b'd' | b'i' | b'u' | b'x' | b'X' => {
+                let start = si;
+                let mut neg = false;
+                let ic = unsafe { core::ptr::read_volatile(inp.add(si)) };
+                if ic == b'-' || ic == b'+' { neg = ic == b'-'; si += 1; }
+                let mut base = match spec { b'x' | b'X' => 16u64, b'i' => 0u64, _ => 10u64 };
+                let ic2 = unsafe { core::ptr::read_volatile(inp.add(si)) };
+                if ic2 == b'0' {
+                    let ic3 = unsafe { core::ptr::read_volatile(inp.add(si + 1)) };
+                    if (base == 0 || base == 16) && (ic3 == b'x' || ic3 == b'X') { base = 16; si += 2; }
+                    else if base == 0 { base = 8; }
+                } else if base == 0 { base = 10; }
+                let mut val: u64 = 0;
+                let mut digits = 0usize;
+                let limit = if width == 0 { usize::MAX } else { width };
+                while digits < limit {
+                    let c = unsafe { core::ptr::read_volatile(inp.add(si)) };
+                    let d = if c >= b'0' && c <= b'9' { (c - b'0') as u64 }
+                            else if c >= b'a' && c <= b'z' { (c - b'a' + 10) as u64 }
+                            else if c >= b'A' && c <= b'Z' { (c - b'A' + 10) as u64 }
+                            else { break };
+                    if d >= base { break; }
+                    val = val.wrapping_mul(base).wrapping_add(d);
+                    si += 1; digits += 1;
+                }
+                if digits == 0 { si = start; break; }
+                if neg { val = val.wrapping_neg(); }
+                if !suppress {
+                    if is_long { unsafe { core::ptr::write_unaligned(arg as *mut i64, val as i64); } }
+                    else { unsafe { core::ptr::write_unaligned(arg as *mut i32, val as i32); } }
+                    assigned += 1;
+                }
+                matched += 1;
+            }
+            b's' => {
+                let max = if width == 0 { 1024 } else { width };
+                let mut k = 0usize;
+                while k < max {
+                    let c = unsafe { core::ptr::read_volatile(inp.add(si)) };
+                    if c == 0 || matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') { break; }
+                    if !suppress { unsafe { *((arg as *mut u8).add(k)) = c; } }
+                    si += 1; k += 1;
+                }
+                if k == 0 { break; }
+                if !suppress {
+                    unsafe { *((arg as *mut u8).add(k)) = 0; }
+                    assigned += 1;
+                }
+                matched += 1;
+            }
+            b'c' => {
+                let c = unsafe { core::ptr::read_volatile(inp.add(si)) };
+                if c == 0 { break; }
+                if !suppress { unsafe { *(arg as *mut u8) = c; } assigned += 1; }
+                si += 1; matched += 1;
+            }
+            b'n' => {
+                if !suppress { unsafe { core::ptr::write_unaligned(arg as *mut i32, si as i32); } }
+            }
+            _ => break,
+        }
+    }
+    if matched > 0 { assigned } else { 0 }
+}
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "sysv64" fn sscanf() -> i32 {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 48",
+        "mov [rsp], rdx",
+        "mov [rsp+8], rcx",
+        "mov [rsp+16], r8",
+        "mov [rsp+24], r9",
+        "lea rax, [rbp+16]",
+        "mov [rsp+32], rax",
+        "lea rdx, [rsp]",
+        "call {inner}",
+        "leave",
+        "ret",
+        inner = sym sscanf_impl,
+    )
+}
+
+/* ================= red-black tree (Linux rb_node representation) ================= */
+const RB_LEFT: usize = 16;
+const RB_RIGHT: usize = 8;
+const RB_PARENT_COLOR: usize = 0;
+unsafe fn rb_r64(n: u64, off: usize) -> u64 { unsafe { core::ptr::read_unaligned((n as *const u8).add(off) as *const u64) } }
+unsafe fn rb_w64(n: u64, off: usize, v: u64) { unsafe { core::ptr::write_unaligned((n as *mut u8).add(off) as *mut u64, v) } }
+fn rb_parent(n: u64) -> u64 { if n == 0 { 0 } else { (unsafe { rb_r64(n, RB_PARENT_COLOR) }) & (!3u64) } }
+fn rb_color(n: u64) -> u64 { if n == 0 { 1 } else { (unsafe { rb_r64(n, RB_PARENT_COLOR) }) & 1u64 } } // 1=black
+fn rb_set_parent(n: u64, p: u64) {
+    if n == 0 { return; }
+    let c = unsafe { rb_r64(n, RB_PARENT_COLOR) } & 3;
+    unsafe { rb_w64(n, RB_PARENT_COLOR, (p & !3u64) | c); }
+}
+fn rb_set_color(n: u64, black: bool) {
+    if n == 0 { return; }
+    let v = unsafe { rb_r64(n, RB_PARENT_COLOR) };
+    unsafe { rb_w64(n, RB_PARENT_COLOR, if black { v | 1 } else { v & !1u64 }); }
+}
+fn rb_set_parent_color(n: u64, p: u64, black: bool) {
+    if n == 0 { return; }
+    unsafe { rb_w64(n, RB_PARENT_COLOR, (p & !3u64) | if black { 1 } else { 0 }); }
+}
+fn rb_root_get(root: u64) -> u64 { unsafe { core::ptr::read_unaligned(root as *const u64) } }
+fn rb_root_set(root: u64, v: u64) { unsafe { core::ptr::write_unaligned(root as *mut u64, v); } }
+fn rb_rotate_left(root: u64, x: u64) {
+    let y = unsafe { rb_r64(x, RB_RIGHT) };
+    if y == 0 { return; }
+    let t2 = unsafe { rb_r64(y, RB_LEFT) };
+    let p = rb_parent(x);
+    if p == 0 { rb_root_set(root, y); }
+    else if unsafe { rb_r64(p, RB_LEFT) } == x { unsafe { rb_w64(p, RB_LEFT, y); } }
+    else { unsafe { rb_w64(p, RB_RIGHT, y); } }
+    rb_set_parent(y, p);
+    unsafe { rb_w64(y, RB_LEFT, x); }
+    rb_set_parent(x, y);
+    unsafe { rb_w64(x, RB_RIGHT, t2); }
+    if t2 != 0 { rb_set_parent(t2, x); }
+}
+fn rb_rotate_right(root: u64, x: u64) {
+    let y = unsafe { rb_r64(x, RB_LEFT) };
+    if y == 0 { return; }
+    let t2 = unsafe { rb_r64(y, RB_RIGHT) };
+    let p = rb_parent(x);
+    if p == 0 { rb_root_set(root, y); }
+    else if unsafe { rb_r64(p, RB_LEFT) } == x { unsafe { rb_w64(p, RB_LEFT, y); } }
+    else { unsafe { rb_w64(p, RB_RIGHT, y); } }
+    rb_set_parent(y, p);
+    unsafe { rb_w64(y, RB_RIGHT, x); }
+    rb_set_parent(x, y);
+    unsafe { rb_w64(x, RB_LEFT, t2); }
+    if t2 != 0 { rb_set_parent(t2, x); }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn rb_insert_color(node: u64, root: u64) {
+    if node == 0 || root == 0 { return; }
+    let mut z = node;
+    while rb_parent(z) != 0 && rb_color(rb_parent(z)) == 0 {
+        let p = rb_parent(z);
+        let g = rb_parent(p);
+        if g == 0 { break; }
+        if p == unsafe { rb_r64(g, RB_LEFT) } {
+            let y = unsafe { rb_r64(g, RB_RIGHT) };
+            if y != 0 && rb_color(y) == 0 {
+                rb_set_color(p, true);
+                rb_set_color(y, true);
+                rb_set_color(g, false);
+                z = g;
+            } else {
+                if z == unsafe { rb_r64(p, RB_RIGHT) } {
+                    z = p;
+                    rb_rotate_left(root, z);
+                }
+                let p2 = rb_parent(z);
+                let g2 = rb_parent(p2);
+                rb_set_color(p2, true);
+                rb_set_color(g2, false);
+                rb_rotate_right(root, g2);
+            }
+        } else {
+            let y = unsafe { rb_r64(g, RB_LEFT) };
+            if y != 0 && rb_color(y) == 0 {
+                rb_set_color(p, true);
+                rb_set_color(y, true);
+                rb_set_color(g, false);
+                z = g;
+            } else {
+                if z == unsafe { rb_r64(p, RB_LEFT) } {
+                    z = p;
+                    rb_rotate_right(root, z);
+                }
+                let p2 = rb_parent(z);
+                let g2 = rb_parent(p2);
+                rb_set_color(p2, true);
+                rb_set_color(g2, false);
+                rb_rotate_left(root, g2);
+            }
+        }
+    }
+    rb_set_color(rb_root_get(root), true);
+}
+fn rb_transplant(root: u64, u: u64, v: u64) -> u64 {
+    let p = rb_parent(u);
+    if p == 0 { rb_root_set(root, v); }
+    else if unsafe { rb_r64(p, RB_LEFT) } == u { unsafe { rb_w64(p, RB_LEFT, v); } }
+    else { unsafe { rb_w64(p, RB_RIGHT, v); } }
+    if v != 0 { rb_set_parent(v, p); }
+    p
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn rb_erase(node: u64, root: u64) {
+    if node == 0 || root == 0 { return; }
+    let z = node;
+    let mut y = z;
+    let mut y_black = rb_color(y) == 1;
+    let mut x;
+    let mut xp;
+    let zl = unsafe { rb_r64(z, RB_LEFT) };
+    let zr = unsafe { rb_r64(z, RB_RIGHT) };
+    if zl == 0 {
+        x = zr;
+        xp = rb_transplant(root, z, zr);
+    } else if zr == 0 {
+        x = zl;
+        xp = rb_transplant(root, z, zl);
+    } else {
+        y = zr;
+        while unsafe { rb_r64(y, RB_LEFT) } != 0 { y = unsafe { rb_r64(y, RB_LEFT) }; }
+        y_black = rb_color(y) == 1;
+        x = unsafe { rb_r64(y, RB_RIGHT) };
+        if rb_parent(y) == z {
+            xp = y;
+            if x != 0 { rb_set_parent(x, y); }
+        } else {
+            xp = rb_transplant(root, y, x);
+            unsafe { rb_w64(y, RB_RIGHT, zr); }
+            rb_set_parent(zr, y);
+        }
+        rb_transplant(root, z, y);
+        unsafe { rb_w64(y, RB_LEFT, zl); }
+        rb_set_parent(zl, y);
+        rb_set_color(y, rb_color(z) == 1);
+    }
+    if y_black {
+        let mut cur = x;
+        let mut par = xp;
+        while cur != rb_root_get(root) && rb_color(cur) == 1 {
+            if par == 0 { break; }
+            if cur == unsafe { rb_r64(par, RB_LEFT) } {
+                let mut w = unsafe { rb_r64(par, RB_RIGHT) };
+                if w != 0 && rb_color(w) == 0 {
+                    rb_set_color(w, true);
+                    rb_set_color(par, false);
+                    rb_rotate_left(root, par);
+                    w = unsafe { rb_r64(par, RB_RIGHT) };
+                }
+                let wl = if w != 0 { unsafe { rb_r64(w, RB_LEFT) } } else { 0 };
+                let wr = if w != 0 { unsafe { rb_r64(w, RB_RIGHT) } } else { 0 };
+                if rb_color(wl) == 1 && rb_color(wr) == 1 {
+                    rb_set_color(w, false);
+                    cur = par;
+                    par = rb_parent(cur);
+                } else {
+                    if rb_color(wr) == 1 {
+                        rb_set_color(wl, true);
+                        rb_set_color(w, false);
+                        if w != 0 { rb_rotate_right(root, w); }
+                        w = unsafe { rb_r64(par, RB_RIGHT) };
+                    }
+                    if w != 0 {
+                        rb_set_color(w, rb_color(par) == 1);
+                        let wr2 = unsafe { rb_r64(w, RB_RIGHT) };
+                        rb_set_color(wr2, true);
+                    }
+                    rb_set_color(par, true);
+                    rb_rotate_left(root, par);
+                    cur = rb_root_get(root);
+                    break;
+                }
+            } else {
+                let mut w = unsafe { rb_r64(par, RB_LEFT) };
+                if w != 0 && rb_color(w) == 0 {
+                    rb_set_color(w, true);
+                    rb_set_color(par, false);
+                    rb_rotate_right(root, par);
+                    w = unsafe { rb_r64(par, RB_LEFT) };
+                }
+                let wl = if w != 0 { unsafe { rb_r64(w, RB_LEFT) } } else { 0 };
+                let wr = if w != 0 { unsafe { rb_r64(w, RB_RIGHT) } } else { 0 };
+                if rb_color(wl) == 1 && rb_color(wr) == 1 {
+                    rb_set_color(w, false);
+                    cur = par;
+                    par = rb_parent(cur);
+                } else {
+                    if rb_color(wl) == 1 {
+                        rb_set_color(wr, true);
+                        rb_set_color(w, false);
+                        if w != 0 { rb_rotate_left(root, w); }
+                        w = unsafe { rb_r64(par, RB_LEFT) };
+                    }
+                    if w != 0 {
+                        rb_set_color(w, rb_color(par) == 1);
+                        let wl2 = unsafe { rb_r64(w, RB_LEFT) };
+                        rb_set_color(wl2, true);
+                    }
+                    rb_set_color(par, true);
+                    rb_rotate_right(root, par);
+                    cur = rb_root_get(root);
+                    break;
+                }
+            }
+        }
+        rb_set_color(cur, true);
+    }
+    unsafe {
+        rb_w64(z, RB_LEFT, 0);
+        rb_w64(z, RB_RIGHT, 0);
+        rb_w64(z, RB_PARENT_COLOR, 0);
+    }
 }

@@ -15,6 +15,7 @@ switch_context:
     push %r13
     push %r14
     push %r15
+    pushfq
     mov %rsp,(%rdi)
     movups %xmm0,0(%rdx)
     movups %xmm1,16(%rdx)
@@ -63,6 +64,7 @@ switch_context:
     movups 208(%rcx),%xmm13
     movups 224(%rcx),%xmm14
     movups 240(%rcx),%xmm15
+    popfq
     pop %r15
     pop %r14
     pop %r13
@@ -102,6 +104,7 @@ switch_context_nosave:
     movups 208(%rdx),%xmm13
     movups 224(%rdx),%xmm14
     movups 240(%rdx),%xmm15
+    popfq
     pop %r15
     pop %r14
     pop %r13

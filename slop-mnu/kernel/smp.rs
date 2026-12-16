@@ -669,6 +669,8 @@ pub struct PerCpuData {
        Appended at end so existing offsets are unchanged. */
     pub linux_canary: u64,
     pub linux_preempt: u64,
+    pub linux_numa_node: u64,
+    pub linux_const_current_task: u64,
 }
 
 impl PerCpuData {
@@ -694,6 +696,8 @@ impl PerCpuData {
             _pad3: [0; 7],
             linux_canary: 0x5a5a5a5a5a5a5a5a,
             linux_preempt: 0,
+            linux_numa_node: 0,
+            linux_const_current_task: 0,
         }
     }
 }

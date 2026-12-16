@@ -42,6 +42,7 @@ pub mod vdso;
 pub mod kheap;
 pub mod module;
 pub mod linux_compat;
+pub mod export_align;
 pub mod virtio_transport;
 pub mod irq;
 pub mod dma;
@@ -108,6 +109,7 @@ extern "sysv64" fn kmain_high_continue()->!{
     let kbase=((arch::x86_64::phys::KIMAGE_BASE>>39)&511)as usize;
     unsafe { root.keep_slots(&arch::x86_64::phys::Identity,&[base,base+1,kbase]); }
     if let Err(e)=module::init_kernel_alias(){println!("kernel module alias init failed: {}",e);arch::halt()}
+    linux_compat::init_arch_compat();
     let features=arch::x86_64::cpu::detect();
     let rsp0=unsafe { core::ptr::addr_of!(RING0_STACK.0) as u64 + 65536 };
     let ist=unsafe { core::ptr::addr_of!(DOUBLE_FAULT_STACK.0) as u64 + 65536 };
