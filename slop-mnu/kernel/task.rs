@@ -449,7 +449,7 @@ pub fn spawn_kernel(entry:fn())->Result<u32,i64>{
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
  KERNEL_ENTRIES.lock()[slot]=Some(entry);
  KERNEL_ARG_ENTRIES.lock()[slot]=None;
- let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
+ let cr3=KERNEL_CR3.load(Ordering::Relaxed);
   publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }
@@ -461,7 +461,7 @@ pub fn spawn_kernel_arg(entry:unsafe extern "sysv64" fn(u64)->i32,arg:u64)->Resu
  KERNEL_ARG_ENTRIES.lock()[slot]=Some(entry);
  KERNEL_ARGS[slot].store(arg,Ordering::Relaxed);
  KERNEL_ENTRIES.lock()[slot]=None;
- let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
+ let cr3=KERNEL_CR3.load(Ordering::Relaxed);
  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }

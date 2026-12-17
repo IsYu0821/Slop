@@ -672,3 +672,20 @@ future virgl-capable environment.
     `cudaEventCreate`, `cudaMemPrefetchAsync` to the GPU, stream kernel
     launch, event synchronization, and managed results all returned 0
     (`RT_MANAGED_RESULT ok=1`).
+
+## nvidia-smi and kernel-thread CR3 lifetime on real RTX 4060 (2026-12-17)
+
+- Unmodified `nvidia-smi` now runs end-to-end against the real GPU and exits
+  0, reporting Driver Version `595.91.07`, CUDA Version `13.2`, GPU 0
+  `NVIDIA GeForce RTX 4060 Laptop GPU`, 8188 MiB total memory, 53C, P3,
+  7W/35W, and no running compute processes.
+- Root cause fixed: kernel threads created by `spawn_kernel()` and
+  `spawn_kernel_arg()` captured `PageTableRoot::current().pml4` (the
+  caller's user CR3). When the loading process later `execve`d and freed its
+  old PML4, those kthreads retained a dangling CR3 and caused a triple fault
+  on the next context switch. Kernel threads now pin `KERNEL_CR3` (the
+  persistent bootstrap root) like Linux kthreads.
+- Validation: `/tmp/opencode/nvsmi.c` loads the module stack and execs
+  `/bin/nvidia-smi`; QEMU returns debug-exit 33. The CUDA runtime test
+  (including managed memory, streams, events, and prefetch) still passes
+  (`RT_DONE`, 173-line log); `tools/check-source.sh` passes.
