@@ -725,6 +725,16 @@ future virgl-capable environment.
   - Clean validation: `/tmp/opencode/cuda-harness.sh` exits 33 with
     `VKC_DONE`, `resources: reclaimed pid=4 fds=4 ...`, and
     `process address space reclaimed status=0 vector=0`; no teardown fault.
-- Remaining gaps: Vulkan graphics/swapchain/DRM/KMS presentation on the real
-  GPU, HMM/pageable memory (UVM HMM disable flag still required), and
-  `nvidia-peermem` remain to be implemented and validated.
+- Vulkan offscreen graphics validation now passes on the real RTX 4060:
+  - `vkgfx.c` creates a `B8G8R8A8_UNORM` 64x64 color-attachment image,
+    renders a fullscreen triangle through a vertex/fragment pipeline into a
+    render pass, copies the image to a host-visible buffer, and reads the
+    pixels back.
+  - Result: `VKG_RESULT ok=1 b=191 g=127 r=64 a=255`,
+    `VKG_UNIFORM ok=1`, `VKG_DONE`; all 4096 pixels matched and QEMU exited
+    33 (`resources: reclaimed pid=4 fds=4 ...`, status 0). Sources are
+    `/tmp/opencode/vkgfx.c`, `vkgfx_vs.glsl`, and `vkgfx_fs.glsl`.
+- Remaining gaps: Vulkan swapchain/DRM/KMS presentation on the real GPU,
+  OpenGL/EGL window-system paths, HMM/pageable memory (UVM HMM disable flag
+  still required), and `nvidia-peermem` remain to be implemented and
+  validated.
