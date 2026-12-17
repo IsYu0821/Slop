@@ -661,3 +661,14 @@ future virgl-capable environment.
   `memremap_pages`/`request_free_mem_region` now return `-ENOSYS` error
   pointers, so a non-HMM-disabled UVM init fails cleanly instead of
   dereferencing NULL.
+- Additional CUDA validation (same real GPU):
+  - Driver VMM: 2 MiB allocation granularity, `cuMemCreate`,
+    `cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`, kernel execution
+    on the mapped VA (`CU_VMM_RESULT ok=1`), `cuMemUnmap`,
+    `cuMemAddressFree`, and `cuMemRelease` all returned 0.
+  - `cuMemHostRegister` on a malloc buffer, `cuMemHostGetDevicePointer`,
+    and `cuMemHostUnregister` all returned 0.
+  - Runtime streams/events and UVM prefetch: `cudaStreamCreate`,
+    `cudaEventCreate`, `cudaMemPrefetchAsync` to the GPU, stream kernel
+    launch, event synchronization, and managed results all returned 0
+    (`RT_MANAGED_RESULT ok=1`).
