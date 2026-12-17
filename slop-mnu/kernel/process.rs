@@ -354,13 +354,17 @@ impl Process{
  /* Releases address space and descriptors after an unrecoverable spawn failure. */
   pub fn abandon(&mut self){let access=Identity;let root=self.root();Self::unmap_external_mappings(&root,&self.vm);for &slot in &[self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot,BRK_SLOT]{let _=root.destroy_private_slot(&access,slot);}crate::vdso::unmap_from(&root,&access);let _=crate::memory::free_frame(self.cr3);self.cr3=0;if self.seccomp_filter!=0{let _=seccomp_filter_release(self.seccomp_filter as u64);self.seccomp_filter=0;self.seccomp_filter_len=0;}}
  /* Runs on exit and on fatal user faults; ends on the bootstrap tables. */
-  pub fn teardown_exit(&mut self,status:i32,vector:u64){
+  pub fn teardown_exit(&mut self,status:i32,vector:u64)->TeardownTail{
    let fd_descriptors=self.fds.descriptor_count();
    let fd_descriptions=self.fds.open_description_count();
    let vm=self.vm.resource_stats();
    let tasks=crate::task::resource_stats();
    crate::println!("resources: exit pid={} fds={} open_files={} mmap_areas={} mmap_pages={} tasks_active={} tasks_zombie={}",crate::task::current_pid(),fd_descriptors,fd_descriptions,vm.areas,vm.pages,tasks.active,tasks.zombies);
    let bootstrap=PageTableRoot{pml4:self.bootstrap_cr3};unsafe{bootstrap.activate()}
+   /* The task still has to be resumable across interrupts while it tears
+      down; point its saved CR3 at the bootstrap tables before the user
+      tables are recycled, otherwise a context switch reloads freed PML4. */
+   crate::task::bind_current_address_space(self.bootstrap_cr3,crate::task::current_kernel_stack_top());
    let access=Identity;let root=self.root();Self::unmap_external_mappings(&root,&self.vm);
    let mut cleanup_ok=true;
    if let Err(e)=root.destroy_private_slot(&access,self.image_slot){crate::println!("warning: image slot teardown failed errno={}",e);cleanup_ok=false}
@@ -375,11 +379,9 @@ impl Process{
    self.cr3=0;
    if self.seccomp_filter!=0{if let Err(e)=seccomp_filter_release(self.seccomp_filter as u64){crate::println!("warning: seccomp filter release failed errno={}",e);cleanup_ok=false}self.seccomp_filter=0;self.seccomp_filter_len=0;}
    crate::record_lock::release_pid(crate::task::current_pid());
-   let closed_fds=self.fds.close_all();
+   let fds=core::mem::replace(&mut self.fds,FdTable::invalid());
    self.vm.clear();
-   if closed_fds!=fd_descriptors||self.fds.descriptor_count()!=0||self.vm.resource_stats()!=crate::vm::ResourceStats::default(){cleanup_ok=false}
-   if cleanup_ok{crate::println!("resources: reclaimed pid={} fds={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,vm.areas,vm.pages)}else{crate::println!("resources: cleanup incomplete pid={} fds_closed={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,vm.areas,vm.pages)}
-   crate::println!("process address space reclaimed status={} vector={}",status,vector);
+   TeardownTail{fds,expected_fds:fd_descriptors,vm,cleanup_ok,status,vector}
  }
  /* Swaps in a freshly committed exec image and tears down the old one. */
   pub fn replace_image(&mut self,new_cr3:u64,image_slot:usize,stack_slot:usize,interp_slot:usize)->Result<(),i64>{
@@ -397,6 +399,18 @@ impl Process{
       image go away with it. */
    crate::vdso::unmap_from(&root,&access);
   if crate::memory::free_frame(old.0).is_err(){crate::println!("warning: old exec PML4 recycle failed")}Ok(())
+ }
+}
+/* Close descriptor tables after the outer process-table lock has been
+   released: driver release callbacks may sleep or wait for timer IRQs, and
+   holding PROCS across them would deadlock the tick path. */
+pub struct TeardownTail{fds:FdTable,expected_fds:usize,vm:crate::vm::ResourceStats,cleanup_ok:bool,status:i32,vector:u64}
+impl TeardownTail{
+ pub fn finish(mut self){
+  let closed_fds=self.fds.close_all();
+  if closed_fds!=self.expected_fds||self.fds.descriptor_count()!=0{self.cleanup_ok=false}
+  if self.cleanup_ok{crate::println!("resources: reclaimed pid={} fds={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,self.vm.areas,self.vm.pages)}else{crate::println!("resources: cleanup incomplete pid={} fds_closed={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,self.vm.areas,self.vm.pages)}
+  crate::println!("process address space reclaimed status={} vector={}",self.status,self.vector);
  }
 }
 impl Drop for Process{fn drop(&mut self){if self.seccomp_filter!=0{let _=seccomp_filter_release(self.seccomp_filter as u64);self.seccomp_filter=0;self.seccomp_filter_len=0;}}}

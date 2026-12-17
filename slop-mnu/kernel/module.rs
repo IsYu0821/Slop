@@ -68,8 +68,9 @@ const R_PC64: u32 = 24;
    real Linux (kernel 0xffffffff80000000+, modules 0xffffffffa0000000+).
    Slop itself runs at 0xffff9000...; the alias maps the same frames a
    second time: the kernel image at ALIAS_KBASE+offset, modules in the
-   64 MiB ALIAS_MBASE window (+256 MiB above the kernel alias, mirroring
-   the real layout). Same physical pages, same permission bits, so there
+   64 MiB ALIAS_MBASE window (1 GiB above the kernel alias, leaving room
+   for large embedded initramfs images). Same physical pages, same
+   permission bits, so there
    is no cache-aliasing hazard; RX text stays RX and RW data stays RW+NX.
    PC32 between an alias module and an alias export stays well inside the
    +/-2 GiB range, and R_32S sign-extends back to the alias address.
@@ -81,8 +82,8 @@ const R_PC64: u32 = 24;
    show alias VAs (subtract ALIAS_KBASE-KIMAGE_BASE to recover the link
    address shown in build/kernel.map). */
 pub const ALIAS_KBASE: u64 = 0xffff_ffff_8000_0000;
-pub const ALIAS_MBASE: u64 = 0xffff_ffff_9000_0000;
-/* Module area: 256 MiB above the kernel alias, 64 MiB window. */
+pub const ALIAS_MBASE: u64 = 0xffff_ffff_c000_0000;
+/* Module area: 1 GiB above the kernel alias, 64 MiB window. */
 const MODULE_BASE: u64 = ALIAS_MBASE;
 const MODULE_END: u64 = MODULE_BASE + 0x400_0000;
 static MODULE_NEXT: AtomicU64 = AtomicU64::new(MODULE_BASE);

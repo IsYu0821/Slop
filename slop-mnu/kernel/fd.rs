@@ -42,6 +42,7 @@ impl FdTable{
   tables[id]=FdState{used:true,refs:1,..EMPTY_FD_STATE};
   Ok(Self{id:id as u16})
  }
+ pub const fn invalid()->Self{Self{id:INVALID_FD_TABLE}}
  pub fn stdio()->Result<Self,i64>{
   let table=Self::alloc_empty()?;
   let mut ids=[0u32;3];let mut count=0;

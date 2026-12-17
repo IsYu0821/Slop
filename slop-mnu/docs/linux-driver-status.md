@@ -689,3 +689,42 @@ future virgl-capable environment.
   `/bin/nvidia-smi`; QEMU returns debug-exit 33. The CUDA runtime test
   (including managed memory, streams, events, and prefetch) still passes
   (`RT_DONE`, 173-line log); `tools/check-source.sh` passes.
+
+## Vulkan/EGL compute and process-teardown CR3 lifetime on real RTX 4060 (2026-12-17)
+
+- The module alias window moved from `0xffffffff90000000` to
+  `0xffffffffc0000000` (`ALIAS_MBASE = ALIAS_KBASE + 1 GiB`) so the embedded
+  initramfs/kernel image can grow past 256 MiB without colliding with the
+  64 MiB module area. Existing modules still load with PC32 relocations
+  resolved.
+- Vulkan compute now runs through the unmodified NVIDIA driver and libGLX/
+  EGL stack:
+  - Vulkan loader loads `nvidia_icd.json` / `libGLX_nvidia.so.0`, initializes
+    the NVIDIA ICD (`vkCreateInstance` rc=0), and enumerates the RTX 4060
+    (`NVIDIA GeForce RTX 4060 Laptop GPU`, API 1.4.329, vendor 0x10de,
+    device 0x28a0, six queue families).
+  - Feeding GLSL via `glslangValidator` produced SPIR-V; a Vulkan compute
+    pipeline dispatched a shader that filled 262,144 output words. Results
+    verified `VKC_RESULT ok=1 out0=5001 outlast=5256`, followed by
+    `VKC_DONE` and clean process exit (QEMU debug-exit 33).
+  - Required host runtime pieces included `libvulkan.so.1`, `libGLX_nvidia`,
+    NVIDIA GL/EGL/TLS/Vulkan compiler libraries, X11/xcb dependencies,
+    `libEGL.so.1`, `libGLdispatch.so.0`, `libEGL_nvidia`,
+    `libnvidia-eglcore`, Vulkan ICD JSON, and GLVND/EGL external-platform
+    JSON files.
+- Fixed the process-exit triple fault after Vulkan teardown:
+  - `Process::teardown_exit` activates the bootstrap kernel page tables and
+    frees the user PML4, but the scheduler's `Task.cr3` still held the freed
+    user CR3. When the timer interrupt preempted during descriptor close,
+    `apply_arch_state()` reloaded the freed CR3 and execution faulted.
+  - Teardown now binds the current task's saved CR3 to `bootstrap_cr3`
+    before recycling the address space. Descriptor closing was also deferred
+    to `TeardownTail::finish()` after the process-table lock is released,
+    because NVIDIA release callbacks enable interrupts; holding `PROCS`
+    across them caused timer-path lock inversion.
+  - Clean validation: `/tmp/opencode/cuda-harness.sh` exits 33 with
+    `VKC_DONE`, `resources: reclaimed pid=4 fds=4 ...`, and
+    `process address space reclaimed status=0 vector=0`; no teardown fault.
+- Remaining gaps: Vulkan graphics/swapchain/DRM/KMS presentation on the real
+  GPU, HMM/pageable memory (UVM HMM disable flag still required), and
+  `nvidia-peermem` remain to be implemented and validated.

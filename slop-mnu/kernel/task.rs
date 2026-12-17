@@ -1279,9 +1279,12 @@ pub fn exit(code:i32)->!{
   crate::println!("thread {} exited {}",current_pid(),code);
   finish(code,0);
  }
-  clear_child_tid_current();robust_exit();crate::println!("task {} exited {}",current_pid(),code);with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,0)});finish(code,0)}
+  clear_child_tid_current();robust_exit();crate::println!("task {} exited {}",current_pid(),code);
+  let tail=with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,0)});
+  if let Some(t)=tail{t.finish();}
+  finish(code,0)}
 /* Kills the current task as if terminated by sig; wait status reports the signal. */
-pub fn exit_signal(sig:i32)->!{clear_child_tid_current();robust_exit();crate::println!("task {} terminated by signal {}",current_pid(),sig);with_current_process(|proc|proc.teardown_exit(128+sig,sig as u64));finish(128+sig,sig as u8)}
+pub fn exit_signal(sig:i32)->!{clear_child_tid_current();robust_exit();crate::println!("task {} terminated by signal {}",current_pid(),sig);let tail=with_current_process(|proc|proc.teardown_exit(128+sig,sig as u64));if let Some(t)=tail{t.finish();}finish(128+sig,sig as u8)}
 pub fn stack_guard(){
  let r:u64;unsafe{core::arch::asm!("mov {}, rsp",out(reg)r,options(nostack,preserves_flags));}
  let top=current_kernel_stack_top();
@@ -1291,7 +1294,7 @@ pub fn stack_guard(){
   crate::arch::halt();
  }
 }
-pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{clear_child_tid_current();robust_exit();crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);with_current_process(|proc|proc.teardown_exit(128+11,vector));finish(128+11,11)}
+pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{clear_child_tid_current();robust_exit();crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);let tail=with_current_process(|proc|proc.teardown_exit(128+11,vector));if let Some(t)=tail{t.finish();}finish(128+11,11)}
 /* Post-switch hook, called from switch_context on the incoming stack right
    after the new rsp is loaded. Completes the outgoing task's transition: a
    yielding task becomes Runnable and ownership is released. Doing this here
