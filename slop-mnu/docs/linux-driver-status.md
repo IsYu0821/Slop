@@ -734,7 +734,19 @@ future virgl-capable environment.
     `VKG_UNIFORM ok=1`, `VKG_DONE`; all 4096 pixels matched and QEMU exited
     33 (`resources: reclaimed pid=4 fds=4 ...`, status 0). Sources are
     `/tmp/opencode/vkgfx.c`, `vkgfx_vs.glsl`, and `vkgfx_fs.glsl`.
-- Remaining gaps: Vulkan swapchain/DRM/KMS presentation on the real GPU,
-  OpenGL/EGL window-system paths, HMM/pageable memory (UVM HMM disable flag
+- EGL/OpenGL ES offscreen rendering also passes on the real RTX 4060:
+  - `eglprobe.c` enumerates one NVIDIA EGL device via `eglQueryDevicesEXT`,
+    initializes EGL 1.5 (`EGL_PLATFORM_DEVICE_EXT`), creates a 64x64 pbuffer
+    and an OpenGL ES 2 context, clears to `(0.2, 0.4, 0.6, 1.0)`, and reads
+    back the center pixel with `glReadPixels`.
+  - Result: `EGL_INIT device ok 1.5 vendor='NVIDIA'`;
+    `EGL_GL vendor='NVIDIA Corporation' renderer='NVIDIA GeForce RTX 4060
+    Laptop GPU/PCIe/SSE2' version='OpenGL ES 3.2 NVIDIA 595.91.07'`;
+    `EGL_RESULT ok=1 r=51 g=102 b=153 a=255 err=0x0`; `EGL_DONE ok=1`.
+    QEMU exited 33 with clean process reclamation. This required adding
+    GLVND `libGLESv2.so.2` and `libGLESv2_nvidia.so.2` alongside the
+    existing EGL/NVIDIA libraries in the test manifest.
+- Remaining gaps: Vulkan swapchain/DRM/KMS presentation and window-system
+  EGL/GLX paths on the real GPU, HMM/pageable memory (UVM HMM disable flag
   still required), and `nvidia-peermem` remain to be implemented and
   validated.
