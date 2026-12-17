@@ -304,6 +304,52 @@ pub fn with_current_vm<R>(f:impl FnOnce(&mut Process)->R)->Option<R>{
  let mut procs=PROCS.lock();
  procs[use_slot].as_mut().map(f)
 }
+pub fn fault_user_page(addr:u64,write:bool)->bool{
+ let vma=with_current_vm(|p|p.vm.find_vma(addr as usize).map(|a|a.lin_vma).unwrap_or(0)).unwrap_or(0);
+ if vma!=0&&unsafe{crate::linux_compat::linux_vma_has_fault(vma)}{
+  return unsafe{crate::linux_compat::linux_vma_fault(vma,addr,write)};
+ }
+ with_current_vm(|p|p.handle_page_fault(addr,write).is_ok()).unwrap_or(false)
+}
+pub fn unmap_linux_mapping(mapping:u64,hole_begin:u64,hole_len:u64){
+ if hole_begin==0||hole_len==0{return}
+ let hole_end=hole_begin.saturating_add(hole_len);
+ let mut targets=[(0u64,0u64,0u64);64];
+ let mut n=0usize;
+ {
+  let procs=PROCS.lock();
+  for slot in 0..MAX_TASKS{
+   let Some(p)=procs[slot].as_ref() else{continue};
+   let cr3=p.cr3;
+   let areas=p.vm.resource_stats().areas;
+   for ai in 0..areas{
+    let Some(a)=p.vm.area(ai) else{continue};
+    let vma=a.lin_vma;
+    if vma==0{continue}
+    let vp=vma as *const u8;
+    let file=unsafe{core::ptr::read_unaligned(vp.add(88) as *const u64)};
+    let fmap=if file!=0{unsafe{core::ptr::read_unaligned((file as *const u8).add(0x10) as *const u64)}}else{0};
+    if mapping!=0&&fmap!=mapping{continue}
+    let vstart=unsafe{core::ptr::read_unaligned(vp as *const u64)};
+    let vend=unsafe{core::ptr::read_unaligned(vp.add(8) as *const u64)};
+    let pgoff=unsafe{core::ptr::read_unaligned(vp.add(80) as *const u64)}.wrapping_shl(12);
+    let map_end=pgoff.saturating_add(vend.saturating_sub(vstart));
+    let s=core::cmp::max(hole_begin,pgoff);
+    let e=core::cmp::min(hole_end,map_end);
+    if s<e&&n<targets.len(){
+     targets[n]=(cr3,(s-pgoff+vstart)&!4095u64,e-pgoff+vstart);
+     n+=1;
+    }
+   }
+  }
+ }
+ for &(cr3,start,end) in &targets[..n]{
+  let root=crate::arch::x86_64::paging::PageTableRoot{pml4:cr3};
+  let phys=crate::arch::x86_64::phys::Identity;
+  let mut va=start;
+  while va<end{let _=root.unmap_page(&phys,va);va+=4096;}
+ }
+}
 pub fn has_current_process()->bool{let m=SCHED.lock().cpu_current[cpu()];if m==IDLE_USIZE{return false}PROCS.lock()[m].is_some()}
 /* Sums the accounted CPU ticks of a process and all its live threads. */
 pub fn process_cpu_ns_sum(tgid:u32)->u64{

@@ -612,14 +612,49 @@ future virgl-capable environment.
   - Pinned host memory: `cudaMallocHost` plus H2D copy, GPU `add_one`, and
     D2H copy succeeded (`RT_PINNED_RESULT ok=1`), exercising the
     `pin_user_pages`/frame-refcount path beyond context creation.
-- Managed memory remains unsupported: `cudaMallocManaged` returns 0 and
-  kernel synchronization returns 0, but host-visible contents are not
-  coherent (`RT_MANAGED_RESULT ok=0`, values unchanged), consistent with the
-  remaining lack of UVM HMM/mmu-notifier/migration support. The
-  `UVM_INIT_FLAGS_DISABLE_HMM` workaround is still required for UVM
-  initialization.
+- At this stage managed memory was not coherent: `cudaMallocManaged` returned 0
+  and kernel synchronization returned 0, but host-visible contents remained
+  unchanged (`RT_MANAGED_RESULT ok=0`). This was fixed by the CPU-fault/VMA
+  work recorded below; the `UVM_INIT_FLAGS_DISABLE_HMM` workaround is still
+  required for UVM initialization.
 - Verification log: `/tmp/opencode/cuda-harness.log` (166 lines; QEMU still
   exits through harness timeout 124 after the test finishes).
   `tools/check-source.sh` passes; temporary test binaries live in
   `/tmp/opencode/cuda-test`, `/tmp/opencode/cuda-rt-test`, and
   `/tmp/opencode/cuda-driver-test`.
+
+## CUDA managed memory and VMA fault path on real RTX 4060 (2026-12-17)
+
+- Managed memory is now coherent across CPU and GPU:
+  `cudaMallocManaged` + host initialization + `add_one` GPU kernel +
+  `cudaDeviceSynchronize` produced `RT_MANAGED_RESULT ok=1` (`7001..269144`),
+  and a subsequent D2D/D2H copy also matched (`RT_MANAGED_COPY_RESULT ok=1`).
+  The regular and pinned-host tests continue to pass.
+- Compatibility work enabling UVM CPU faults and migration:
+  - User-page faults now consult the VMA's Linux `vm_ops->fault` before
+    falling back to Slop's anonymous demand pager. A new
+    `task::fault_user_page` snapshots the VMA under the process lock, releases
+    it, constructs the Linux 7.0 `struct vm_fault` layout (`vma`, `pgoff`,
+    page-aligned `address`, `real_address`, `flags`) and invokes the driver
+    callback with interrupts enabled. This lets UVM run its managed-memory
+    CPU fault handler outside Slop's process lock.
+  - `vm_get_page_prot()` now maps Linux VMA flags to x86 PTE protection bits
+    (present/user/write/NX), and char-device VMAs initialize `vm_page_prot`
+    from those flags.
+  - `vm_insert_page()` maps the driver-provided `struct page` directly into
+    the current address space without reacquiring the process lock.
+  - `unmap_mapping_range()` now walks the VMA ledgers of all live processes,
+    matches the fake `address_space`, and zaps the corresponding user PTEs so
+    UVM can invalidate stale CPU mappings before migration or protection
+    upgrades.
+  - The fake `task_struct` now has a valid kernel stack (`stack@0x20`) for
+    `KSTK_EIP(current)` / `task_pt_regs()` reads used by UVM's perf-event
+    fault notification, and the UVM CPU fault sets a fake read-lock state on
+    `mmap_lock` for `uvm_assert_mmap_lock_locked()`.
+  - `find_vma_intersection()` and `follow_pfnmap_start()` now resolve backed
+    VMAs and report their PFN/protection state instead of returning stubs.
+- Verification log: `/tmp/opencode/cuda-harness.log` (171 lines; QEMU exits
+  via harness timeout 124 after `RT_DONE`). `tools/check-source.sh` passes.
+- Remaining gaps: `UVM_INIT_FLAGS_DISABLE_HMM` is still required, and
+  pageable-memory/HMM/mmu-notifier backends, DRM/KMS atomic modesetting,
+  real rendering, and `nvidia-peermem` remain unimplemented or untested.

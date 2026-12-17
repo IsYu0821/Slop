@@ -2705,7 +2705,13 @@ pub unsafe extern "sysv64" fn remap_pfn_range(
     0
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vm_get_page_prot(_flags: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn vm_get_page_prot(flags: u64) -> u64 {
+    let mut p = 0u64;
+    if flags & 7 != 0 { p |= 1 | 4; }
+    if flags & 2 != 0 { p |= 2; }
+    if flags & 4 == 0 { p |= 1u64 << 63; }
+    p
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pgprot_writecombine(prot: u64) -> u64 {
     // Identity until the pgprot model lands (WB default; mmap phase fixes
@@ -4569,11 +4575,9 @@ pub fn linux_char_mmap(id: u32, base: usize, len: usize, prot: u64, flags: u64, 
     lc_wr64(vb, 0, base as u64);
     lc_wr64(vb, 8, (base + len) as u64);
     lc_wr64(vb, 16, core::ptr::addr_of_mut!(FAKE_MM) as u64);
-    let mut pg = 1u64 | 4u64; // _PAGE_PRESENT | _PAGE_USER
-    if prot & 2 != 0 { pg |= 2; }
-    if prot & 4 == 0 { pg |= 1u64 << 63; }
-    lc_wr64(vb, 24, pg);
-    lc_wr64(vb, 32, linux_mmap_vm_flags(prot, flags));
+    let vf = linux_mmap_vm_flags(prot, flags);
+    lc_wr64(vb, 24, unsafe { vm_get_page_prot(vf) });
+    lc_wr64(vb, 32, vf);
     lc_wr64(vb, 72, 0); // vm_ops
     lc_wr64(vb, 80, offset >> 12); // vm_pgoff
     lc_wr64(vb, 88, file as u64); // vm_file
@@ -6144,14 +6148,54 @@ pub unsafe extern "sysv64" fn address_space_init_once(mapping: u64) {
     if mapping != 0 { unsafe { core::ptr::write_bytes(mapping as *mut u8, 0, 192); } }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn unmap_mapping_range(_mapping: u64, _holebegin: u64, _holelen: u64, _even_cows: bool) {}
+pub unsafe extern "sysv64" fn unmap_mapping_range(mapping: u64, holebegin: u64, holelen: u64, _even_cows: bool) {
+    crate::task::unmap_linux_mapping(mapping, holebegin, holelen);
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn find_vma_intersection(_mm: u64, _start: u64, _end: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn find_vma_intersection(_mm: u64, start: u64, end: u64) -> u64 {
+    if start >= end { return 0; }
+    crate::task::with_current_vm(|p| {
+        let n = p.vm.resource_stats().areas;
+        for i in 0..n {
+            if let Some(a) = p.vm.area(i) {
+                if (a.end as u64) > start && (a.start as u64) < end {
+                    return a.lin_vma;
+                }
+            }
+        }
+        0
+    }).unwrap_or(0)
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn follow_pfnmap_start(_args: u64) -> i32 { -22 }
+pub unsafe extern "sysv64" fn follow_pfnmap_start(args: u64) -> i32 {
+    if args == 0 { return -22; }
+    let vma = lc_rd64(args as *const u8, 0);
+    let address = lc_rd64(args as *const u8, 8);
+    if vma == 0 { return -22; }
+    let root = crate::arch::x86_64::paging::PageTableRoot::current();
+    let phys = crate::arch::x86_64::phys::Identity;
+    let (pa, flags) = match root.query(&phys, address) {
+        Some(v) if v.1 & crate::arch::x86_64::paging::PRESENT != 0 => v,
+        _ => return -14,
+    };
+    lc_wr64(args as *mut u8, 32, (pa & !4095u64) >> 12);
+    lc_wr64(args as *mut u8, 40, 0xffff_ffff_ffff_f000u64);
+    lc_wr64(args as *mut u8, 48, flags & 0xfff);
+    unsafe {
+        core::ptr::write_unaligned((args as *mut u8).add(56), if flags & crate::arch::x86_64::paging::WRITABLE != 0 { 1u8 } else { 0u8 });
+        core::ptr::write_unaligned((args as *mut u8).add(57), 1u8);
+    }
+    0
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn follow_pfnmap_end(_args: u64) {}
-#[unsafe(no_mangle)]
+pub unsafe fn linux_vma_has_fault(vma: u64) -> bool {
+    if vma == 0 { return false; }
+    let p = vma as *const u8;
+    let ops = lc_rd64(p, 72) as *const u8;
+    if ops.is_null() { return false; }
+    lc_rd64(ops, 40) != 0
+}
 pub unsafe extern "sysv64" fn vm_insert_page(vma: u64, addr: u64, page: u64) -> i32 {
     if vma == 0 || page == 0 || addr & 4095 != 0 { return -22; }
     let delta = page.wrapping_sub(unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VMEMMAP_BASE_VAL)) });
@@ -6159,11 +6203,43 @@ pub unsafe extern "sysv64" fn vm_insert_page(vma: u64, addr: u64, page: u64) -> 
     let pa = (delta >> 6) << 12;
     let prot = unsafe { core::ptr::read_unaligned((vma as *const u8).add(24) as *const u64) };
     let flags = linux_pte_flags(prot);
-    match crate::task::with_current_vm(|p| p.map_device_page(addr, pa, flags)) {
-        Some(Ok(())) => 0,
-        Some(Err(e)) => -(e as i32),
-        None => -3,
+    let root = crate::arch::x86_64::paging::PageTableRoot::current();
+    match root.map_page(&crate::arch::x86_64::phys::Identity, addr, pa, flags) {
+        Ok(()) => 0,
+        Err(e) => -(e as i32),
     }
+}
+pub unsafe fn linux_vma_fault(vma: u64, addr: u64, write: bool) -> bool {
+    let p = vma as *const u8;
+    let ops = lc_rd64(p, 72) as *const u8;
+    if ops.is_null() { return false; }
+    let fault_fn = lc_rd64(ops, 40);
+    if fault_fn == 0 { return false; }
+    let page = addr & !4095u64;
+    let start = lc_rd64(p, 0);
+    let mut vmf = [0u64; 14];
+    vmf[0] = vma;
+    vmf[2] = lc_rd64(p, 80).wrapping_add((page.wrapping_sub(start)) >> 12);
+    vmf[3] = page;
+    vmf[4] = addr;
+    if write {
+        unsafe { core::ptr::write_unaligned((vmf.as_mut_ptr() as *mut u8).add(40) as *mut u32, 1); }
+    }
+    let f: unsafe extern "sysv64" fn(u64) -> u32 = unsafe { core::mem::transmute(fault_fn) };
+    let mm = lc_rd64(p, 16) as *mut u8;
+    let lock_ptr = if mm.is_null() { core::ptr::null_mut() } else { unsafe { mm.add(0x190) as *mut u64 } };
+    let old_lock = if lock_ptr.is_null() { 0 } else { unsafe { core::ptr::read_unaligned(lock_ptr) } };
+    if !lock_ptr.is_null() && old_lock == 0 { unsafe { core::ptr::write_unaligned(lock_ptr, 0x100); } }
+    let ret = with_irqs_enabled(|| unsafe { f(vmf.as_mut_ptr() as u64) });
+    if !lock_ptr.is_null() && old_lock == 0 { unsafe { core::ptr::write_unaligned(lock_ptr, old_lock); } }
+    if ret & 0x873 != 0 { return false; }
+    let root = crate::arch::x86_64::paging::PageTableRoot::current();
+    let phys = crate::arch::x86_64::phys::Identity;
+    root.query(&phys, page).map(|(_, flags)| {
+        flags & crate::arch::x86_64::paging::PRESENT != 0
+            && flags & crate::arch::x86_64::paging::USER != 0
+            && (!write || flags & crate::arch::x86_64::paging::WRITABLE != 0)
+    }).unwrap_or(false)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn vmf_insert_pfn_prot(_vma: u64, _addr: u64, _pfn: u64, _prot: u64) -> i32 { 2 }
@@ -6186,7 +6262,7 @@ pub unsafe extern "sysv64" fn pin_user_pages(start: u64, nr: u64, gup_flags: u32
         let ok = |pa_flags: u64| pa_flags & PRESENT != 0 && pa_flags & USER != 0 && (!write || pa_flags & WRITABLE != 0);
         let present = root.query(&phys, va).map(|(_, f)| ok(f)).unwrap_or(false);
         if !present {
-            if !crate::task::with_current_vm(|p| p.handle_page_fault(va, write).is_ok()).unwrap_or(false) {
+            if !crate::task::fault_user_page(va, write) {
                 for i in 0..pinned {
                     let p = core::ptr::read_unaligned((pages as *const u64).add(i as usize));
                     unpin_user_page(p);
@@ -6369,6 +6445,9 @@ unsafe extern "sysv64" fn pv_irq_enable() { unsafe { core::arch::asm!("sti", opt
    size 9920: flags@0x2c, mm@0xa78, pid@0xaf0, tgid@0xaf4, cred@0xd00,
    comm@0xd10, fs@0xd50, files@0xd58, alloc_lock@0xe28). */
 static mut FAKE_TASK: [u8; 9920] = [0; 9920];
+#[repr(align(16))]
+struct FakeKStack([u8; 0x4000]);
+static mut FAKE_KSTACK: FakeKStack = FakeKStack([0; 0x4000]);
 static mut FAKE_FILES: [u8; 256] = [0; 256];
 static mut FAKE_CRED: [u8; 184] = [0; 184];
 static mut FAKE_FS: [u8; 256] = [0; 256];
@@ -6434,6 +6513,7 @@ pub fn init_arch_compat() {
         let t = core::ptr::addr_of_mut!(FAKE_TASK) as *mut u8;
         let cred = core::ptr::addr_of_mut!(FAKE_CRED) as u64;
         let fs = core::ptr::addr_of_mut!(FAKE_FS) as u64;
+        core::ptr::write_unaligned(t.add(0x20) as *mut u64, core::ptr::addr_of_mut!(FAKE_KSTACK) as u64);
         core::ptr::write_unaligned(t.add(0xcf8) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd00) as *mut u64, cred);
         core::ptr::write_unaligned(t.add(0xd50) as *mut u64, fs);
