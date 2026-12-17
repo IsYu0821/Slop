@@ -1913,7 +1913,9 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
 }
 static mut MIGHT_CALLER: u64 = 0;
 unsafe fn might_resched_inner() {
-    crate::task::yield_now();
+    if crate::task::take_need_resched() {
+        crate::task::yield_now();
+    }
 }
 /* kmalloc without profiling hooks; identical to kmalloc for Slop. */
 #[unsafe(no_mangle)]
@@ -2305,14 +2307,26 @@ fn sem_wait_idx(t: &mut [SemWait; 128], sem: u64) -> usize {
     }
     0
 }
+fn sem_remove_pid(t: &mut SemWait, pid: u32) {
+    let mut out = 0usize;
+    for i in 0..t.n {
+        if t.pids[i] != pid {
+            t.pids[out] = t.pids[i];
+            out += 1;
+        }
+    }
+    for i in out..t.n { t.pids[i] = 0; }
+    t.n = out;
+}
 fn sem_down_common(sem: u64, interruptible: bool) -> i32 {
     loop {
         let wait = {
             let mut t = SEM_WAITS.lock();
             let idx = sem_wait_idx(&mut t, sem);
+            let pid = crate::task::current_pid();
+            if pid != 0 { sem_remove_pid(&mut t[idx], pid); }
             if semaphore_try_down(sem) == 0 { return 0; }
             if interruptible && crate::task::has_deliverable_signal() { return -4; }
-            let pid = crate::task::current_pid();
             if pid != 0 && t[idx].n < 8 {
                 let n = t[idx].n;
                 t[idx].pids[n] = pid;
@@ -2338,53 +2352,206 @@ pub unsafe extern "sysv64" fn up(sem: u64) {
         &*((sem as *const u8).add(LINUX_SEMAPHORE_COUNT_OFFSET) as *const core::sync::atomic::AtomicU32)
     };
     let _ = count.fetch_update(core::sync::atomic::Ordering::Release, core::sync::atomic::Ordering::Relaxed, |n| Some(n.saturating_add(1)));
-    let wake = {
-        let mut t = SEM_WAITS.lock();
-        let idx = sem_wait_idx(&mut t, sem);
-        if t[idx].n > 0 {
-            let pid = t[idx].pids[0];
-            for i in 1..t[idx].n { t[idx].pids[i - 1] = t[idx].pids[i]; }
-            t[idx].n -= 1;
-            Some(pid)
-        } else { None }
-    };
-    if let Some(pid) = wake { let _ = crate::task::wake_pid(pid); }
+    loop {
+        let cand = {
+            let mut t = SEM_WAITS.lock();
+            let idx = sem_wait_idx(&mut t, sem);
+            if t[idx].n == 0 { None } else {
+                let pid = t[idx].pids[0];
+                sem_remove_pid(&mut t[idx], pid);
+                Some(pid)
+            }
+        };
+        match cand {
+            None => break,
+            Some(pid) => {
+                let (st, _, _) = crate::task::task_debug(pid);
+                if st == 0 || st == 5 { continue; }
+                let _ = crate::task::wake_pid(pid);
+                break;
+            }
+        }
+    }
 }
-/* rw_semaphore adapters serialize readers as well as writers. That is
-   conservative but preserves exclusion until the shared-read implementation
-   lands; trylock return values follow Linux (1 acquired, 0 busy). */
+/* Read/write semaphores: shared readers may nest and run concurrently;
+   writers wait for readers to drain.  Linux filesystems/drivers rely on
+   recursive read acquisition (e.g. nvidia_close nesting via fput), which
+   an exclusive reader adapter would deadlock. */
+const MAX_RWSEMS: usize = 8192;
+const MAX_RWSEM_WAITERS: usize = 8;
+#[derive(Clone, Copy)]
+struct RwsemState {
+    addr: u64,
+    readers: u32,
+    writer: bool,
+    pids: [u32; MAX_RWSEM_WAITERS],
+    n: usize,
+}
+const NO_RWSEM: RwsemState = RwsemState {
+    addr: 0, readers: 0, writer: false, pids: [0; MAX_RWSEM_WAITERS], n: 0,
+};
+static RWSEMS: IrqSpinLock<[RwsemState; MAX_RWSEMS]> = IrqSpinLock::new([NO_RWSEM; MAX_RWSEMS]);
+fn rwsem_idx(t: &mut [RwsemState; MAX_RWSEMS], addr: u64) -> usize {
+    let mut i = ((addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & (MAX_RWSEMS - 1);
+    for _ in 0..MAX_RWSEMS {
+        if t[i].addr == addr || t[i].addr == 0 {
+            if t[i].addr == 0 { t[i].addr = addr; }
+            return i;
+        }
+        i = (i + 1) & (MAX_RWSEMS - 1);
+    }
+    crate::println!("module: rwsem table full (addr={:#x})", addr);
+    MAX_RWSEMS - 1
+}
+fn rwsem_find(t: &[RwsemState; MAX_RWSEMS], addr: u64) -> Option<usize> {
+    let mut i = ((addr.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & (MAX_RWSEMS - 1);
+    for _ in 0..MAX_RWSEMS {
+        if t[i].addr == addr { return Some(i); }
+        if t[i].addr == 0 { return None; }
+        i = (i + 1) & (MAX_RWSEMS - 1);
+    }
+    None
+}
 /* rwsem_is_locked() is an inline check of rw_semaphore.count@0 in module
    code; mirror our table lock state into that word. Writer-locked uses bit
    0 (RWSEM_WRITER_LOCKED=1), readers use a nonzero value with bit0 clear. */
-fn rwsem_mark(sem: u64, write: bool) {
+fn rwsem_mark(sem: u64, write: bool, active: bool) {
     if sem != 0 {
-        let v: u64 = if write { 1 } else { 0x100 };
+        let v: u64 = if !active { 0 } else if write { 1 } else { 0x100 };
         unsafe { core::ptr::write_unaligned(sem as *mut u64, v); }
     }
 }
-fn rwsem_clear(sem: u64) {
-    if sem != 0 { unsafe { core::ptr::write_unaligned(sem as *mut u64, 0); } }
+fn rwsem_wake_waiters(idx: usize) {
+    let mut wake = [0u32; MAX_RWSEM_WAITERS];
+    let mut wn = 0usize;
+    {
+        let mut t = RWSEMS.lock();
+        let n = t[idx].n;
+        for i in 0..n { wake[i] = t[idx].pids[i]; }
+        wn = n;
+        t[idx].n = 0;
+        t[idx].pids = [0; MAX_RWSEM_WAITERS];
+    }
+    for i in 0..wn {
+        if wake[i] != 0 { let _ = crate::task::wake_pid(wake[i]); }
+    }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_read(sem: u64) { mod_lock_take(sem); rwsem_mark(sem, false); }
+pub unsafe extern "sysv64" fn down_read(sem: u64) {
+    if sem == 0 { return; }
+    loop {
+        let mut blocked = false;
+        {
+            let mut t = RWSEMS.lock();
+            let i = rwsem_idx(&mut t, sem);
+            if !t[i].writer {
+                if t[i].readers == u32::MAX { t[i].readers = 1; } else { t[i].readers += 1; }
+                rwsem_mark(sem, false, true);
+                return;
+            }
+            let pid = crate::task::current_pid();
+            if pid != 0 && t[i].n < MAX_RWSEM_WAITERS {
+                let n = t[i].n;
+                t[i].pids[n] = pid;
+                t[i].n = n + 1;
+                blocked = true;
+            }
+        }
+        if blocked { crate::task::block_current(); } else { crate::task::yield_now(); }
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn down_write(sem: u64) { mod_lock_take(sem); rwsem_mark(sem, true); }
+pub unsafe extern "sysv64" fn down_write(sem: u64) {
+    if sem == 0 { return; }
+    loop {
+        let mut blocked = false;
+        {
+            let mut t = RWSEMS.lock();
+            let i = rwsem_idx(&mut t, sem);
+            if !t[i].writer && t[i].readers == 0 {
+                t[i].writer = true;
+                rwsem_mark(sem, true, true);
+                return;
+            }
+            let pid = crate::task::current_pid();
+            if pid != 0 && t[i].n < MAX_RWSEM_WAITERS {
+                let n = t[i].n;
+                t[i].pids[n] = pid;
+                t[i].n = n + 1;
+                blocked = true;
+            }
+        }
+        if blocked { crate::task::block_current(); } else { crate::task::yield_now(); }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn downgrade_write(sem: u64) {
+    if sem == 0 { return; }
+    let idx = {
+        let mut t = RWSEMS.lock();
+        match rwsem_find(&t, sem) {
+            Some(i) => {
+                if t[i].writer {
+                    t[i].writer = false;
+                    t[i].readers = 1;
+                    rwsem_mark(sem, false, true);
+                }
+                i
+            }
+            None => usize::MAX,
+        }
+    };
+    if idx != usize::MAX { rwsem_wake_waiters(idx); }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn down_read_trylock(sem: u64) -> i32 {
-    let ok = mod_lock_try_take(sem);
-    if ok { rwsem_mark(sem, false); }
-    ok as i32
+    if sem == 0 { return 0; }
+    let mut t = RWSEMS.lock();
+    let i = rwsem_idx(&mut t, sem);
+    if t[i].writer { return 0; }
+    if t[i].readers == u32::MAX { t[i].readers = 1; } else { t[i].readers += 1; }
+    rwsem_mark(sem, false, true);
+    1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn down_write_trylock(sem: u64) -> i32 {
-    let ok = mod_lock_try_take(sem);
-    if ok { rwsem_mark(sem, true); }
-    ok as i32
+    if sem == 0 { return 0; }
+    let mut t = RWSEMS.lock();
+    let i = rwsem_idx(&mut t, sem);
+    if t[i].writer || t[i].readers != 0 { return 0; }
+    t[i].writer = true;
+    rwsem_mark(sem, true, true);
+    1
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn up_read(sem: u64) { rwsem_clear(sem); mod_lock_drop(sem); }
+pub unsafe extern "sysv64" fn up_read(sem: u64) {
+    if sem == 0 { return; }
+    let (idx, wake) = {
+        let mut t = RWSEMS.lock();
+        match rwsem_find(&t, sem) {
+            Some(i) => {
+                if t[i].readers > 0 { t[i].readers -= 1; }
+                let empty = t[i].readers == 0 && !t[i].writer;
+                rwsem_mark(sem, false, !empty);
+                (i, empty)
+            }
+            None => { rwsem_mark(sem, false, false); (usize::MAX, false) }
+        }
+    };
+    if wake && idx != usize::MAX { rwsem_wake_waiters(idx); }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn up_write(sem: u64) { rwsem_clear(sem); mod_lock_drop(sem); }
+pub unsafe extern "sysv64" fn up_write(sem: u64) {
+    if sem == 0 { return; }
+    let idx = {
+        let mut t = RWSEMS.lock();
+        match rwsem_find(&t, sem) {
+            Some(i) => { t[i].writer = false; rwsem_mark(sem, true, false); i }
+            None => { rwsem_mark(sem, true, false); usize::MAX }
+        }
+    };
+    if idx != usize::MAX { rwsem_wake_waiters(idx); }
+}
 /* ---- waitqueues: registration bookkeeping (blocking semantics phase-2) ----
    Load-path drivers never sleep on these (no device yet); the table only
    tracks waiter counts so wake paths resolve without faulting. */
@@ -3083,8 +3250,11 @@ pub unsafe extern "sysv64" fn noop_llseek(file: *mut u8, offset: i64, whence: u3
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn fput(_file: u64) {
-    // No module file references exist yet (fd stubs above); no-op by design.
+pub unsafe extern "sysv64" fn fput(file: u64) {
+    if file == 0 { return; }
+    if let Some(true) = char_ref_put(file) {
+        char_final_release(file);
+    }
 }
 /* ---- workqueue: real deferred execution on the BSP timer tick ----
    struct work_struct (BTF 7.0.0-38, size 32): data@0, entry.next@8,
@@ -4445,6 +4615,65 @@ struct LinuxCharCtx {
     aspace: [u8; LA_SIZE],
 }
 static LINUX_CHAR_FILES: IrqSpinLock<[u64; MAX_LINUX_FILES]> = IrqSpinLock::new([0; MAX_LINUX_FILES]);
+/* Fake Linux struct file reference counts.  Driver kernel APIs call
+   fget()/fput() around file pointers that outlive the original fd (UVM's
+   mm fd holds the va_space file), so release must wait for the last put. */
+#[derive(Clone, Copy)]
+struct CharRef { ctx: u64, refs: u32 }
+const NO_CHAR_REF: CharRef = CharRef { ctx: 0, refs: 0 };
+static LINUX_CHAR_REFS: IrqSpinLock<[CharRef; MAX_LINUX_FILES]> =
+    IrqSpinLock::new([NO_CHAR_REF; MAX_LINUX_FILES]);
+fn char_ref_add(ctx: u64) -> bool {
+    if ctx == 0 { return false; }
+    let mut t = LINUX_CHAR_REFS.lock();
+    for e in t.iter_mut() {
+        if e.ctx == ctx { e.refs = e.refs.saturating_add(1); return true; }
+        if e.ctx == 0 { *e = CharRef { ctx, refs: 1 }; return true; }
+    }
+    false
+}
+fn char_ref_get(ctx: u64) -> bool {
+    if ctx == 0 { return false; }
+    let mut t = LINUX_CHAR_REFS.lock();
+    for e in t.iter_mut() {
+        if e.ctx == ctx {
+            if e.refs == u32::MAX { return false; }
+            e.refs += 1;
+            return true;
+        }
+    }
+    false
+}
+/* Drops one reference; returns Some(true) when the last reference vanished. */
+fn char_ref_put(ctx: u64) -> Option<bool> {
+    if ctx == 0 { return None; }
+    let mut t = LINUX_CHAR_REFS.lock();
+    for e in t.iter_mut() {
+        if e.ctx == ctx {
+            if e.refs == 0 { return None; }
+            e.refs -= 1;
+            if e.refs == 0 { *e = NO_CHAR_REF; return Some(true); }
+            return Some(false);
+        }
+    }
+    None
+}
+fn char_final_release(ctx: u64) {
+    let base = ctx as *mut u8;
+    unsafe {
+        let file = base;
+        let inode = base.add(LF_SIZE);
+        let ops = lc_rd64(file, 0x8) as *const u8;
+        if !ops.is_null() {
+            let release_fn = lc_rd64(ops, FOP_RELEASE);
+            if release_fn != 0 {
+                let f: unsafe extern "sysv64" fn(u64, u64) -> i32 = core::mem::transmute(release_fn);
+                let _ = with_irqs_enabled(|| f(inode as u64, file as u64));
+            }
+        }
+        crate::kheap::kfree(ctx as *mut u8);
+    }
+}
 
 fn lc_rd32(p: *const u8, off: usize) -> u32 { unsafe { core::ptr::read_unaligned(p.add(off) as *const u32) } }
 fn lc_rd64(p: *const u8, off: usize) -> u64 { unsafe { core::ptr::read_unaligned(p.add(off) as *const u64) } }
@@ -4511,9 +4740,15 @@ pub fn linux_char_open(id: u32, dev: u64, flags: u32, access: u32) -> Result<boo
             }
         }
     }
+    if !char_ref_add(ctx as u64) {
+        crate::kheap::kfree(ctx as *mut u8);
+        return Err(-12);
+    }
     let mut t = LINUX_CHAR_FILES.lock();
     if t[id as usize] != 0 {
         drop(t);
+        let _ = char_ref_put(ctx as u64);
+        crate::kheap::kfree(ctx as *mut u8);
         linux_char_release_id(id);
         return Err(-16);
     }
@@ -4534,19 +4769,7 @@ pub fn linux_char_ioctl(id: u32, cmd: u32, arg: u64) -> Option<i64> {
     };
     if ioctl_fn == 0 { return Some(-25); }
     let f: unsafe extern "sysv64" fn(u64, u64, u64) -> i64 = unsafe { core::mem::transmute(ioctl_fn) };
-    let mut uvm_init_saved = None;
-    if cmd == 0x30000001 && arg != 0 {
-        let mut saved = [0u8; 8];
-        if crate::usercopy::copy_from_user(&mut saved, arg as usize).is_ok() {
-            let flags = u64::from_le_bytes(saved) | 1; // UVM_INIT_FLAGS_DISABLE_HMM
-            let _ = crate::usercopy::copy_to_user(arg as usize, &flags.to_le_bytes());
-            uvm_init_saved = Some(saved);
-        }
-    }
     let rc = unsafe { with_irqs_enabled(|| f(file as u64, cmd as u64, arg)) };
-    if let Some(saved) = uvm_init_saved {
-        let _ = crate::usercopy::copy_to_user(arg as usize, &saved);
-    }
     Some(rc)
 }
 
@@ -4638,23 +4861,17 @@ pub fn linux_char_file(id: u32) -> u64 {
     LINUX_CHAR_FILES.lock()[id as usize]
 }
 
+pub fn linux_char_file_get(id: u32) -> u64 {
+    let ctx = linux_char_file(id);
+    if ctx != 0 && char_ref_get(ctx) { ctx } else { 0 }
+}
+
 pub fn linux_char_release_id(id: u32) {
     if id as usize >= MAX_LINUX_FILES { return; }
     let ctx = { let mut t = LINUX_CHAR_FILES.lock(); let c = t[id as usize]; t[id as usize] = 0; c };
     if ctx == 0 { return; }
-    let base = ctx as *mut u8;
-    unsafe {
-        let file = base;
-        let inode = base.add(LF_SIZE);
-        let ops = lc_rd64(file, 0x8) as *const u8;
-        if !ops.is_null() {
-            let release_fn = lc_rd64(ops, FOP_RELEASE);
-            if release_fn != 0 {
-                let f: unsafe extern "sysv64" fn(u64, u64) -> i32 = core::mem::transmute(release_fn);
-                let _ = with_irqs_enabled(|| f(inode as u64, file as u64));
-            }
-        }
-        crate::kheap::kfree(ctx as *mut u8);
+    if let Some(true) = char_ref_put(ctx) {
+        char_final_release(ctx);
     }
 }
 

@@ -197,7 +197,7 @@ fn release_inner(id:u32,closed:bool){
    char-device bridge own a Linux-layout struct file. */
 pub fn linux_file_for_fd(fd:u32)->u64{
  let id=match crate::task::with_current_process(|p|p.fds.get(fd as usize)){Some(Some(id))=>id,_=>return 0};
- match kind(id){Some(OpenKind::CharDevice(_))=>crate::linux_compat::linux_char_file(id),_=>0}
+ match kind(id){Some(OpenKind::CharDevice(_))=>crate::linux_compat::linux_char_file_get(id),_=>0}
 }
 /* True when any open file description refers to the given inode number.
    Unlinking such a file must not recycle its frames: the open

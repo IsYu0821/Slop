@@ -143,10 +143,12 @@ stub_fn!(__sg_page_iter_dma_next, 0);
 stub_fn!(__sg_page_iter_start, 0);
 stub_fn!(bit_wait, 0);
 stub_fn!(devm_memunmap_pages, 0);
-stub_fn!(downgrade_write, 0);
 stub_fn!(find_vma, 0);
 stub_fn!(get_mem_cgroup_from_mm, 0);
 stub_fn!(make_device_exclusive, 0);
+pub unsafe extern "sysv64" fn downgrade_write(sem: u64) {
+    unsafe { crate::linux_compat::downgrade_write(sem) }
+}
 stub_fn!(memremap_pages, (-38i64) as u64);
 stub_fn!(memunmap_pages, 0);
 stub_fn!(migrate_device_finalize, 0);
