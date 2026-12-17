@@ -658,3 +658,6 @@ future virgl-capable environment.
 - Remaining gaps: `UVM_INIT_FLAGS_DISABLE_HMM` is still required, and
   pageable-memory/HMM/mmu-notifier backends, DRM/KMS atomic modesetting,
   real rendering, and `nvidia-peermem` remain unimplemented or untested.
+  `memremap_pages`/`request_free_mem_region` now return `-ENOSYS` error
+  pointers, so a non-HMM-disabled UVM init fails cleanly instead of
+  dereferencing NULL.

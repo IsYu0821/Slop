@@ -147,7 +147,7 @@ stub_fn!(downgrade_write, 0);
 stub_fn!(find_vma, 0);
 stub_fn!(get_mem_cgroup_from_mm, 0);
 stub_fn!(make_device_exclusive, 0);
-stub_fn!(memremap_pages, 0);
+stub_fn!(memremap_pages, (-38i64) as u64);
 stub_fn!(memunmap_pages, 0);
 stub_fn!(migrate_device_finalize, 0);
 stub_fn!(migrate_device_pages, 0);
@@ -163,7 +163,7 @@ stub_fn!(pci_device_is_present, 0);
 pub unsafe extern "sysv64" fn proc_symlink(_name: *const u8, _parent: *mut u8, _target: *const u8) -> *mut u8 {
     crate::kheap::kzalloc(64)
 }
-stub_fn!(request_free_mem_region, 0);
+stub_fn!(request_free_mem_region, (-38i64) as u64);
 stub_fn!(set_cpus_allowed_ptr, 0);
 stub_fn!(set_page_dirty, 0);
 stub_fn!(unlock_page, 0);
