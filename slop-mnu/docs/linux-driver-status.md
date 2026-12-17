@@ -596,3 +596,30 @@ future virgl-capable environment.
   CUDA memory allocation/copies/kernel launch, GPU UVM fault/migration
   backends, DRM/KMS atomic modesetting, and real rendering are not yet
   exercised.
+
+## CUDA runtime and kernel execution on real RTX 4060 (2026-12-17)
+
+- Both the driver API and the runtime API now execute GPU work end-to-end:
+  - Driver API: `cuMemAlloc` (1 MiB), `cuMemcpyHtoD`/`cuMemcpyDtoH` round
+    trip (`ok=1`), `cuModuleLoadData` of an `sm_89` cubin,
+    `cuModuleGetFunction("add_one")`, `cuLaunchKernel` with a 1024×256 grid
+    over 262144 elements (`CU_KERNEL_RESULT ok=1`), `cuModuleUnload`, and
+    `cuMemFree` all returned 0.
+  - Runtime API (`nvcc`-compiled test using `cudaMalloc`, `cudaMemcpy`,
+    `<<<...>>>`, `cudaDeviceSynchronize`, `cudaFree`): `cudaGetDeviceCount`
+    reported 1, the same 262144-element `add_one` kernel returned
+    `RT_RESULT ok=1`, and the process exited 0.
+  - Pinned host memory: `cudaMallocHost` plus H2D copy, GPU `add_one`, and
+    D2H copy succeeded (`RT_PINNED_RESULT ok=1`), exercising the
+    `pin_user_pages`/frame-refcount path beyond context creation.
+- Managed memory remains unsupported: `cudaMallocManaged` returns 0 and
+  kernel synchronization returns 0, but host-visible contents are not
+  coherent (`RT_MANAGED_RESULT ok=0`, values unchanged), consistent with the
+  remaining lack of UVM HMM/mmu-notifier/migration support. The
+  `UVM_INIT_FLAGS_DISABLE_HMM` workaround is still required for UVM
+  initialization.
+- Verification log: `/tmp/opencode/cuda-harness.log` (166 lines; QEMU still
+  exits through harness timeout 124 after the test finishes).
+  `tools/check-source.sh` passes; temporary test binaries live in
+  `/tmp/opencode/cuda-test`, `/tmp/opencode/cuda-rt-test`, and
+  `/tmp/opencode/cuda-driver-test`.
