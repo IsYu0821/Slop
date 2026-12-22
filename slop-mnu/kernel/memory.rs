@@ -1,5 +1,5 @@
 use crate::{boot::MemoryRegion,sync::SpinLock};
-pub const PAGE_SIZE:u64=4096;pub const USABLE:u32=1;const MAX_RANGES:usize=128;const RECYCLED:usize=65_536;/* Frames are refcounted for correct COW/MAP_SHARED lifetime. Cover
+pub const PAGE_SIZE:u64=4096;pub const USABLE:u32=1;const MAX_RANGES:usize=128;const RECYCLED:usize=262_144;/* Frames are refcounted for correct COW/MAP_SHARED lifetime. Cover
    the full supported guest RAM range (up to 4 GiB = 1<<20 frames);
    REFCOUNTS is 2 MiB of BSS. Frames beyond this (unsupported huge
    RAM) are treated as untracked and never freed by release_frame, so
@@ -32,7 +32,7 @@ pub fn alloc_frame()->Option<u64>{
  Some(pa)
 }
 
-pub fn free_frame(pa:u64)->Result<(),i64>{if pa&(PAGE_SIZE-1)!=0{return Err(crate::errno::EINVAL)}let mut s=ALLOC.lock();if s.free_len==RECYCLED{return Err(crate::errno::ENOMEM)}if s.free[..s.free_len].contains(&pa){return Err(crate::errno::EINVAL)}let i=s.free_len;s.free[i]=pa;s.free_len+=1;Ok(())}
+pub fn free_frame(pa:u64)->Result<(),i64>{if pa&(PAGE_SIZE-1)!=0{return Err(crate::errno::EINVAL)}let mut s=ALLOC.lock();if s.free_len==RECYCLED{return Ok(())}if s.free[..s.free_len].contains(&pa){return Err(crate::errno::EINVAL)}let i=s.free_len;s.free[i]=pa;s.free_len+=1;Ok(())}
 
 /* Contiguous physical run for coherent DMA and bounded large kernel buffers.
    Bump-allocated from range tails so the frames are guaranteed consecutive;

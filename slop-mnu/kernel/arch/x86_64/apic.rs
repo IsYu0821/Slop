@@ -317,7 +317,6 @@ pub extern "sysv64" fn apic_timer_rust(cs:u64) {
     if crate::smp::current_cpu()==crate::smp::bsp_slot(){
         crate::linux_compat::run_linux_timers();
         crate::linux_compat::run_expired_hrtimers();
-        crate::linux_compat::run_linux_workqueue();
         crate::net::poll();
     }
     crate::task::note_timer_stage(4);

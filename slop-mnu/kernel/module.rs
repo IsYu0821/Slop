@@ -1656,12 +1656,31 @@ pub fn load_ko(img: &[u8]) -> Result<(), &'static str> {
                                 let w = module_read_u64(base, frames, loc.wrapping_sub(4));
                                 let b0 = (w & 0xff) as u8;
                                 let b1 = ((w >> 8) & 0xff) as u8;
+                                let b2 = ((w >> 16) & 0xff) as u8;
                                 let b3 = ((w >> 24) & 0xff) as u8;
-                                // 8B: [65][REX][op][modrm=..101]; 7B: [..][65][op][modrm]
-                                if (b0 == 0x65 && (b1 & 0xf0) == 0x40 && (b3 & 0xc7) == 0x05)
-                                    || (b1 == 0x65 && (b3 & 0xc7) == 0x05) {
+                                // Prefix forms before a RIP-relative disp32:
+                                //  [..][65][op][modrm=..101]            (7B)
+                                //  [65][REX][op][modrm=..101]           (8B)
+                                //  [65][0F][op][modrm=..101]            (8B, 2-byte op)
+                                if b3 & 0xc7 == 0x05
+                                    && (b1 == 0x65
+                                        || (b0 == 0x65 && ((b1 & 0xf0) == 0x40 || b1 == 0x0f)))
+                                {
                                     is_gs = true;
+                                } else if offset >= 5 {
+                                    // [65][REX][0F][op][modrm] before disp32
+                                    let w5 = module_read_u64(base, frames, loc.wrapping_sub(5));
+                                    let c0 = (w5 & 0xff) as u8;
+                                    let c1 = ((w5 >> 8) & 0xff) as u8;
+                                    let c2 = ((w5 >> 16) & 0xff) as u8;
+                                    let c3 = ((w5 >> 24) & 0xff) as u8;
+                                    let c4 = ((w5 >> 32) & 0xff) as u8;
+                                    if c0 == 0x65 && (c1 & 0xf0) == 0x40 && c2 == 0x0f && c3 & 0xc7 == 0x05 {
+                                        is_gs = true;
+                                    }
+                                    let _ = c4;
                                 }
+                                let _ = b2;
                             }
                             if is_gs {
                                 // Effective = GS_BASE + K. S_bias = K - A - 4.

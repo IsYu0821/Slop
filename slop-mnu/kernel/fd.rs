@@ -6,7 +6,7 @@ use crate::{errno,sync::SpinLock,vfs};
 pub const MAX_FDS:usize=1024;pub const MAX_OPEN:usize=512;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ResourceStats{pub descriptors:usize,pub open_descriptions:usize,pub open_references:usize}
-#[derive(Clone,Copy)]pub enum OpenKind{Console,Inode(vfs::Inode),PipeRead(u8),PipeWrite(u8),Socket(u8),EventFd(u64,u8),Epoll,TimerFd(u64,u64),CharDevice(u64),BlockDevice(u64),Inotify,SignalFd(u64),Netlink,IoUring,PidFd(u32),Drm(u32),PtyMaster(u8),PtySlave(u8)}
+#[derive(Clone,Copy)]pub enum OpenKind{Console,Inode(vfs::Inode),PipeRead(u8),PipeWrite(u8),Socket(u8),EventFd(u64,u8),Epoll,TimerFd(u64,u64),CharDevice(u64),BlockDevice(u64),Inotify,SignalFd(u64),Netlink,IoUring,PidFd(u32),Drm(u32),PtyMaster(u8),PtySlave(u8),DmaBuf(u64),SyncFile(u64)}
 pub const O_APPEND:u32=0o2000;
 pub const O_NONBLOCK:u32=0o4000;
 pub const O_RDONLY:u32=0;
@@ -183,8 +183,10 @@ fn release_inner(id:u32,closed:bool){
   crate::linux_abi::epoll_remove_id(id);
   crate::flock::release(id);crate::record_lock::release_ofd(id);
   match kind{OpenKind::PipeRead(p)=>crate::pipe::close_reader(p),OpenKind::PipeWrite(p)=>crate::pipe::close_writer(p),OpenKind::Inotify=>crate::inotify::close(id),OpenKind::IoUring=>iouring_close(id),OpenKind::Socket(s)=>crate::socket::close(s),
-   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32,id);}else{crate::vfs::free_memfd_anonymous(n.ino);}},
+   OpenKind::Inode(n)=>{if crate::ext4::is_ext4_ino(n.ino){crate::ext4::free_orphan_if_unlinked(n.rdev as u32,id);}else if crate::vfs::inode_is_memfd_shared(n.ino){crate::vfs::memfd_ref_put(n.ino);}},
    OpenKind::Drm(d)=>crate::drm::close_file(d),
+   OpenKind::DmaBuf(o)=>crate::drm_core::dmabuf_release(o),
+   OpenKind::SyncFile(id)=>unsafe{crate::linux_compat::sync_file_release(id)},
    OpenKind::CharDevice(_)=>crate::linux_compat::linux_char_release_id(id),
    OpenKind::PtyMaster(i)=>crate::pty::close_master(i),
    OpenKind::PtySlave(i)=>crate::pty::close_slave(i),
@@ -322,14 +324,14 @@ pub fn write_at(id:u32,off:u64,src:&[u8])->Result<usize,i64>{
 pub fn offset_set(id:u32,v:u64){if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset=v}}
 
 struct OpenContext{fds:FdTable,ns:u64,uid:u32,gid:u32}
-struct OpenReservation{id:u32,fds:FdTable,fd:usize,committed:bool}
+struct OpenReservation{id:u32,fds:FdTable,fd:usize,committed:bool,memfd_ino:u64}
 impl OpenReservation{
  fn file_id(&self)->u32{self.id}
- fn new(mut fds:FdTable)->Result<Self,i64>{let fd=fds.reserve()?;let id=match alloc_file_reservation(){Ok(id)=>id,Err(e)=>{fds.cancel_reserved(fd);return Err(e)}};Ok(Self{id,fds,fd,committed:false})}
- fn configure(&self,kind:OpenKind,flags:u32,access:u32)->Result<(),i64>{configure_file_reservation(self.id,kind,flags,access)}
+ fn new(mut fds:FdTable)->Result<Self,i64>{let fd=fds.reserve()?;let id=match alloc_file_reservation(){Ok(id)=>id,Err(e)=>{fds.cancel_reserved(fd);return Err(e)}};Ok(Self{id,fds,fd,committed:false,memfd_ino:0})}
+ fn configure(&mut self,kind:OpenKind,flags:u32,access:u32)->Result<(),i64>{if let OpenKind::Inode(n)=kind{if crate::vfs::inode_is_memfd_shared(n.ino){self.memfd_ino=n.ino;crate::vfs::memfd_ref_get(n.ino);}}configure_file_reservation(self.id,kind,flags,access)}
  fn commit(mut self)->Result<i32,i64>{let fd=self.fds.install_reserved(self.fd,self.id)?;self.committed=true;Ok(fd)}
 }
-impl Drop for OpenReservation{fn drop(&mut self){if !self.committed{crate::linux_compat::linux_char_release_id(self.id);release(self.id);self.fds.cancel_reserved(self.fd);}}}
+impl Drop for OpenReservation{fn drop(&mut self){if !self.committed{if self.memfd_ino!=0{crate::vfs::memfd_ref_put(self.memfd_ino);}crate::linux_compat::linux_char_release_id(self.id);release(self.id);self.fds.cancel_reserved(self.fd);}}}
 fn open_context()->Result<OpenContext,i64>{
  crate::task::with_current_process(|p|OpenContext{fds:p.fds.clone_incref(),ns:p.ns_mnt,uid:p.fsuid,gid:p.fsgid}).ok_or(errno::ESRCH)
 }
@@ -362,7 +364,7 @@ pub fn open_flags(path:&str,status:u32)->Result<i32,i64>{open_flags_access(path,
 pub fn open_flags_access(path:&str,status:u32,access:u32)->Result<i32,i64>{open_flags_access_truncate(path,status,access,false)}
 pub fn open_flags_access_truncate(path:&str,status:u32,access:u32,truncate:bool)->Result<i32,i64>{
  let context=open_context()?;
- let reservation=OpenReservation::new(context.fds)?;
+ let mut reservation=OpenReservation::new(context.fds)?;
  {let _topology=vfs::topology_guard();if (access==O_WRONLY||access==O_RDWR||truncate)&&vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let inode=vfs::lookup_in_namespace(path,context.ns)?;let kind=special_open_kind(inode)?;reservation.configure(kind,status,access)?;if let OpenKind::CharDevice(dev)=kind{let _=crate::linux_compat::linux_char_open(reservation.file_id(),dev,status,access)?;}if truncate{if let OpenKind::Inode(n)=inode_kind(inode){vfs::truncate_ino_locked(n.ino,0)?;}}}
  reservation.commit()
 }
@@ -375,7 +377,7 @@ pub fn create_open_exclusive_flags_access(path:&str,mode:u32,status:u32,access:u
 pub fn create_open_exclusive_flags_access_truncate(path:&str,mode:u32,status:u32,access:u32,truncate:bool)->Result<i32,i64>{create_open_flags_access_inner(path,mode,status,access,true,truncate)}
 fn create_open_flags_access_inner(path:&str,mode:u32,status:u32,access:u32,exclusive:bool,truncate:bool)->Result<i32,i64>{
  let context=open_context()?;
- let reservation=OpenReservation::new(context.fds)?;
+ let mut reservation=OpenReservation::new(context.fds)?;
  {let _topology=vfs::topology_guard();if vfs::path_readonly_in_namespace(path,context.ns){return Err(errno::EROFS)}let _mutation=if vfs::is_ext4_path_in_namespace(path,context.ns){Some(crate::ext4::mutation_guard())}else{None};let current=match vfs::lookup_in_namespace(path,context.ns){
   Ok(n)if exclusive=>return Err(errno::EEXIST),
   Ok(n)=>n,
@@ -425,20 +427,26 @@ pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
   OpenKind::TimerFd(exp,ivl)=>{
     let mut exp=exp; let mut ivl=ivl;
     let mut now=crate::arch::x86_64::apic::ticks();
+    if exp==u64::MAX{
+      if nonblock{return Err(errno::EAGAIN)}
+      loop{crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
+       if let Some(OpenKind::TimerFd(e,i))=crate::fd::kind(id){if e!=u64::MAX{exp=e;ivl=i;break;}}}
+      now=crate::arch::x86_64::apic::ticks();
+    }
     if now<exp{
+      if nonblock{return Err(errno::EAGAIN)}
       crate::task::sleep_until(exp);
       now=crate::arch::x86_64::apic::ticks();
     }
     let mut expirations=1u64;
-    if ivl>0 && now>exp{
+    if ivl>0 && now>=exp{
       expirations=1+(now-exp)/ivl.max(1);
-      exp += expirations*ivl.max(1);
+      exp = exp.saturating_add(expirations.saturating_mul(ivl.max(1)));
     } else if ivl>0 {
       exp = exp.saturating_add(ivl);
     } else {
       exp = u64::MAX;
     }
-    // update kind in place
     let mut t=OPEN.lock();
     if let Some(f)=t[id as usize].as_mut(){
       if let OpenKind::TimerFd(e,i)=&mut f.kind{*e=exp;*i=ivl;}
@@ -451,6 +459,8 @@ pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
   },
   OpenKind::PipeWrite(_)=>Err(errno::EBADF),
   OpenKind::Drm(d)=>crate::drm::read_event(d,dst),
+  OpenKind::DmaBuf(_)=>Err(errno::EBADF),
+  OpenKind::SyncFile(_)=>Err(errno::EBADF),
   OpenKind::PtyMaster(i)=>crate::pty::read_master(i,dst,nonblock),
   OpenKind::PtySlave(i)=>crate::pty::read_slave(i,dst,nonblock),
   OpenKind::CharDevice(dev)=>crate::device::read((dev>>8)as u32,(dev&0xff)as u32,dst,nonblock),
@@ -511,6 +521,8 @@ pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
   OpenKind::BlockDevice(dev)=>{let got=crate::device::blk_write((dev>>8)as u32,(dev&0xff)as u32,offset,src)?; if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset+=got as u64;} Ok(got)},
   OpenKind::Netlink=>Ok(src.len()),
   OpenKind::Drm(_)=>Err(errno::EINVAL),
+  OpenKind::DmaBuf(_)=>Err(errno::EBADF),
+  OpenKind::SyncFile(_)=>Err(errno::EBADF),
   OpenKind::IoUring=>Err(errno::EBADF),
   OpenKind::PidFd(_)=>Err(errno::EBADF),
   OpenKind::Inotify=>Err(errno::EBADF),
@@ -519,7 +531,7 @@ pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
 }
 pub fn seek(id:u32,off:i64,whence:u64)->Result<u64,i64>{
  let(kind,offset)={let t=OPEN.lock();let f=t[id as usize].ok_or(errno::EBADF)?;(f.kind,f.offset)};
- let size=match kind{OpenKind::Inode(n)=>crate::vfs::inode_size(n.ino).unwrap_or(n.size),OpenKind::BlockDevice(_)=>crate::driver::blk::capacity().saturating_mul(512),OpenKind::Console=>return Err(errno::ESPIPE),OpenKind::PipeRead(_)|OpenKind::PipeWrite(_)|OpenKind::Socket(_)|OpenKind::EventFd(_,_)|OpenKind::Epoll|OpenKind::TimerFd(_,_)|OpenKind::CharDevice(_)|OpenKind::Inotify|OpenKind::SignalFd(_)|OpenKind::Netlink|OpenKind::IoUring|OpenKind::PidFd(_)|OpenKind::Drm(_)|OpenKind::PtyMaster(_)|OpenKind::PtySlave(_)=>return Err(errno::ESPIPE)};
+ let size=match kind{OpenKind::Inode(n)=>crate::vfs::inode_size(n.ino).unwrap_or(n.size),OpenKind::BlockDevice(_)=>crate::driver::blk::capacity().saturating_mul(512),OpenKind::DmaBuf(o)=>crate::drm_core::dmabuf_size(o),OpenKind::Console=>return Err(errno::ESPIPE),OpenKind::PipeRead(_)|OpenKind::PipeWrite(_)|OpenKind::Socket(_)|OpenKind::EventFd(_,_)|OpenKind::Epoll|OpenKind::TimerFd(_,_)|OpenKind::CharDevice(_)|OpenKind::Inotify|OpenKind::SignalFd(_)|OpenKind::Netlink|OpenKind::IoUring|OpenKind::PidFd(_)|OpenKind::Drm(_)|OpenKind::PtyMaster(_)|OpenKind::PtySlave(_)|OpenKind::SyncFile(_)=>return Err(errno::ESPIPE)};
  let base=match whence{0=>0,1=>offset,2=>size,_=>return Err(errno::EINVAL)};let next=if off>=0{base.checked_add(off as u64)}else{base.checked_sub(off.unsigned_abs())}.ok_or(errno::EINVAL)?;
  if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset=next}Ok(next)
 }
@@ -542,6 +554,9 @@ pub fn pipe2(flags:u64)->Result<(i32,i32),i64>{
  match installed{Some(Ok(pair))=>Ok(pair),Some(Err(e))=>{release(r);release(w);Err(e)},None=>{release(r);release(w);Err(errno::ESRCH)}}
 }
 
+static mut TIMERFD_CLK:[u8;MAX_OPEN]=[0;MAX_OPEN];
+pub fn timerfd_set_clock(id:u32,clock:u8){let i=id as usize;if i<MAX_OPEN{unsafe{TIMERFD_CLK[i]=clock;}}}
+pub fn timerfd_clock(id:u32)->u8{let i=id as usize;if i<MAX_OPEN{unsafe{TIMERFD_CLK[i]}}else{1}}
 pub fn timerfd_set(id:u32,exp:u64,ivl:u64){
  if let Some(f)=OPEN.lock()[id as usize].as_mut(){
   if let OpenKind::TimerFd(e,i)=&mut f.kind{*e=exp;*i=ivl;}
@@ -549,6 +564,9 @@ pub fn timerfd_set(id:u32,exp:u64,ivl:u64){
 }
 pub fn timerfd_get(id:u32)->Option<(u64,u64)>{
  match kind(id){Some(OpenKind::TimerFd(e,i))=>Some((e,i)),_=>None}
+}
+pub fn timerfd_readable(id:u32)->bool{
+ match kind(id){Some(OpenKind::TimerFd(e,_))=>e!=u64::MAX&&crate::arch::x86_64::apic::ticks()>=e,_=>false}
 }
 
 pub fn iouring_set(id:u32,sq:u64,cq:u64,sqes:u64,entries:u32){let i=id as usize;if i>=MAX_OPEN{return}unsafe{IOURING_SQ_RING[i]=sq;IOURING_CQ_RING[i]=cq;IOURING_SQES[i]=sqes;IOURING_ENTRIES[i]=entries;IOURING_SQ_HEAD[i]=0;IOURING_CQ_TAIL[i]=0;IOURING_MAP_REFS[i]=0;IOURING_CLOSING[i]=false;}}

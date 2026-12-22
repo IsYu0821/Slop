@@ -90,7 +90,12 @@ impl Drop for Transaction<'_>{fn drop(&mut self){if self.committed{return}for p 
    let mut head=[0u8;8192];
    let hn=read_prefix(src,0,&mut head)?;
    if (hn as u64)<64{return Err("ELF header truncated")}
-   let parsed=elf::plan(&head[..hn],src.len())?;let access=Identity;let firmware=PageTableRoot::current();
+   let parsed=elf::plan(&head[..hn],src.len())?;let access=Identity;
+   /* Build the replacement address space from the process's clean
+      bootstrap root, not the live CR3: exec must not inherit the old
+      image's low mappings (including page-table pages the old image
+      teardown is about to release). */
+   let firmware=PageTableRoot{pml4:bootstrap_cr3};
    /* A PT_INTERP segment means dynamic linking: load the interpreter, then
       the main image above it, and enter via the interpreter. Resolve the
       interpreter path the same way (memory or file-backed) so an

@@ -116,6 +116,13 @@ impl Process{
    let (ptrs,n)=self.vm.take_lin_vma_overlaps(start,end);
    for i in 0..n{crate::linux_compat::queue_linux_vma_close(ptrs[i]);}
   }
+  fn close_all_linux_vmas(&mut self){
+   loop{
+    let (ptrs,n)=self.vm.take_lin_vma_overlaps(0,usize::MAX);
+    if n==0{break}
+    for i in 0..n{crate::linux_compat::queue_linux_vma_close(ptrs[i]);}
+   }
+  }
   pub fn set_linux_vma(&mut self,addr:usize,vma:u64){self.vm.set_lin_vma(addr,vma);}
   pub fn reserve_device_mapping(&mut self,addr:usize,len:usize,prot:u64,flags:u64)->Result<usize,i64>{
    const MAP_FIXED:u64=0x10;
@@ -139,14 +146,14 @@ impl Process{
   self.root().map_page(&Identity,va,pa,pte)
  }
  pub fn mmap(&mut self,addr:usize,len:usize,prot:u64,flags:u64,fd:i64,offset:u64)->Result<usize,i64>{
-  const MAP_FIXED:u64=0x10;const MAP_ANON:u64=0x20;const MAP_PRIVATE:u64=0x02;const MAP_SHARED:u64=0x01;const MAP_POPULATE:u64=0x8000;
+  const MAP_FIXED:u64=0x10;const MAP_ANON:u64=0x20;const MAP_PRIVATE:u64=0x02;const MAP_SHARED:u64=0x01;const MAP_POPULATE:u64=0x8000;const MAP_32BIT:u64=0x40;
   if len==0{return Err(crate::errno::EINVAL)}
   let map_type=flags&(MAP_PRIVATE|MAP_SHARED);
   if map_type==0||map_type==(MAP_PRIVATE|MAP_SHARED){return Err(crate::errno::EINVAL)}
   let anon=flags&MAP_ANON!=0;
  let iouring=!anon && self.fds.get(fd as usize).map(|id|matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::IoUring))).unwrap_or(false);
  if !anon && !iouring &&(fd<0||offset%4096!=0){return Err(crate::errno::EINVAL)}
-  if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
+  if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|MAP_32BIT|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
   let shared_memfd=!anon&&!iouring&&(flags&MAP_SHARED!=0)&&fd>=0&&self.fds.get(fd as usize).and_then(|id|match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>Some(crate::vfs::inode_is_memfd_shared(n.ino)),_=>None}).unwrap_or(false);
   if !anon && !iouring &&(flags&MAP_SHARED!=0)&&!shared_memfd{return Err(crate::errno::ENODEV)}
   let size=Self::up(len as u64)?;
@@ -168,7 +175,7 @@ impl Process{
    self.unmap_pages(addr as u64,size as u64)?;
    self.close_linux_vmas(addr,addr+size);
    self.vm.replace(addr,size,vf,vma_kind,vma_cow)?;
-   addr}else{self.vm.allocate_hint(addr,size,vf,vma_kind,vma_cow)?};
+   addr}else if flags&MAP_32BIT!=0{self.vm.allocate_below(size,0x8000_0000,vf,vma_kind,vma_cow)?}else{self.vm.allocate_hint(addr,size,vf,vma_kind,vma_cow)?};
  if iouring{
   let id=self.fds.get(fd as usize).ok_or(crate::errno::EBADF)?;
   let frame=match offset as u64 {0=>crate::fd::iouring_sq_ring(id),0x8000000=>crate::fd::iouring_cq_ring(id),0x10000000=>crate::fd::iouring_sqes(id),_=>0};
@@ -227,7 +234,8 @@ impl Process{
   }
  pub fn munmap(&mut self,addr:usize,len:usize)->Result<(),i64>{if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;self.unmap_pages(addr as u64,size as u64)?;self.close_linux_vmas(addr,addr+size);self.vm.remove(addr,size)}
  pub fn mprotect(&mut self,addr:usize,len:usize,prot:u64)->Result<(),i64>{
- if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;let f=Self::vm_flags(prot)?;let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut va=addr as u64;let end=va+size as u64;while va<end{
+ if addr&4095!=0||len==0{return Err(crate::errno::EINVAL)}let size=Self::up(len as u64)?;let f=Self::vm_flags(prot)?;
+let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut va=addr as u64;let end=va+size as u64;while va<end{
   /* Demand-paged pages have no PTE yet: protection lives in the VMA ledger
      until the fault handler installs the mapping with the recorded flags. */
   /* Shared COW pages must stay read-only; a later write fault upgrades them. */
@@ -352,7 +360,7 @@ impl Process{
  cmdline:self.cmdline,cmdline_len:self.cmdline_len,environ:self.environ,environ_len:self.environ_len,segs:self.segs,nsegs:self.nsegs,stack_base:self.stack_base,stack_top:self.stack_top,
  seccomp_filter:self.seccomp_filter,seccomp_filter_len:self.seccomp_filter_len,uid:self.uid,gid:self.gid,euid:self.euid,egid:self.egid,suid:self.suid,sgid:self.sgid,fsuid:self.fsuid,fsgid:self.fsgid,cap_inh:self.cap_inh,cap_prm:self.cap_prm,cap_eff:self.cap_eff,cap_bset:self.cap_bset,ns_uts:self.ns_uts,ns_ipc:self.ns_ipc,ns_mnt:self.ns_mnt,ns_pid:self.ns_pid,ns_net:self.ns_net,ns_user:self.ns_user,ns_cgroup:self.ns_cgroup,ns_time:self.ns_time,seccomp_mode:self.seccomp_mode,no_new_privs:self.no_new_privs,umask:self.umask,ctty:self.ctty,utime_ns:0,stime_ns:0,cutime_ns:0,cstime_ns:0,groups:self.groups,ngroups:self.ngroups,rlimit:self.rlimit})}
  /* Releases address space and descriptors after an unrecoverable spawn failure. */
-  pub fn abandon(&mut self){let access=Identity;let root=self.root();Self::unmap_external_mappings(&root,&self.vm);for &slot in &[self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot,BRK_SLOT]{let _=root.destroy_private_slot(&access,slot);}crate::vdso::unmap_from(&root,&access);let _=crate::memory::free_frame(self.cr3);self.cr3=0;if self.seccomp_filter!=0{let _=seccomp_filter_release(self.seccomp_filter as u64);self.seccomp_filter=0;self.seccomp_filter_len=0;}}
+  pub fn abandon(&mut self){let access=Identity;let root=self.root();Self::unmap_external_mappings(&root,&self.vm);self.close_all_linux_vmas();for &slot in &[self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot,BRK_SLOT]{let _=root.destroy_private_slot(&access,slot);}crate::vdso::unmap_from(&root,&access);let _=crate::memory::free_frame(self.cr3);self.cr3=0;if self.seccomp_filter!=0{let _=seccomp_filter_release(self.seccomp_filter as u64);self.seccomp_filter=0;self.seccomp_filter_len=0;}}
  /* Runs on exit and on fatal user faults; ends on the bootstrap tables. */
   pub fn teardown_exit(&mut self,status:i32,vector:u64)->TeardownTail{
    let fd_descriptors=self.fds.descriptor_count();
@@ -380,16 +388,18 @@ impl Process{
    if self.seccomp_filter!=0{if let Err(e)=seccomp_filter_release(self.seccomp_filter as u64){crate::println!("warning: seccomp filter release failed errno={}",e);cleanup_ok=false}self.seccomp_filter=0;self.seccomp_filter_len=0;}
    crate::record_lock::release_pid(crate::task::current_pid());
    let fds=core::mem::replace(&mut self.fds,FdTable::invalid());
+   self.close_all_linux_vmas();
    self.vm.clear();
    TeardownTail{fds,expected_fds:fd_descriptors,vm,cleanup_ok,status,vector}
  }
  /* Swaps in a freshly committed exec image and tears down the old one. */
   pub fn replace_image(&mut self,new_cr3:u64,image_slot:usize,stack_slot:usize,interp_slot:usize)->Result<(),i64>{
-   let old=(self.cr3,self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot);let old_vm=self.vm.clone();
+   let old=(self.cr3,self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot);let mut old_vm=self.vm.clone();
   unsafe{PageTableRoot{pml4:new_cr3}.activate()}
   crate::task::bind_current_address_space(new_cr3,crate::task::current_kernel_stack_top());
   self.cr3=new_cr3;self.image_slot=image_slot;self.stack_slot=stack_slot;self.interp_slot=interp_slot;
    let access=Identity;let root=PageTableRoot{pml4:old.0};Self::unmap_external_mappings(&root,&old_vm);
+   loop{let (ptrs,n)=old_vm.take_lin_vma_overlaps(0,usize::MAX);if n==0{break}for i in 0..n{crate::linux_compat::queue_linux_vma_close(ptrs[i]);}}
   if root.destroy_private_slot(&access,old.1).is_err(){crate::println!("warning: old exec image teardown failed")}
    if old.2!=old.1&&root.destroy_private_slot(&access,old.2).is_err(){crate::println!("warning: old exec stack teardown failed")}
    if old.3!=old.1&&old.3!=old.2&&root.destroy_private_slot(&access,old.3).is_err(){crate::println!("warning: old exec mmap teardown failed")}
@@ -408,6 +418,7 @@ pub struct TeardownTail{fds:FdTable,expected_fds:usize,vm:crate::vm::ResourceSta
 impl TeardownTail{
  pub fn finish(mut self){
   let closed_fds=self.fds.close_all();
+  crate::linux_compat::drain_linux_vma_closes();
   if closed_fds!=self.expected_fds||self.fds.descriptor_count()!=0{self.cleanup_ok=false}
   if self.cleanup_ok{crate::println!("resources: reclaimed pid={} fds={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,self.vm.areas,self.vm.pages)}else{crate::println!("resources: cleanup incomplete pid={} fds_closed={} mmap_areas={} mmap_pages={}",crate::task::current_pid(),closed_fds,self.vm.areas,self.vm.pages)}
   crate::println!("process address space reclaimed status={} vector={}",self.status,self.vector);

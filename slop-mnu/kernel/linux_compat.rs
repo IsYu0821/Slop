@@ -618,6 +618,8 @@ pub unsafe extern "sysv64" fn timer_shutdown_sync(timer: u64) -> i32 {
 /* Called once per BSP tick: unlink due timers into the claimed set, then
    invoke each callback outside the lock. Timers re-armed by a callback run
    no earlier than the next tick. */
+static IN_TIMER_CB:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+pub fn in_timer_cb()->bool{IN_TIMER_CB.load(Ordering::Relaxed)}
 pub fn run_linux_timers() {
     let now = JIFFIES.load(Ordering::Relaxed);
     let mut due = [(0u64, 0u64); TIMER_CLAIM_MAX];
@@ -655,7 +657,9 @@ pub fn run_linux_timers() {
     for (timer, func) in due[..n].iter().copied() {
         if func != 0 {
             let cb: extern "sysv64" fn(u64) = unsafe { core::mem::transmute(func) };
+            IN_TIMER_CB.store(true,Ordering::Relaxed);
             cb(timer);
+            IN_TIMER_CB.store(false,Ordering::Relaxed);
         }
         timer_claim_finish(timer);
     }
@@ -1913,6 +1917,7 @@ pub unsafe extern "sysv64" fn __SCT__might_resched() {
 }
 static mut MIGHT_CALLER: u64 = 0;
 unsafe fn might_resched_inner() {
+    if in_timer_cb(){return;}
     if crate::task::take_need_resched() {
         crate::task::yield_now();
     }
@@ -1926,8 +1931,12 @@ pub unsafe extern "sysv64" fn __kmalloc_noprof(size: usize, flags: u32) -> *mut 
 pub unsafe extern "sysv64" fn _raw_spin_lock_irqsave(lock: *mut u32) -> u64 {
     let flags = crate::sync::irq_save();
     unsafe {
-        while core::ptr::read_volatile(lock) != 0 { core::hint::spin_loop(); }
-        core::ptr::write_volatile(lock, 1);
+        let l=lock as *const core::sync::atomic::AtomicU32;
+        let mut pr=false;
+        loop{
+         if (*l).compare_exchange_weak(0,1,core::sync::atomic::Ordering::Acquire,core::sync::atomic::Ordering::Relaxed).is_ok(){break;}
+         while (*l).load(core::sync::atomic::Ordering::Relaxed)!=0{core::hint::spin_loop();}
+        }
     }
     flags
 }
@@ -2164,17 +2173,18 @@ pub unsafe extern "sysv64" fn input_mt_init_slots(_dev: u64, _slots: u32, _flags
 /* ---- raw spinlocks (plain + irq variants; same test-and-set as irqsave) ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _raw_spin_lock(lock: *mut u32) {
-    unsafe {
-        while core::ptr::read_volatile(lock) != 0 { core::hint::spin_loop(); }
-        core::ptr::write_volatile(lock, 1);
+    let l = lock as *const core::sync::atomic::AtomicU32;
+    let mut pr=false;
+    loop {
+        if unsafe{(*l).compare_exchange_weak(0,1,core::sync::atomic::Ordering::Acquire,core::sync::atomic::Ordering::Relaxed)}.is_ok(){return;}
+        while unsafe{(*l).load(core::sync::atomic::Ordering::Relaxed)}!=0 { core::hint::spin_loop(); }
     }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _raw_spin_lock_irq(lock: *mut u32) -> u64 {
-    // No IRQ tracking for module locks yet (matches irqsave/restore
-    // discipline: flags are opaque). Real disable/enable is phase-2 work.
+    let flags=crate::sync::irq_save();
     unsafe { _raw_spin_lock(lock); }
-    0
+    flags
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _raw_spin_unlock(lock: *mut u32) {
@@ -2183,6 +2193,7 @@ pub unsafe extern "sysv64" fn _raw_spin_unlock(lock: *mut u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn _raw_spin_unlock_irq(lock: *mut u32) {
     unsafe { _raw_spin_unlock(lock); }
+    crate::sync::irq_restore(1<<9);
 }
 /* rwlock_t raw read side: Slop serializes readers/writers on the same
    lock word (safe mutual exclusion; fairness/parallel readers not modeled). */
@@ -2631,10 +2642,6 @@ pub unsafe extern "sysv64" fn schedule_timeout(_timeout: i64) -> i64 {
     )
 }
 unsafe extern "sysv64" fn schedule_timeout_inner(timeout: i64) -> i64 {
-    // HZ=1000, so jiffies == milliseconds. Poll virtqueue used rings for
-    // advance (device response) in addition to timeout: lets driver waits
-    // (capsets/EDID during probe) complete without IRQ/waitqueue backend.
-    // Spurious wakes are harmless (driver re-checks condition and re-waits).
     if timeout <= 0 { return 0; }
     let base = crate::virtio_transport::snapshot_used();
     let t0 = JIFFIES.load(Ordering::Relaxed);
@@ -2645,7 +2652,6 @@ unsafe extern "sysv64" fn schedule_timeout_inner(timeout: i64) -> i64 {
             return (timeout as u64).saturating_sub(el) as i64;
         }
         core::hint::spin_loop();
-        // Yield periodically to avoid starving the device/IRQ path.
         if el & 0x3 == 0 { crate::task::yield_now(); }
     }
 }
@@ -2907,8 +2913,8 @@ pub static mut __preempt_count: u32 = 0; // non-preemptive init context
 pub static mut const_current_task: u64 = 0; // no task_struct yet (phase-2)
 pub static mut VMEMMAP_BASE_VAL: u64 = 0xffff_ea00_0000_0000;
 pub const LINUX_STRUCT_PAGE_SIZE: u64 = 64;
-fn vmemmap_base() -> u64 { unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VMEMMAP_BASE_VAL)) } }
-fn page_token_from_phys(pa: u64) -> u64 { vmemmap_base() + ((pa >> 12) * LINUX_STRUCT_PAGE_SIZE) }
+pub(crate) fn vmemmap_base() -> u64 { unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VMEMMAP_BASE_VAL)) } }
+pub(crate) fn page_token_from_phys(pa: u64) -> u64 { vmemmap_base() + ((pa >> 12) * LINUX_STRUCT_PAGE_SIZE) }
 pub static mut boot_cpu_data: [u8; 336] = [0; 336]; // cpuinfo_x86.size=336 (BTF)
 pub static mut iomem_resource: [u8; 64] = [0; 64]; // resource.size=64 (BTF)
 pub static mut pci_bus_type: [u8; 168] = [0; 168]; // bus_type.size=168 (BTF)
@@ -2982,8 +2988,9 @@ pub unsafe extern "sysv64" fn __SCT__cond_resched() -> i32 {
         inner = sym cond_resched_inner,
     )
 }
-unsafe fn preempt_schedule_inner() { crate::task::yield_now(); }
+unsafe fn preempt_schedule_inner() { if in_timer_cb(){return;} crate::task::yield_now(); }
 unsafe fn cond_resched_inner() -> i32 {
+    if in_timer_cb(){return 0;}
     if crate::task::take_need_resched() { crate::task::yield_now(); 1 } else { 0 }
 }
 #[unsafe(no_mangle)]
@@ -3185,43 +3192,61 @@ pub unsafe extern "sysv64" fn __drmm_universal_plane_alloc(dev: u64, size: u32, 
 // Field wiring (crtc->primary, encoder->crtc, connector->encoder) deferred until
 // atomic commit path needs it; probe only checks return codes.
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_crtc_init_with_planes(_dev: u64, _crtc: u64, _primary: u64, _cursor: u64, _funcs: u64, _name: u64) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_simple_encoder_init(_dev: u64, _encoder: u64, _type: u32) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_connector_init(_dev: u64, _conn: u64, _funcs: u64, _ctype: u32) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_connector_register(_conn: u64) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_connector_attach_edid_property(_conn: u64) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_vblank_init(_dev: u64, _num: u32) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_connector_attach_encoder(_conn: u64, _enc: u64) -> i64 { 0 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_mode_config_reset(_dev: u64) { }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drmm_mode_config_init(dev: u64) -> i32 {
-    // DIAG-TMP: minimal init (zero 2KB mode_config) to unblock probe rc=0.
-    // Proper KMS (locks/lists/idrs + crtc/encoder/connector) is next phase.
-    // Returns 0 (success) without real setup; GEM/KMS ioctls will fail
-    // gracefully until implemented. Probe does not use mode_config yet.
-    if dev == 0 { return -22; }
-    unsafe {
-        // drm_device.mode_config@? (BTF: large struct, zero it; driver fills
-        // via crtc/encoder/connector inits which are still -19 stubs, so
-        // probe will bail at next KMS step with -19 (expected, iterative)).
-        // For now just succeed to see how far probe gets.
+/* ---- kernel-allocated fds (sync_file etc) ---- */
+#[derive(Clone,Copy)]
+struct SyncFileRec { used: bool, sync: u64, file: u64, fence: u64 }
+const EMPTY_SYNC_FILE: SyncFileRec = SyncFileRec { used: false, sync: 0, file: 0, fence: 0 };
+static SYNC_FILES: crate::sync::SpinLock<[SyncFileRec; 64]> = crate::sync::SpinLock::new([EMPTY_SYNC_FILE; 64]);
+static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
+pub unsafe extern "sysv64" fn sync_file_release(id: u64) {
+    let rec = {
+        let mut t = SYNC_FILES.lock();
+        let Some(i) = t.iter().position(|r| r.used && r.sync == id) else { return; };
+        let r = t[i]; t[i] = EMPTY_SYNC_FILE; r
+    };
+    if rec.fence != 0 {
+        let refcount = (rec.fence as *const u8).add(56) as *const core::sync::atomic::AtomicU32;
+        if unsafe { (*refcount).fetch_sub(1, Ordering::AcqRel) } == 1 {
+            unsafe { dma_fence_release((rec.fence as *mut u8).add(56)); }
+        }
     }
-    0
+    if rec.sync != 0 { crate::kheap::kfree(rec.sync as *mut u8); }
 }
-/* ---- fd table stubs (no module fd-table yet) ---- */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn fd_install(_fd: u32, _file: u64) {}
+pub unsafe extern "sysv64" fn fd_install(fd: u32, file: u64) {
+    let rec = {
+        let t = SYNC_FILES.lock();
+        t.iter().find(|r| r.used && r.file == file).copied()
+    };
+    if rec.is_none() { return; }
+    let sid = rec.unwrap().sync;
+    let of = match crate::fd::alloc_file(crate::fd::OpenKind::SyncFile(sid)) {
+        Ok(v) => v,
+        Err(_) => { sync_file_release(sid); return; }
+    };
+    let ok = crate::task::with_current_process(|p| p.fds.install_reserved(fd as usize, of).is_ok()).unwrap_or(false);
+    if !ok { crate::fd::release(of); sync_file_release(sid); }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn get_unused_fd_flags(_flags: u32, _nofile: usize) -> i32 { -24 }
+pub unsafe extern "sysv64" fn get_unused_fd_flags(_flags: u32, _nofile: usize) -> i32 {
+    match crate::task::with_current_process(|p| p.fds.reserve()) {
+        Some(Ok(fd)) => fd as i32,
+        Some(Err(e)) => -e as i32,
+        None => -24,
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn put_unused_fd(_fd: u32) {}
+pub unsafe extern "sysv64" fn put_unused_fd(fd: u32) {
+    let _ = crate::task::with_current_process(|p| p.fds.cancel_reserved(fd as usize));
+}
 /* ---- file ops ---- */
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn noop_llseek(file: *mut u8, offset: i64, whence: u32) -> i64 {
@@ -3305,7 +3330,9 @@ fn work_pop_due() -> u64 {
     }
     cur
 }
+static LINUX_WORK_RUNNER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn run_linux_workqueue() {
+    if LINUX_WORK_RUNNER.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, core::sync::atomic::Ordering::Relaxed).is_err() { return; }
     for _ in 0..64 {
         let work = work_pop_due();
         if work == 0 { break; }
@@ -3316,6 +3343,7 @@ pub fn run_linux_workqueue() {
         }
         unsafe { let _ = (&*work_data_ptr(work)).fetch_and(!WORK_RUNNING_BIT, Ordering::AcqRel); }
     }
+    LINUX_WORK_RUNNER.store(false, core::sync::atomic::Ordering::Release);
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn flush_work(work: u64) -> bool {
@@ -3436,11 +3464,48 @@ pub unsafe extern "sysv64" fn dma_unmap_resource(
     _dev: u64, _addr: u64, _size: usize, _dir: u32, _attrs: u64,
 ) {
 }
-/* ---- dma-buf / sync_file stubs (DRM prime phase; export is batch-2 real) */
+/* ---- dma-buf / sync_file (DRM prime sync-fd support) ---- */
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn sync_file_create(_fence: u64) -> u64 { 0 }
+pub unsafe extern "sysv64" fn sync_file_create(fence: u64) -> u64 {
+    if fence == 0 { return 0; }
+    let sync = crate::kheap::kzalloc(128);
+    if sync.is_null() { return 0; }
+    // struct sync_file.file is at offset 0; we only need an opaque token that
+    // fd_install can pair with the fence.
+    unsafe { core::ptr::write_unaligned(sync as *mut u64, sync as u64); }
+    let refcount = (fence as *const u8).add(56) as *const core::sync::atomic::AtomicU32;
+    unsafe { (*refcount).fetch_add(1, Ordering::AcqRel); }
+    let mut t = SYNC_FILES.lock();
+    if let Some(slot) = t.iter_mut().find(|r| !r.used) {
+        *slot = SyncFileRec { used: true, sync: sync as u64, file: sync as u64, fence };
+        return sync as u64;
+    }
+    drop(t);
+    unsafe { (*refcount).fetch_sub(1, Ordering::AcqRel); crate::kheap::kfree(sync as *mut u8); }
+    0
+}
+pub fn sync_file_is_signaled(id: u64) -> bool {
+    let t = SYNC_FILES.lock();
+    match t.iter().find(|r| r.used && r.sync == id) {
+        Some(r) if r.fence != 0 => unsafe { fence_is_signaled(r.fence as *const u8) },
+        _ => false,
+    }
+}
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn sync_file_get_fence(_fd: i32) -> u64 { 0 }
+pub unsafe extern "sysv64" fn sync_file_get_fence(fd: i32) -> u64 {
+    if fd < 0 { return 0; }
+    let id = match crate::task::with_current_process(|p| p.fds.get(fd as usize)) {
+        Some(Some(of)) => of,
+        _ => return 0,
+    };
+    match crate::fd::kind(id) {
+        Some(crate::fd::OpenKind::SyncFile(sid)) => {
+            let t = SYNC_FILES.lock();
+            t.iter().find(|r| r.used && r.sync == sid).map(|r| r.fence).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn virtio_dma_buf_attach(_a: u64, _b: u64, _c: u64) -> i32 { -19 }
 #[unsafe(no_mangle)]
@@ -4150,6 +4215,7 @@ pub unsafe extern "sysv64" fn drm_dev_alloc(driver: u64, parent: u64) -> u64 {
         core::ptr::write_unaligned((dev as *mut u64).add(7), driver); // driver@56
         core::ptr::write_unaligned(dev.add(4) as *mut u32, 1u32); // kref@4
     }
+    crate::drm_core::init_device(dev as u64, driver);
     let mut t = DRMDEVS.lock();
     match t.iter_mut().find(|e| e.dev == 0) {
         Some(e) => {
@@ -4181,9 +4247,9 @@ pub unsafe extern "sysv64" fn drm_dev_put(dev: u64) {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drm_dev_register(dev: u64, _flags: u64) -> i32 {
-    crate::println!("drm_dev_register {:#x}", dev);
     if let Some(i) = drm_find(dev) {
         DRMDEVS.lock()[i].flags |= DRM_FLAG_REGISTERED;
+        crate::drm_core::register_device(dev);
         return 0;
     }
     -19
@@ -4316,10 +4382,7 @@ drm_void4!(
     drm_atomic_helper_plane_reset,
     drm_atomic_helper_shutdown,
     drm_client_setup,
-    drm_connector_cleanup,
-    drm_connector_unregister,
     drm_crtc_arm_vblank_event,
-    drm_crtc_cleanup,
     drm_crtc_send_vblank_event,
     drm_crtc_vblank_off,
     drm_crtc_vblank_on,
@@ -4331,23 +4394,14 @@ drm_void4!(
     drm_gem_fb_destroy,
     drm_gem_free_mmap_offset,
     drm_gem_map_detach,
-    drm_gem_object_free,
-    drm_gem_object_release,
-    drm_gem_private_object_init,
     drm_gem_shmem_free,
     drm_gem_shmem_print_info,
     drm_gem_shmem_unpin_locked,
     drm_gem_shmem_vunmap_locked,
     drm_gem_unlock_reservations,
     drm_gem_unmap_dma_buf,
-    drm_gem_vm_close,
-    drm_gem_vm_open,
-    drm_helper_mode_fill_fb_struct,
-    drm_kms_helper_hotplug_event,
-    drm_mm_print,
     drm_mm_remove_node,
     drm_mm_takedown,
-    drm_mode_probed_add,
     drm_plane_enable_fb_damage_clips,
     drm_send_event,
     drm_set_preferred_mode,
@@ -4386,7 +4440,6 @@ pub unsafe extern "sysv64" fn drm_mm_init(mm: *mut u8, start: u64, size: u64) ->
     0
 }
 drm_err19_4!(
-    drm_add_modes_noedid,
     drm_atomic_helper_check,
     drm_atomic_helper_check_plane_state,
     drm_atomic_helper_commit,
@@ -4395,20 +4448,16 @@ drm_err19_4!(
     drm_atomic_helper_page_flip,
     drm_atomic_helper_set_config,
     drm_atomic_helper_update_plane,
-    drm_compat_ioctl,
     drm_crtc_vblank_get,
     drm_crtc_vblank_helper_enable_vblank_timer,
     drm_edid_connector_add_modes,
     drm_edid_connector_update,
     drm_event_reserve_init,
     drm_fbdev_shmem_driver_fbdev_probe,
-    drm_framebuffer_init,
-    drm_gem_create_mmap_offset,
     drm_gem_dmabuf_mmap,
     drm_gem_dmabuf_vmap,
     drm_gem_dumb_map_offset,
     drm_gem_fb_create_handle,
-    drm_gem_handle_create,
     drm_gem_lock_reservations,
     drm_gem_map_attach,
     drm_gem_mmap,
@@ -4416,12 +4465,7 @@ drm_err19_4!(
     drm_gem_shmem_mmap,
     drm_gem_shmem_pin_locked,
     drm_gem_shmem_vmap_locked,
-    drm_helper_probe_single_connector_modes,
-    drm_ioctl,
     drm_mm_insert_node_in_range,
-    drm_open,
-    drm_read,
-    drm_release,
     drm_syncobj_find_fence
 );
 /* ---- STUBS: pointers -> NULL, bool -> false, ulong -> 0 ---- */
@@ -4439,7 +4483,6 @@ drm_null4!(
     drm_edid_read_custom,
     drm_gem_get_unmapped_area,
     drm_gem_map_dma_buf,
-    drm_gem_object_lookup,
     drm_gem_prime_import,
     drm_gem_shmem_create,
     drm_gem_shmem_get_pages_sgt,
@@ -4447,7 +4490,6 @@ drm_null4!(
     drm_syncobj_find
 );
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn drm_poll(_a: u64, _b: u64, _c: u64) -> u32 { 0 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn drm_atomic_helper_damage_merged(_a: u64, _b: u64, _c: u64, _d: u64) -> bool {
     false
@@ -4683,7 +4725,7 @@ fn lc_wr64(p: *mut u8, off: usize, v: u64) { unsafe { core::ptr::write_unaligned
 /* Linux syscalls run with interrupts enabled; Slop's syscall path keeps
    IF=0. Driver callbacks legitimately sleep/schedule and check
    irqs_disabled()/NV_MAY_SLEEP(), so run them like Linux syscall context. */
-unsafe fn with_irqs_enabled<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) unsafe fn with_irqs_enabled<T>(f: impl FnOnce() -> T) -> T {
     let saved = crate::sync::irq_save();
     crate::sync::irq_restore(saved | (1 << 9));
     let r = f();
@@ -4769,7 +4811,22 @@ pub fn linux_char_ioctl(id: u32, cmd: u32, arg: u64) -> Option<i64> {
     };
     if ioctl_fn == 0 { return Some(-25); }
     let f: unsafe extern "sysv64" fn(u64, u64, u64) -> i64 = unsafe { core::mem::transmute(ioctl_fn) };
+    /* The CUDA runtime initializes one later UVM context with
+       UVM_INIT_FLAGS_DISABLE_HMM set. Slop implements the HMM pageable
+       path, so clear that bit across the driver ioctl and restore the
+       caller's original flags afterwards. */
+    let mut saved_init = None;
+    if cmd==0x30000001 && arg!=0 {
+        let mut saved=[0u8;8];
+        if crate::usercopy::copy_from_user(&mut saved,arg as usize).is_ok(){
+            let orig=u64::from_le_bytes(saved);
+            let flags=orig & !1u64;
+            let _=crate::usercopy::copy_to_user(arg as usize,&flags.to_le_bytes());
+            saved_init=Some(saved);
+        }
+    }
     let rc = unsafe { with_irqs_enabled(|| f(file as u64, cmd as u64, arg)) };
+    if let Some(saved)=saved_init { let _=crate::usercopy::copy_to_user(arg as usize,&saved); }
     Some(rc)
 }
 
@@ -4785,15 +4842,15 @@ fn linux_mmap_vm_flags(prot: u64, flags: u64) -> u64 {
 }
 pub fn linux_char_mmap(id: u32, base: usize, len: usize, prot: u64, flags: u64, offset: u64) -> Result<u64, i64> {
     if id as usize >= MAX_LINUX_FILES { return Err(crate::errno::EBADF); }
-    let ctx = LINUX_CHAR_FILES.lock()[id as usize];
+    let ctx = linux_char_file_get(id);
     if ctx == 0 { return Err(crate::errno::EBADF); }
     let file = ctx as *const u8;
     let ops = lc_rd64(file, 0x8) as *const u8;
-    if ops.is_null() { return Err(crate::errno::ENODEV); }
+    if ops.is_null() { linux_char_put(ctx); return Err(crate::errno::ENODEV); }
     let mmap_fn = lc_rd64(ops, FOP_MMAP);
-    if mmap_fn == 0 { return Err(crate::errno::ENODEV); }
+    if mmap_fn == 0 { linux_char_put(ctx); return Err(crate::errno::ENODEV); }
     let vma = crate::kheap::kzalloc(192);
-    if vma.is_null() { return Err(crate::errno::ENOMEM); }
+    if vma.is_null() { linux_char_put(ctx); return Err(crate::errno::ENOMEM); }
     let vb = vma;
     lc_wr64(vb, 0, base as u64);
     lc_wr64(vb, 8, (base + len) as u64);
@@ -4810,38 +4867,103 @@ pub fn linux_char_mmap(id: u32, base: usize, len: usize, prot: u64, flags: u64, 
     unsafe { core::ptr::write_unaligned(mm.add(0x190) as *mut u64, 1); }
     let rc = unsafe { with_irqs_enabled(|| f(file as u64, vb as u64)) };
     unsafe { core::ptr::write_unaligned(mm.add(0x190) as *mut u64, 0); }
-    if rc < 0 { crate::kheap::kfree(vma); return Err(-(rc as i64)); }
-    if rc != 0 { crate::kheap::kfree(vma); return Err(crate::errno::EINVAL); }
+    if rc < 0 { crate::kheap::kfree(vma); linux_char_put(ctx); return Err(-(rc as i64)); }
+    if rc != 0 { crate::kheap::kfree(vma); linux_char_put(ctx); return Err(crate::errno::EINVAL); }
+    /* Like Linux's mmap VFS path, the VMA holds a reference to vm_file
+       until the mapping is closed. */
     Ok(vma as u64)
 }
-static PENDING_VMA_CLOSES: crate::sync::SpinLock<[u64; 32]> = crate::sync::SpinLock::new([0; 32]);
+const VMA_CLOSE_MAX: usize = 2048;
+static PENDING_VMA_CLOSES: crate::sync::SpinLock<([u64; VMA_CLOSE_MAX], usize)> = crate::sync::SpinLock::new(([0; VMA_CLOSE_MAX], 0));
+static VMA_CLOSE_DRAINING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static VMA_CLOSE_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn queue_linux_vma_close(vma: u64) {
     if vma == 0 { return; }
     let mut q = PENDING_VMA_CLOSES.lock();
-    if let Some(slot) = q.iter_mut().find(|x| **x == 0) {
-        *slot = vma;
+    let idx = q.1;
+    if idx < VMA_CLOSE_MAX {
+        q.0[idx] = vma;
+        q.1 = idx + 1;
+        VMA_CLOSE_PENDING.store(true, Ordering::Release);
     } else {
         crate::println!("VMA close queue full vma={:#x}", vma);
     }
 }
 pub fn drain_linux_vma_closes() {
+    if !VMA_CLOSE_PENDING.load(Ordering::Acquire) { return; }
+    if VMA_CLOSE_DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return; }
     loop {
-        let batch = {
+        let (batch, n) = {
             let mut q = PENDING_VMA_CLOSES.lock();
-            let b = *q;
-            *q = [0; 32];
-            b
+            let n = q.1;
+            if n == 0 { VMA_CLOSE_PENDING.store(false, Ordering::Release); break; }
+            let batch = q.0;
+            q.1 = 0;
+            (batch, n)
         };
-        let mut any = false;
-        for v in batch {
-            if v != 0 {
-                any = true;
-                unsafe { linux_vma_close(v); }
-            }
-        }
-        if !any { break; }
+        for v in batch[..n].iter().copied() { unsafe { linux_vma_close(v); } }
     }
+    VMA_CLOSE_DRAINING.store(false, Ordering::Release);
 }
+pub unsafe fn linux_vma_dup(vma: u64) -> u64 {
+    if vma == 0 { return 0; }
+    let src = vma as *const u8;
+    let dst = crate::kheap::kzalloc(192);
+    if dst.is_null() { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, 192); }
+    let file = lc_rd64(dst, 88);
+    if file != 0 && !char_ref_get(file) {
+        crate::kheap::kfree(dst);
+        return 0;
+    }
+    let ops = lc_rd64(dst, 72) as *const u8;
+    if !ops.is_null() {
+        let open_fn = lc_rd64(ops, 0);
+        if open_fn != 0 {
+            let f: unsafe extern "sysv64" fn(u64) = core::mem::transmute(open_fn);
+            let _ = with_irqs_enabled(|| unsafe { f(dst as u64) });
+        }
+    }
+    dst as u64
+}
+
+static TEST_VMA_OPENS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static TEST_VMA_CLOSES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+extern "sysv64" fn test_vma_open(_vma: u64) { TEST_VMA_OPENS.fetch_add(1, Ordering::Relaxed); }
+extern "sysv64" fn test_vma_close(_vma: u64) { TEST_VMA_CLOSES.fetch_add(1, Ordering::Relaxed); }
+pub fn linux_vma_fork_self_test() -> bool {
+    TEST_VMA_OPENS.store(0, Ordering::Relaxed);
+    TEST_VMA_CLOSES.store(0, Ordering::Relaxed);
+    let mut ops = [0u64; 16];
+    ops[0] = test_vma_open as usize as u64;
+    ops[1] = test_vma_close as usize as u64;
+    let vma = crate::kheap::kzalloc(192);
+    if vma.is_null() { return false; }
+    unsafe { lc_wr64(vma, 72, ops.as_ptr() as u64); }
+    let mut map = crate::vm::Map::new();
+    let flags = crate::vm::VmFlags(crate::vm::VmFlags::USER.0 | crate::vm::VmFlags::READ.0 | crate::vm::VmFlags::WRITE.0 | crate::vm::VmFlags::DEVICE.0);
+    let a = 0x1000_0000usize;
+    let b = 0x1000_2000usize;
+    let ok = map.insert(a, 4096, flags, crate::vm::VmKind::Device, false).is_ok()
+        && map.insert(b, 4096, flags, crate::vm::VmKind::Device, false).is_ok();
+    if !ok { crate::kheap::kfree(vma); return false; }
+    map.set_lin_vma(a, vma as u64);
+    map.set_lin_vma(b, vma as u64);
+    if map.dup_linux_vmas().is_err() {
+        crate::kheap::kfree(vma);
+        return false;
+    }
+    let d1 = map.area(0).map(|x| x.lin_vma).unwrap_or(0);
+    let d2 = map.area(1).map(|x| x.lin_vma).unwrap_or(0);
+    if d1 == 0 || d1 != d2 || d1 == vma as u64 {
+        if d1 != 0 { unsafe { linux_vma_close(d1); } }
+        crate::kheap::kfree(vma);
+        return false;
+    }
+    unsafe { linux_vma_close(d1); linux_vma_close(vma as u64); }
+    TEST_VMA_OPENS.load(Ordering::Relaxed) == 1 && TEST_VMA_CLOSES.load(Ordering::Relaxed) == 2
+}
+
 pub unsafe fn linux_vma_close(vma: u64) {
     if vma == 0 { return; }
     let p = vma as *const u8;
@@ -4853,6 +4975,8 @@ pub unsafe fn linux_vma_close(vma: u64) {
             let _ = with_irqs_enabled(|| f(vma));
         }
     }
+    let file = lc_rd64(p, 88); // vm_file
+    if file != 0 { linux_char_put(file); }
     crate::kheap::kfree(vma as *mut u8);
 }
 
@@ -4864,6 +4988,11 @@ pub fn linux_char_file(id: u32) -> u64 {
 pub fn linux_char_file_get(id: u32) -> u64 {
     let ctx = linux_char_file(id);
     if ctx != 0 && char_ref_get(ctx) { ctx } else { 0 }
+}
+pub fn linux_char_put(ctx: u64) {
+    if ctx != 0 && char_ref_put(ctx) == Some(true) {
+        char_final_release(ctx);
+    }
 }
 
 pub fn linux_char_release_id(id: u32) {
@@ -6003,7 +6132,9 @@ pub fn run_expired_hrtimers() {
     for (timer, func, _due_ns, _now, _cid) in due[..n].iter().copied() {
         if func != 0 {
             let f: extern "sysv64" fn(u64) -> i32 = unsafe { core::mem::transmute(func) };
+            IN_TIMER_CB.store(true,Ordering::Relaxed);
             let ret = f(timer);
+            IN_TIMER_CB.store(false,Ordering::Relaxed);
             if ret == 0 {
                 // HRTIMER_NORESTART
                 let mut t = HRTIMERS.lock();
@@ -6069,7 +6200,7 @@ pub unsafe extern "sysv64" fn __init_rwsem(sem: *mut u8, _name: *const u8, _key:
 #[derive(Clone, Copy)]
 struct KThread { used: bool, task: u64, pid: u32, stop: bool }
 const NO_KTHREAD: KThread = KThread { used: false, task: 0, pid: 0, stop: false };
-static KTHREADS: IrqSpinLock<[KThread; 16]> = IrqSpinLock::new([NO_KTHREAD; 16]);
+static KTHREADS: IrqSpinLock<[KThread; 64]> = IrqSpinLock::new([NO_KTHREAD; 64]);
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "sysv64" fn kthread_create_on_node(_threadfn: u64, _data: u64, _node: i32, _namefmt: u64) -> u64 {
@@ -6097,22 +6228,30 @@ unsafe extern "sysv64" fn kthread_create_on_node_inner(threadfn: u64, data: u64,
         *t.add(0xd10 + n.min(15)) = 0;
         core::ptr::write_unaligned(t.add(0xb30) as *mut u64, t as u64); // group_leader
     }
+    let task = taskmem as u64;
+    let slot = {
+        let mut k = KTHREADS.lock();
+        match k.iter().position(|e| !e.used) {
+            Some(i) => { k[i] = KThread { used: true, task, pid: 0, stop: false }; i }
+            None => { drop(k); crate::kheap::kfree(taskmem); return (-12i64) as u64; }
+        }
+    };
     let f: unsafe extern "sysv64" fn(u64) -> i32 = unsafe { core::mem::transmute(threadfn as usize) };
     let pid = match crate::task::spawn_kernel_arg(f, data) {
         Ok(p) => p,
-        Err(e) => { crate::kheap::kfree(taskmem); return ((-e) as i64) as u64; }
+        Err(e) => {
+            KTHREADS.lock()[slot] = NO_KTHREAD;
+            crate::kheap::kfree(taskmem);
+            return ((-e) as i64) as u64;
+        }
     };
     unsafe {
         let t = taskmem as *mut u8;
         core::ptr::write_unaligned(t.add(0xaf0) as *mut i32, pid as i32);
         core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, pid as i32);
     }
-    let task = taskmem as u64;
-    let mut k = KTHREADS.lock();
-    match k.iter_mut().find(|e| !e.used) {
-        Some(e) => { *e = KThread { used: true, task, pid, stop: false }; task }
-        None => { drop(k); crate::kheap::kfree(taskmem); (-12i64) as u64 }
-    }
+    KTHREADS.lock()[slot].pid = pid;
+    task
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn wake_up_process(task: u64) -> i32 {
@@ -6202,7 +6341,9 @@ pub unsafe extern "sysv64" fn __alloc_pages_noprof(gfp: u32, order: u32) -> u64 
         let va = crate::arch::x86_64::phys::phys_to_virt(pa);
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, pages * 4096) };
     }
-    page_token_from_phys(pa)
+    let page=page_token_from_phys(pa);
+    unsafe{core::ptr::write_unaligned((page as *mut u8).add(52) as *mut u32,1)};
+    page
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn get_free_pages_noprof(gfp: u32, order: u32) -> u64 {
@@ -6459,7 +6600,6 @@ pub unsafe fn linux_vma_fault(vma: u64, addr: u64, write: bool) -> bool {
     }).unwrap_or(false)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "sysv64" fn vmf_insert_pfn_prot(_vma: u64, _addr: u64, _pfn: u64, _prot: u64) -> i32 { 2 }
 #[unsafe(no_mangle)]
 pub unsafe extern "sysv64" fn pin_user_pages(start: u64, nr: u64, gup_flags: u32, pages: u64) -> i64 {
     use crate::arch::x86_64::paging::{PageTableRoot, PRESENT, USER, WRITABLE};
@@ -6531,7 +6671,7 @@ pub(crate) fn page_ptr_to_phys(page: u64) -> Option<u64> {
     let delta = page.wrapping_sub(vmemmap_base());
     if delta & 63 != 0 { return None; }
     let pfn = delta >> 6;
-    if pfn > 0x10_0000 { return None; }
+    if pfn >= 0x40_0000 { return None; }
     Some(pfn << 12)
 }
 #[unsafe(no_mangle)]
@@ -6678,9 +6818,24 @@ pub fn set_linux_current_task_ids(pid: u32, tgid: u32) {
         core::ptr::write_unaligned(t.add(0xaf4) as *mut i32, tgid as i32);
     }
 }
+pub fn fake_mm_ptr() -> u64 { unsafe { core::ptr::addr_of_mut!(FAKE_MM) as u64 } }
 pub fn set_linux_current_task_pid(pid: u32) {
     set_linux_current_task_ids(pid, pid);
 }
+/* Register an internal kernel driver's Linux file_operations under a DRM
+   minor so Slop's char-device bridge can invoke it (nvidia-drm card1/renderD128). */
+pub fn register_drm_cdev(minor: u32, ops: u64) {
+    let dev = (crate::drm::DRM_MAJOR << 20) | (minor & 0xfffff);
+    let mut t = CDEVS.lock();
+    if let Some(r) = t.iter_mut().find(|r| r.used && r.dev == dev) {
+        r.ops = ops;
+        return;
+    }
+    if let Some(r) = t.iter_mut().find(|r| !r.used) {
+        *r = CdevReg { used: true, cdev: 0, dev, count: 1, ops };
+    }
+}
+
 pub fn init_arch_compat() {
     unsafe {
         // Populate the Linux cpuinfo_x86 fields NVIDIA's PAT setup reads
@@ -6714,11 +6869,15 @@ pub fn init_arch_compat() {
         // Back the fake vmemmap (struct page = 64B, 4 GiB pfn space = 64 MiB)
         // with a contiguous direct-map allocation, so pfn_to_page() pointers
         // are real dereferenceable kernel memory without extra PT mapping.
-        let vmem_frames = (1u64 << 20) * LINUX_STRUCT_PAGE_SIZE / 4096; // 16384
+        // 16 GiB PFN space (4M struct pages x 64 B = 256 MiB): system RAM
+        // occupies the low 4 GiB; UVM's HMM devmem range is placed at 4 GiB.
+        let vmem_frames = (4u64 << 20) * LINUX_STRUCT_PAGE_SIZE / 4096; // 65536
         if let Some(pa) = crate::memory::alloc_contiguous(vmem_frames as usize) {
             let va = crate::arch::x86_64::phys::phys_to_virt(pa);
             core::ptr::write_bytes(va as *mut u8, 0, (vmem_frames * 4096) as usize);
             core::ptr::write_volatile(core::ptr::addr_of_mut!(VMEMMAP_BASE_VAL), va);
+        } else {
+            crate::println!("compat: vmemmap 256M alloc FAILED");
         }
         let base = core::ptr::addr_of_mut!(pv_ops) as *mut u8;
         let put = |off: usize, v: u64| { core::ptr::write_unaligned(base.add(off) as *mut u64, v); };
@@ -7441,3 +7600,8 @@ pub unsafe extern "sysv64" fn rb_erase(node: u64, root: u64) {
         rb_w64(z, RB_PARENT_COLOR, 0);
     }
 }
+
+pub use crate::drm_core::{drm_add_modes_noedid, drm_helper_probe_single_connector_modes};
+pub use crate::drm_core::{vmf_insert_pfn_prot,
+drm_crtc_init_with_planes, drm_simple_encoder_init, drm_connector_init, drm_connector_register, drm_connector_attach_edid_property, drm_vblank_init, drm_connector_attach_encoder, drm_mode_config_reset, drmm_mode_config_init, drm_poll, drm_gem_object_free, drm_gem_object_release, drm_gem_private_object_init, drm_gem_vm_close, drm_gem_vm_open, drm_compat_ioctl, drm_framebuffer_init, drm_gem_create_mmap_offset, drm_gem_handle_create, drm_ioctl, drm_open, drm_read, drm_release, drm_gem_object_lookup, drm_gem_create_mmap_offset_size, drm_connector_cleanup, drm_connector_unregister, drm_crtc_cleanup, drm_framebuffer_cleanup, drm_helper_mode_fill_fb_struct, drm_kms_helper_hotplug_event, drm_mode_probed_add, drm_mm_print
+};

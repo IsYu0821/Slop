@@ -750,3 +750,199 @@ future virgl-capable environment.
   EGL/GLX paths on the real GPU, HMM/pageable memory (UVM HMM disable flag
   still required), and `nvidia-peermem` remain to be implemented and
   validated.
+## UVM HMM and pageable GPU memory on real RTX 4060 (2026-12-17)
+
+- Direct GPU access to ordinary pageable `malloc` memory now works:
+  - CUDA runtime test extended with a pageable host buffer (`malloc(4096 *
+    sizeof(unsigned int))`), host initialization, `add_one<<<>>>`, device
+    synchronize, and host readback:
+    `RT_PAGEABLE_LAUNCH rc=0`, `RT_PAGEABLE_SYNC rc=0`,
+    `RT_PAGEABLE_RESULT ok=1 out0=11001 outlast=15096`, `RT_DONE`.
+  - Full runtime regression in the same run: regular device memory
+    (`RT_RESULT ok=1`), managed memory (`RT_MANAGED_RESULT ok=1`,
+    `RT_MANAGED_COPY_RESULT ok=1`), and pinned host memory
+    (`RT_PINNED_RESULT ok=1`) all pass with clean process reclamation and
+    QEMU debug-exit 33 (`fds=37`, `mmap_areas=92`).
+- Compatibility work enabling pageable/HMM:
+  - Expanded the fake `vmemmap` to 16 GiB PFN space (4M `struct page`s,
+    256 MiB) so system RAM and a fake HMM `devmem` range can coexist.
+  - Implemented fake HMM/devmem support in `nvidia_compat.rs`:
+    `request_free_mem_region`, `memremap_pages` (populating `ZONE_DEVICE`
+    page flags/pgmap/refcounts), `zone_device_page_init`, `find_vma`,
+    `hmm_range_fault`, minimal `mmu_interval_notifier_*`, `migrate_vma_*`
+    migration records, `hmm_cpu_fault` dispatch through
+    `pgmap->ops->migrate_to_ram`, and `migrate_device_range/pages/finalize`
+    so UVM can evict device-private pages during va-space teardown.
+  - Added task VMA/page helpers used by the HMM path and forwarded CPU
+    faults to the HPF/migration hook before Slop's demand pager.
+  - The CUDA runtime provides `UVM_INIT_FLAGS_DISABLE_HMM` for one later
+    context; compat clears that bit across `UVM_INITIALIZE` and restores the
+    caller buffer after the ioctl.
+- Fixed three bugs uncovered while bringing up HMM:
+  - **Exec address-space reuse**: `exec_runtime` cloned the clean replacement
+    address space from the live CR3 instead of the process's clean bootstrap
+    root. For a PIE exec in high PML4 slots, the old non-PIE init image's
+    slot-0 page-table page was inherited and then freed by `replace_image`,
+    letting the allocator reuse the still-referenced PDPT and corrupt
+    low-address NVIDIA mappings. New exec roots now clone from
+    `bootstrap_cr3`.
+  - **`vm_file` lifetime for driver VMAs**: `mmap` now takes a file reference
+    for the VMA and `linux_vma_close` releases it after `vm_ops->close`;
+    process exit/exec queues all Linux VMA closes. This fixes stale
+    `vma->vm_file` access in `nvidia_fault` (previously crashed on
+    `file->private_data` pointing into a freed/reused page).
+  - **Module GS relocation prefix detection**: per-CPU accesses such as
+    `cmove edi, %gs:[rip+disp]` use a two-byte `0F 44` opcode with no REX
+    prefix. The loader only recognized `65 REX op modrm` and `65 op modrm`,
+    leaving `numa_node` pointing outside Slop's per-CPU block. The loader now
+    recognizes the `65 0F op modrm` and `65 REX 0F op modrm` forms as well.
+  - `free_frame` no longer fails VMA/page-table teardown when the recycled
+    page stack is full (capacity raised to 262,144 frames; overflow is
+    dropped instead of making cleanup fail with `-ENOMEM`).
+- Verification log: `/tmp/opencode/cuda-harness.log`; `tools/check-source.sh`
+  passes. Pageable test source: `/tmp/opencode/cuda-pageable-test.cu`; test
+  binary copied to `/tmp/opencode/vkprobe` for the harness.
+- Remaining gaps: Vulkan swapchain/DRM/KMS presentation and window-system
+  EGL/GLX paths on the real GPU, and `nvidia-peermem` module loading remain
+  to be implemented and validated.
+
+## Wayland EGL + Vulkan swapchain with nvidia-drm on real RTX 4060 (2026-12-18)
+
+- With `nvidia-drm.ko` and `nvidia-modeset.ko` loaded alongside
+  `nvidia.ko`/`nvidia-uvm.ko`, Weston 13 (`headless-backend`, `gl-renderer`,
+  `kiosk-shell`) now runs on the unmodified NVIDIA stack:
+  - Wayland EGL/GLES: `WTEST EGL init=1 1.5 v=NVIDIA`, config/surface/context
+    creation succeeds, `glClear/glFinish/eglSwapBuffers` complete
+    (`WTEST EGL swap=1`, readback `0,0,0,255`).
+  - Vulkan Wayland WSI: instance, RTX 4060 physical device, Wayland surface,
+    14 formats, 4 present modes, device, swapchain (2 images), acquire, and
+    present all succeed (`WTEST VK dev/swapchain/acquire/present r=0`),
+    followed by `WTEST_DONE` and clean process/address-space reclamation
+    (QEMU debug-exit 33).
+- Fixed the regressions exposed by loading `nvidia-drm`:
+  - **Kernel-allocated sync fds**: `get_unused_fd_flags`,
+    `put_unused_fd`, and `fd_install` now allocate/install real descriptors
+    into the current process `FdTable` for driver-created sync files;
+    `sync_file_create`/`sync_file_get_fence` track the `dma_fence` (with the
+    upstream reference-count increment) and `close` releases it. This makes
+    `NVIDIA_SEMSURF_FENCE_CREATE` succeed instead of failing in
+    `nv_drm_create_sync_file` (`DRMERR: Failed to create sync file...`).
+  - **Kthread handle table exhaustion**: the NVIDIA DRM semsurf fence context
+    creates an `nv_kthread_q` worker per context. The compat `KTHREADS` table
+    had only 16 slots and silently returned `-ENOMEM` after spawning, making
+    `__nv_drm_semsurf_fence_ctx_new` fail and triggering Vulkan
+    `VK_ERROR_INITIALIZATION_FAILED`. Capacity is now 64, a slot is reserved
+    before spawning so a full table cannot orphan a kernel task, and
+    `kthread_stop`/`wake_up_process` continue to map the fabricated
+    `task_struct` handle to the Slop task.
+  - **Sync-file polling**: `poll` now treats `OpenKind::SyncFile` readable when
+    its `dma_fence` is signaled. This unblocks `vkQueuePresentKHR`, which
+    waits on the semsurf fence via the sync fd.
+  - **VMA close queue**: `PENDING_VMA_CLOSES` grew from 32 slots to 2048 and is
+    drained at the end of syscall dispatch (serialized), so unmapping large
+    Vulkan/DRM address spaces no longer drops close callbacks with
+    `VMA close queue full` and releases `vm_file` references promptly.
+  - Added `sched_get_priority_max`/`sched_get_priority_min` for Vulkan worker
+    initialization and a minimal `/proc/stat` view for NVIDIA CPU topology
+    probes.
+- Validation on the full module stack (all QEMU debug-exit 33):
+  - Vulkan compute: `VKC_RESULT ok=1 out0=5001 outlast=5256`, `VKC_DONE`.
+  - Vulkan offscreen graphics: `VKG_RESULT ok=1 b=191 g=127 r=64 a=255`,
+    `VKG_UNIFORM ok=1`, `VKG_DONE`.
+  - CUDA runtime/pageable HMM regression: `RT_RESULT ok=1`,
+    `RT_PAGEABLE_RESULT ok=1 out0=11001 outlast=15096`, `RT_DONE`.
+  - Wayland EGL + Vulkan swapchain present: `WTEST_DONE` after `WTEST VK
+    present r=0`; no `DRMERR` and no VMA-close-queue overflow.
+- Remaining gaps: hardware KMS modeset/page-flip presentation (QEMU still has
+  no connected KMS connector), X11/GLX window-system validation, and
+  `nvidia-peermem` RDMA (the distro build returns `-EINVAL` because its
+  InfiniBand peer-memory symbols are absent).
+
+## Memfd lifetime + timerfd ABI fixes; Xwayland launch investigation (2026-12-18, continued)
+
+- Fixed anonymous memfd lifetime so closing a memfd no longer either frees its
+  backing pages while a VMA still maps them or leaks the inode forever:
+  - `vfs` now tracks memfd references per inode: one reference per open file
+    description plus one per live VMA mapping.
+  - `Process::mmap`/`Map` operations (`insert`, `replace`, `remove`, `protect`,
+    `clear`, `Clone`, `Drop`) adjust memfd VMA references so fork/COW splits,
+    `munmap`, `MAP_FIXED`, and process teardown keep the inode alive until the
+    final user disappears. `release_inner` and the open reservation path drop
+    the descriptor reference; `free_memfd_inode_now` runs only at zero.
+  - Validation: `/tmp/opencode/memfdtest.bin` creates/writes/maps/closes/munmaps
+    2000 memfds and additionally exercises 200 fork + shared-mapping + child
+    exit/unmap cycles (`MEMFD_RESULT ok=1 loops=2000`,
+    `MEMFD_FORK ok=1 loops=200`), with no ref-table exhaustion or faults.
+- Fixed timerfd semantics that were causing Weston's event loop to spin:
+  - New timerfds are created disarmed (`it_value=0` instead of an immediate
+    one-second timer); `timerfd_clock` records the creation clock.
+  - `timerfd_settime` now honors `TFD_TIMER_ABSTIME` against the timer's
+    clock (CLOCK_REALTIME vs CLOCK_MONOTONIC), uses the correct relative delay
+    direction, and disarms on zero. `timerfd_gettime` reports nanoseconds
+    (not microseconds) and zero when disarmed.
+  - `poll`/`epoll` report a timerfd readable only once its expiry has passed,
+    and nonblocking `read` returns `EAGAIN` before expiry.
+  - Validation: `/tmp/opencode/tfdep.bin` sets a CLOCK_MONOTONIC absolute
+    timer 200 ms ahead and blocks in `epoll_wait`; result:
+    `TFE epoll n=1 after_ms=203`, `TFE read=8 v=1`.
+- Re-ran core regressions on the cleaned kernel:
+  - Wayland EGL + Vulkan swapchain: `WTEST EGL swap=1`,
+    `WTEST VK acquire r=0`, `WTEST VK present r=0`, `WTEST_DONE`,
+    clean process/address-space reclamation (exit 33).
+  - CUDA runtime/pageable HMM: `RT_RESULT ok=1`,
+    `RT_PAGEABLE_RESULT ok=1`, `RT_DONE` (exit 33).
+- Xwayland/X11 staging and blocker:
+  - Added `Xwayland`, `libweston-13/xwayland.so`, GL/GLX (`libGL`, `libGLX`,
+    `libOpenGL`, GLVND), and the missing Xwayland runtime libraries to the
+    test manifest (8 MB; `/tmp/opencode/xwl_final_add.txt`).
+  - Weston 13 with `--xwayland` creates `/tmp/.X11-unix/X0` and, when a real
+    X11 client opens it, logs `launching '/usr/bin/Xwayland'` and execs
+    Xwayland. Xwayland then spawns `xkbcomp` successfully.
+  - After `xkbcomp` exits, Xwayland (blocked in `wait4`) is woken by the child
+    exit and the kernel hits `#PF error=0x10 rip=0 cs=8 cr2=0` with
+    `current_pid` = Xwayland; the faulting stack is its task stack and the
+    wait4 syscall is in-flight. This is a kernel bug in the child-exit/wait4
+    wake (context resume) path, not an Xwayland library error. It reproduces
+    with the cleaned kernel and blocks EGL/GLX X11 validation until fixed.
+  - Next step for X11: isolate the `wait4` wake/`switch_context_nosave` path
+    (why the resumed kernel stack/return path jumps to 0), then run EGL X11
+    pbuffer/window and GLX tests under Xwayland.
+
+## Xwayland crash root cause + fork/vfork/socket/AP fixes (2026-12-21)
+
+- **Root cause of the Xwayland `rip=0` crash: kernel stack overflow in
+  `Socket` allocation.** `Socket` embeds a 256 KiB stream buffer plus
+  datagram queues, and `socket()`/`Socket::free()` used `Socket::new()` as a
+  value to reset a slot. That built a ~262 KiB temporary on the 128 KiB
+  kernel stack, overwriting neighbouring task stacks. The observed parent
+  task context was zeroed by the child's `Socket` initialisation (the
+  `memset` in `Socket::new()`), then resumed through a zeroed
+  `switch_context` frame to `rip=0`. `Socket::reset_in_place()` now clears
+  buffers/flags/queues field-by-field in place; no giant stack temporary is
+  created. This also fixes the adjacent-listener `socket()` path and
+  socket-close reuse path.
+- **Fork/clone Linux ownership fixes**:
+  - `Map::dup_linux_vmas()` clones each unique char-device VMA per fork with
+    its own 192-byte `vm_area_struct`, increments `vm_file` refs, and calls
+    `vm_ops->open` so child teardown cannot release the parent's mappings.
+    Boot self-test prints `resources: fork VMA ownership self-test passed`.
+  - `vfork(2)`, `clone(CLONE_VFORK)`, and `clone3(CLONE_VFORK)` now suspend
+    the parent until the child successfully `execve`s or exits, matching
+    Linux instead of letting both sides run concurrently. The wait table is
+    populated before the child is published; exec and exit both notify the
+    parent. `wait4(pid=-1)` now sign-extends the 32-bit pid argument
+    (`0xffffffff` was previously treated as +4294967295, returning
+    `ECHILD` to shells and glibc popen).
+- **SMP bring-up stack alignment**: the AP trampoline jumped to `ap_main`
+  with `rsp % 16 == 0` instead of the SysV entry alignment `8`, causing
+  `movaps` #GP faults when APs printed during bring-up. The trampoline now
+  subtracts 8 from the per-CPU stack pointer before the jump.
+- **Validation (QEMU/KVM, no GPU)**:
+  - Official `slop-mnu/tools/xwayland-test.sh`: PASS on both `SMP=1` and
+    `SMP=4` (`weston --xwayland + xdpyinfo`, `XWAYLAND_OK`, QEMU exit 33).
+  - Standalone glibc `popen("/usr/bin/xkbcomp -version","r")` stress
+    (10 iterations) on CPU-only QEMU: every iteration `POP_ITER lines=1
+    status=0`, `POP_STRESS_OK`; dash external-command child status and
+    wait4(-1) now succeed.
+  - `vfork` child busy/syscall loops and `fork` child exec tests pass with
+    no kernel fault; all prior memory/timerfd regressions remain green.

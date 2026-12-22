@@ -1022,6 +1022,8 @@ fn fd_link_target(fd:usize)->Option<([u8;128],usize)>{
   crate::fd::OpenKind::Inotify=>put_bytes(&mut out,&mut off,b"anon_inode:inotify"),
   crate::fd::OpenKind::SignalFd(_)=>put_bytes(&mut out,&mut off,b"anon_inode:[signalfd]"),
   crate::fd::OpenKind::Drm(_)=>put_bytes(&mut out,&mut off,b"/dev/dri/card0"),
+  crate::fd::OpenKind::DmaBuf(_)=>put_bytes(&mut out,&mut off,b"anon_inode:[dmabuf]"),
+  crate::fd::OpenKind::SyncFile(_)=>put_bytes(&mut out,&mut off,b"anon_inode:sync_file"),
   crate::fd::OpenKind::PtyMaster(i)=>{put_bytes(&mut out,&mut off,b"/dev/ptmx[");append_num(&mut out,&mut off,i as u64);put_bytes(&mut out,&mut off,b"]")},
   crate::fd::OpenKind::PtySlave(i)=>{put_bytes(&mut out,&mut off,b"/dev/pts/");append_num(&mut out,&mut off,i as u64)},
   crate::fd::OpenKind::Netlink=>put_bytes(&mut out,&mut off,b"socket:[netlink]"),
@@ -1073,6 +1075,7 @@ fn proc_fill(subject:ProcSubject,file:&str)->usize{
  match file{
   "sys/vm/mmap_min_addr"=>{append(buf,&mut off,b"65536\n");}
  "driver/nvidia/params"=>{append(buf,&mut off,b"ModifyDeviceFiles: 1\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\nRestrictProfilingToAdminUsers: 0\nEnableUserNUMAManagement: 1\n");}
+  "sysstat"=>{append(buf,&mut off,b"cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\ncpu1 25 0 25 2500 0 0 0 0 0 0\ncpu2 25 0 25 2500 0 0 0 0 0 0\ncpu3 25 0 25 2500 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n");}
   "comm"=>{append(buf,&mut off,b"cuda-test\n");}
   "cmdline"=>{proc_with(subject,|p|append(buf,&mut off,&p.cmdline[..p.cmdline_len]));}
   "environ"=>{proc_with(subject,|p|append(buf,&mut off,&p.environ[..p.environ_len]));}
@@ -1161,6 +1164,9 @@ fn proc_lookup(path:&str)->Result<Inode>{
  }
  if path=="/proc/driver/nvidia/params"{
   return proc_file_inode(path,ProcSubject::SelfProc,"driver/nvidia/params")
+ }
+ if path=="/proc/stat"{
+  return proc_file_inode(path,ProcSubject::SelfProc,"sysstat")
  }
  if let Some(file)=path.strip_prefix("/proc/"){
   if !file.contains('/')&&proc_sys_name(file){return proc_file_inode(path,ProcSubject::SelfProc,file)}
@@ -1435,12 +1441,36 @@ pub fn inode_is_memfd_shared(ino:u64)->bool{
   None=>false,
  }
 }
-/* Drop an anonymous memfd inode on last close. memfds are never linked
-   into a visible namespace, so removal is always safe namespace-wise.
-   Pages are freed; any still-mapped VMA faults to fresh zeros via the
-   generic path afterwards (mappings should be unmapped before last
-   close for full fidelity). Returns true if an entry was removed. */
-pub fn free_memfd_anonymous(ino:u64)->bool{
+/* Memfd inode lifetime: one reference per open file description plus one
+   per live VMA that maps the inode. The inode (and its pages) is removed only
+   when the last reference is dropped, so closing a memfd while it is still
+   mapped keeps its backing pages alive while munmapping the last VMA after
+   the fd is closed releases it. */
+#[derive(Clone,Copy)]
+struct MemfdRef{used:bool,ino:u64,refs:u32}
+const EMPTY_MEMFD_REF:MemfdRef=MemfdRef{used:false,ino:0,refs:0};
+const MAX_MEMFD_REFS:usize=1024;
+static MEMFD_REFS:SpinLock<[MemfdRef;MAX_MEMFD_REFS]>=SpinLock::new([EMPTY_MEMFD_REF;MAX_MEMFD_REFS]);
+pub fn memfd_is_tracked(ino:u64)->bool{
+ let t=MEMFD_REFS.lock();
+ t.iter().any(|e|e.used&&e.ino==ino)
+}
+pub fn memfd_ref_get(ino:u64){
+ let mut t=MEMFD_REFS.lock();
+ if let Some(e)=t.iter_mut().find(|e|e.used&&e.ino==ino){e.refs=e.refs.saturating_add(1);return;}
+ if let Some(e)=t.iter_mut().find(|e|!e.used){*e=MemfdRef{used:true,ino,refs:1};return;}
+ crate::println!("memfd ref table full ino={:#x}",ino);
+}
+pub fn memfd_ref_put(ino:u64){
+ let free={let mut t=MEMFD_REFS.lock();
+  match t.iter().position(|e|e.used&&e.ino==ino){
+   Some(i)=>{if t[i].refs>1{t[i].refs-=1;false}else{t[i]=EMPTY_MEMFD_REF;true}},
+   None=>false,
+  }
+ };
+ if free{let _=free_memfd_inode_now(ino);}
+}
+fn free_memfd_inode_now(ino:u64)->bool{
  let mut m=ROOT.lock();
  let idx=match m.nodes[..m.len].iter().position(|n|n.ino==ino){Some(i)=>i,None=>return false};
  if m.nodes[idx].name_len<=7||m.nodes[idx].name[..7]!=*b"/memfd:"{return false}
@@ -1450,6 +1480,8 @@ pub fn free_memfd_anonymous(ino:u64)->bool{
  m.len-=1;
  true
 }
+/* Legacy helper for callers that only know the inode; drops one reference. */
+pub fn free_memfd_anonymous(ino:u64)->bool{memfd_ref_put(ino);true}
 pub fn memfd_shared_frame(ino:u64,pi:usize)->Option<u64>{
  let mut m=ROOT.lock();
  let idx=m.nodes[..m.len].iter().position(|n|n.ino==ino)?;

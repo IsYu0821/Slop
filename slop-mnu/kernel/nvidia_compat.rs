@@ -48,17 +48,9 @@ macro_rules! stub_fn {
     };
 }
 
-stub_fn!(__drm_atomic_helper_connector_destroy_state, 0);
-stub_fn!(__drm_atomic_helper_connector_duplicate_state, 0);
-stub_fn!(__drm_atomic_helper_connector_reset, 0);
-stub_fn!(__drm_atomic_helper_crtc_destroy_state, 0);
-stub_fn!(__drm_atomic_helper_crtc_duplicate_state, 0);
-stub_fn!(__drm_atomic_helper_plane_destroy_state, 0);
-stub_fn!(__drm_atomic_state_free, 0);
 stub_fn!(aperture_remove_conflicting_devices, 0);
 stub_fn!(drm_atomic_add_affected_connectors, 0);
 stub_fn!(drm_atomic_add_affected_planes, 0);
-stub_fn!(drm_atomic_commit, 0);
 stub_fn!(drm_atomic_get_connector_state, 0);
 stub_fn!(drm_atomic_get_plane_state, 0);
 stub_fn!(drm_atomic_helper_prepare_planes, 0);
@@ -68,96 +60,285 @@ stub_fn!(drm_atomic_set_crtc_for_connector, 0);
 stub_fn!(drm_atomic_set_crtc_for_plane, 0);
 stub_fn!(drm_atomic_set_fb_for_plane, 0);
 stub_fn!(drm_atomic_set_mode_prop_for_crtc, 0);
-stub_fn!(drm_atomic_state_alloc, 0);
-stub_fn!(drm_atomic_state_default_clear, 0);
-stub_fn!(drm_atomic_state_default_release, 0);
-stub_fn!(drm_atomic_state_init, 0);
-stub_fn!(drm_connector_attach_colorspace_property, 0);
-stub_fn!(drm_connector_attach_hdr_output_metadata_property, 0);
-stub_fn!(drm_connector_attach_vrr_capable_property, 0);
-stub_fn!(drm_connector_list_iter_begin, 0);
-stub_fn!(drm_connector_list_iter_end, 0);
-stub_fn!(drm_connector_list_iter_next, 0);
-stub_fn!(drm_connector_set_vrr_capable_property, 0);
-stub_fn!(drm_connector_update_edid_property, 0);
-stub_fn!(drm_crtc_enable_color_mgmt, 0);
-stub_fn!(drm_edid_override_connector_update, 0);
-stub_fn!(drm_encoder_cleanup, 0);
-stub_fn!(drm_encoder_init, 0);
 stub_fn!(drm_fb_helper_set_suspend_unlocked, 0);
-stub_fn!(drm_file_get_master, 0);
-stub_fn!(drm_format_info, 0);
-stub_fn!(drm_framebuffer_cleanup, 0);
-stub_fn!(drm_gem_prime_export, 0);
-stub_fn!(drm_helper_hpd_irq_event, 0);
-stub_fn!(drm_kms_helper_poll_disable, 0);
-stub_fn!(drm_kms_helper_poll_enable, 0);
-stub_fn!(drm_kms_helper_poll_fini, 0);
-stub_fn!(drm_kms_helper_poll_init, 0);
-stub_fn!(drm_master_put, 0);
-stub_fn!(drm_mode_config_cleanup, 0);
-stub_fn!(drm_mode_create, 0);
-stub_fn!(drm_mode_create_dp_colorspace_property, 0);
-stub_fn!(drm_mode_create_dvi_i_properties, 0);
-stub_fn!(drm_mode_create_hdmi_colorspace_property, 0);
-stub_fn!(drm_mode_crtc_set_gamma_size, 0);
-stub_fn!(drm_mode_object_find, 0);
-stub_fn!(drm_mode_object_put, 0);
-stub_fn!(drm_mode_set_name, 0);
-stub_fn!(drm_mode_vrefresh, 0);
-stub_fn!(drm_modeset_acquire_fini, 0);
-stub_fn!(drm_modeset_acquire_init, 0);
-stub_fn!(drm_modeset_backoff, 0);
-stub_fn!(drm_modeset_drop_locks, 0);
-stub_fn!(drm_modeset_lock_all, 0);
-stub_fn!(drm_modeset_lock_all_ctx, 0);
-stub_fn!(drm_modeset_unlock_all, 0);
-stub_fn!(drm_object_attach_property, 0);
-stub_fn!(drm_object_property_set_value, 0);
-stub_fn!(drm_plane_cleanup, 0);
-stub_fn!(drm_plane_create_alpha_property, 0);
-stub_fn!(drm_plane_create_blend_mode_property, 0);
-stub_fn!(drm_plane_create_color_properties, 0);
-stub_fn!(drm_plane_create_rotation_property, 0);
-stub_fn!(drm_prime_gem_destroy, 0);
-stub_fn!(drm_prime_pages_to_sg, 0);
-stub_fn!(drm_property_blob_put, 0);
-stub_fn!(drm_property_create, 0);
-stub_fn!(drm_property_create_enum, 0);
-stub_fn!(drm_property_create_range, 0);
 stub_fn!(drm_property_lookup_blob, 0);
-stub_fn!(drm_universal_plane_init, 0);
-stub_fn!(drm_vma_offset_lookup_locked, 0);
 stub_fn!(idr_get_next, 0);
-stub_fn!(vmf_insert_mixed, 0);
-stub_fn!(vmf_insert_pfn, 0);
-stub_fn!(drm_connector_atomic_hdr_metadata_equal, 1);
-stub_fn!(drm_fbdev_ttm_driver_fbdev_probe, (-19i64) as u64);
-stub_fn!(drm_gem_mmap_obj, (-19i64) as u64);
-stub_fn!(drm_gem_prime_fd_to_handle, (-19i64) as u64);
-stub_fn!(drm_gem_prime_handle_to_fd, (-19i64) as u64);
-stub_fn!(drm_vma_node_is_allowed, 1);
 stub_fn!(__folio_lock, 0);
 stub_fn!(__mmdrop, 0);
 stub_fn!(__sg_page_iter_dma_next, 0);
 stub_fn!(__sg_page_iter_start, 0);
 stub_fn!(bit_wait, 0);
 stub_fn!(devm_memunmap_pages, 0);
-stub_fn!(find_vma, 0);
 stub_fn!(get_mem_cgroup_from_mm, 0);
 stub_fn!(make_device_exclusive, 0);
 pub unsafe extern "sysv64" fn downgrade_write(sem: u64) {
     unsafe { crate::linux_compat::downgrade_write(sem) }
 }
-stub_fn!(memremap_pages, (-38i64) as u64);
-stub_fn!(memunmap_pages, 0);
-stub_fn!(migrate_device_finalize, 0);
-stub_fn!(migrate_device_pages, 0);
-stub_fn!(migrate_vma_finalize, 0);
-stub_fn!(migrate_vma_pages, 0);
+#[repr(align(16))]
+struct FakeVmaSlot([u8;192]);
+static mut HMM_VMA_POOL:[FakeVmaSlot;128]=[const{FakeVmaSlot([0;192])};128];
+static HMM_VMA_NEXT:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+pub unsafe extern "sysv64" fn find_vma(mm: u64, addr: u64) -> u64 {
+    let area=match crate::task::hmm_find_vma_area(addr){Some(a)=>a,None=>return 0};
+    if area.lin_vma!=0{return area.lin_vma;}
+    let slot=(HMM_VMA_NEXT.fetch_add(1,core::sync::atomic::Ordering::Relaxed) as usize)&127;
+    let base=unsafe{core::ptr::addr_of_mut!(HMM_VMA_POOL[slot].0) as *mut u8};
+    unsafe{core::ptr::write_bytes(base,0,192)};
+    let wr=|off:usize,v:u64|unsafe{core::ptr::write_unaligned(base.add(off) as *mut u64,v)};
+    let mut lf=0u64;
+    let f=area.flags;
+    if f.contains(crate::vm::VmFlags::READ){lf|=1|16}
+    if f.contains(crate::vm::VmFlags::WRITE){lf|=2|32}
+    if f.contains(crate::vm::VmFlags::EXEC){lf|=4|64}
+    if f.contains(crate::vm::VmFlags::SHARED){lf|=8|128}
+    wr(0,area.start as u64);
+    wr(8,area.end as u64);
+    wr(16,mm);
+    wr(24,unsafe{crate::linux_compat::vm_get_page_prot(lf)});
+    wr(32,lf);
+    // vm_refcnt at +128: keep a nonzero attached refcount for readers.
+    unsafe{core::ptr::write_unaligned(base.add(128) as *mut u32,1)};
+    base as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_device_range(src_pfns: u64, start_pfn: u64, npages: u64) -> i32 {
+    if src_pfns == 0 || npages > (1 << 20) { return -22; }
+    for i in 0..npages {
+        let pfn = start_pfn + i;
+        let mut mpfn = 0u64;
+        if page_is_devmem_pfn(pfn) {
+            let page = page_token(pfn);
+            let refcnt = unsafe { core::ptr::read_unaligned((page as *const u8).add(52) as *const u32) };
+            if refcnt != 0 {
+                unsafe { core::ptr::write_unaligned((src_pfns as *mut u64).add(i as usize), (pfn << 6) | 1 | 2) };
+                mpfn = (pfn << 6) | 1 | 2;
+            }
+        }
+        if mpfn == 0 { unsafe { core::ptr::write_unaligned((src_pfns as *mut u64).add(i as usize), 0) }; }
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_device_pages(src_pfns: u64, dst_pfns: u64, npages: u64) {
+    if src_pfns == 0 || dst_pfns == 0 { return; }
+    for i in 0..npages.min(1 << 20) {
+        let sp = unsafe { core::ptr::read_unaligned((src_pfns as *const u64).add(i as usize)) };
+        let dp = unsafe { core::ptr::read_unaligned((dst_pfns as *const u64).add(i as usize)) };
+        if (sp & 3) == 3 && (dp & 1) != 0 && page_is_devmem_pfn(sp >> 6) {
+            let spfn = sp >> 6;
+            set_page_ref(spfn, 0);
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_device_finalize(src_pfns: u64, dst_pfns: u64, npages: u64) {
+    if src_pfns == 0 { return; }
+    for i in 0..npages.min(1 << 20) {
+        let sp = unsafe { core::ptr::read_unaligned((src_pfns as *const u64).add(i as usize)) };
+        let dp = if dst_pfns != 0 { unsafe { core::ptr::read_unaligned((dst_pfns as *const u64).add(i as usize)) } } else { 0 };
+        if (sp & 3) == 3 && (dp & 1) != 0 {
+            let spfn = sp >> 6;
+            if page_is_devmem_pfn(spfn) {
+                let page = page_token(spfn);
+                let pgmap = page_pgmap_of(spfn);
+                if pgmap != 0 {
+                    let ops = unsafe { core::ptr::read_unaligned((pgmap as *const u8).add(112) as *const u64) };
+                    if ops != 0 {
+                        let ff = unsafe { core::ptr::read_unaligned(ops as *const u64) };
+                        if ff != 0 {
+                            let f: unsafe extern "sysv64" fn(u64) = unsafe { core::mem::transmute(ff) };
+                            let _ = crate::linux_compat::with_irqs_enabled(|| unsafe { f(page) });
+                        }
+                    }
+                }
+                set_page_ref(spfn, 0);
+            }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn hmm_range_fault(range: u64) -> i32 {
+    if range==0{return -22;}
+    let rd=|o:usize|unsafe{core::ptr::read_unaligned((range as *const u8).add(o) as *const u64)};
+    let start=rd(16); let end=rd(24); let pfns=rd(32) as *mut u64;
+    if pfns.is_null()||end<=start||(start&4095)!=0||(end&4095)!=0{return -22;}
+    let valid=1u64<<63; let writable_bit=1u64<<62;
+    let mut va=start; let mut idx=0usize;
+    while va<end {
+        let inp=unsafe{core::ptr::read_unaligned(pfns.add(idx))};
+        let req_write=(inp&writable_bit)!=0;
+        let (pa,pte_flags)=match crate::task::hmm_touch_page(va,req_write){Some(v)=>v,None=>return -14};
+        let pfn=(pa>>12)&((1u64<<53)-1);
+        let can_write=pte_flags&crate::arch::x86_64::paging::WRITABLE!=0;
+        if req_write&&!can_write{return -14;}
+        let mut out=valid|pfn;
+        if can_write{out|=writable_bit;}
+        unsafe{core::ptr::write_unaligned(pfns.add(idx),out)};
+        va+=4096; idx+=1;
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mmu_interval_notifier_insert(sub: u64, mm: u64, start: u64, len: u64, ops: u64) -> i32 {
+    if sub==0{return -22;}
+    let wr=|off:usize,v:u64|unsafe{core::ptr::write_unaligned((sub as *mut u8).add(off) as *mut u64,v)};
+    let last=start.saturating_add(len.saturating_sub(1));
+    wr(24,start); wr(32,last); wr(40,last); wr(48,ops); wr(56,mm); wr(80,1);
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mmu_interval_notifier_remove(sub: u64) {
+    if sub!=0{unsafe{core::ptr::write_unaligned((sub as *mut u8).add(56) as *mut u64,0)};}
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn mmu_interval_read_begin(sub: u64) -> u64 {
+    if sub==0{return 1;}
+    let v=unsafe{core::ptr::read_unaligned((sub as *const u8).add(80) as *const u64)};
+    if v==0{1}else{v}
+}
+#[derive(Clone,Copy)]
+struct HmmMig{used:bool,va:u64,dev_pfn:u64,old_pfn:u64}
+const NO_HMM_MIG:HmmMig=HmmMig{used:false,va:0,dev_pfn:0,old_pfn:0};
+static HMM_MIG:crate::sync::IrqSpinLock<[HmmMig;1024]>=crate::sync::IrqSpinLock::new([NO_HMM_MIG;1024]);
+fn hmm_mig_find(va:u64)->Option<HmmMig>{let t=HMM_MIG.lock();t.iter().find(|e|e.used&&e.va==va).copied()}
+fn hmm_mig_add(va:u64,dev_pfn:u64,old_pfn:u64){let mut t=HMM_MIG.lock();if let Some(e)=t.iter_mut().find(|e|e.used&&e.va==va){*e=HmmMig{used:true,va,dev_pfn,old_pfn};return}if let Some(e)=t.iter_mut().find(|e|!e.used){*e=HmmMig{used:true,va,dev_pfn,old_pfn};return}crate::println!("hmm: migration table full");}
+fn hmm_mig_clear(va:u64){let mut t=HMM_MIG.lock();for e in t.iter_mut(){if e.used&&e.va==va{e.used=false;}}}
+pub fn hmm_clear_all(){let mut t=HMM_MIG.lock();for e in t.iter_mut(){e.used=false;}}
+fn page_token(pfn:u64)->u64{crate::linux_compat::vmemmap_base()+pfn*64}
+fn page_is_devmem_pfn(pfn:u64)->bool{((unsafe{core::ptr::read_unaligned(page_token(pfn) as *const u64)}>>51)&7)==4}
+fn set_page_ref(pfn:u64,v:i32){unsafe{core::ptr::write_unaligned((page_token(pfn) as *mut u8).add(52) as *mut u32,v as u32)}}
+fn page_pgmap_of(pfn:u64)->u64{unsafe{core::ptr::read_unaligned((page_token(pfn) as *const u8).add(8) as *const u64)}}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn request_free_mem_region(_parent: u64, size: u64, _name: u64) -> u64 {
+    static NEXT:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0x1_0000_0000);
+    let aligned=(size+0x1f_ffff)&!0x1f_ffffu64;
+    let start=NEXT.fetch_add(aligned+0x20_0000,core::sync::atomic::Ordering::Relaxed);
+    let end=start+aligned-1;
+    let res=crate::kheap::kzalloc(64);
+    if res.is_null(){return (-12i64) as u64}
+    unsafe{core::ptr::write_unaligned(res as *mut u64,start);core::ptr::write_unaligned(res.add(8) as *mut u64,end);}
+    res as u64
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn memremap_pages(pgmap: u64, _nid: i32) -> u64 {
+    if pgmap==0{return (-22i64) as u64}
+    let start=unsafe{core::ptr::read_unaligned((pgmap as *const u8).add(136) as *const u64)};
+    let end=unsafe{core::ptr::read_unaligned((pgmap as *const u8).add(144) as *const u64)};
+    let pfn0=start>>12; let pfn1=end>>12;
+    if pfn0<0x8_0000||pfn1>=0x40_0000{return (-12i64) as u64}
+    let zflags=4u64<<51;
+    for pfn in pfn0..=pfn1{
+        let page=page_token(pfn) as *mut u8;
+        unsafe{core::ptr::write_unaligned(page as *mut u64,zflags);core::ptr::write_unaligned(page.add(8) as *mut u64,pgmap);core::ptr::write_unaligned(page.add(16) as *mut u64,0);core::ptr::write_unaligned(page.add(52) as *mut u32,0);}
+    }
+    pgmap
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn memunmap_pages(_pgmap: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_vma_setup(args: u64) -> i32 {
+    if args==0{return -22;}
+    let rd=|o:usize|unsafe{core::ptr::read_unaligned((args as *const u8).add(o) as *const u64)};
+    let dst=rd(8) as *mut u64; let src=rd(16) as *mut u64;
+    let start=rd(40); let end=rd(48); let flags=rd(64);
+    if src.is_null()||dst.is_null()||end<=start{return -22;}
+    let n=((end-start)/4096) as usize;
+    for i in 0..n{
+        let va=start+(i as u64)*4096;
+        let (mut sp,mut dp)=(0u64,0u64);
+        if let Some(r)=hmm_mig_find(va){sp=(r.dev_pfn<<6)|1|2;}
+        else if flags&1!=0 {
+            let (pa,pte)=match crate::task::hmm_touch_page(va,false){Some(v)=>v,None=>return -14};
+            let pfn=pa>>12;
+            sp=(pfn<<6)|1|2;
+            if pte&crate::arch::x86_64::paging::WRITABLE!=0{sp|=8;}
+        }
+        if flags&2!=0 && sp!=0 && hmm_mig_find(va).is_some(){dp=0;}
+        unsafe{core::ptr::write_unaligned(src.add(i),sp);core::ptr::write_unaligned(dst.add(i),dp)};
+    }
+    unsafe{core::ptr::write_unaligned((args as *mut u8).add(24) as *mut u64,n as u64);core::ptr::write_unaligned((args as *mut u8).add(32) as *mut u64,n as u64)};
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_vma_pages(args: u64) {
+    if args==0{return;}
+    let rd=|o:usize|unsafe{core::ptr::read_unaligned((args as *const u8).add(o) as *const u64)};
+    let dst=rd(8) as *mut u64; let src=rd(16) as *mut u64;
+    let start=rd(40); let end=rd(48);
+    if src.is_null()||dst.is_null()||end<=start{return;}
+    let n=((end-start)/4096) as usize;
+    for i in 0..n{
+        let sp=unsafe{core::ptr::read_unaligned(src.add(i))};
+        let dp=unsafe{core::ptr::read_unaligned(dst.add(i))};
+        if (sp&3)!=3 || (dp&1)==0 {continue}
+        let va=start+(i as u64)*4096;
+        let spfn=sp>>6; let dpfn=dp>>6;
+        let sdev=page_is_devmem_pfn(spfn); let ddev=page_is_devmem_pfn(dpfn);
+        if !sdev && ddev {
+            let old=crate::task::hmm_unmap_user_page(va,true).map(|pa|pa>>12).unwrap_or(spfn);
+            hmm_mig_add(va,dpfn,old);
+            set_page_ref(dpfn,1);
+        } else if sdev && !ddev {
+            let _=crate::task::hmm_install_user_page(va,dpfn<<12,true);
+            set_page_ref(dpfn,1);
+            hmm_mig_clear(va);
+        } else if !sdev && !ddev {
+            let _=crate::task::hmm_install_user_page(va,dpfn<<12,true);
+            set_page_ref(dpfn,1);
+            hmm_mig_clear(va);
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn migrate_vma_finalize(args: u64) {
+    if args==0{return;}
+    let rd=|o:usize|unsafe{core::ptr::read_unaligned((args as *const u8).add(o) as *const u64)};
+    let dst=rd(8) as *const u64; let src=rd(16) as *const u64;
+    let start=rd(40); let end=rd(48);
+    if src.is_null()||dst.is_null()||end<=start{return;}
+    let n=((end-start)/4096) as usize;
+    for i in 0..n{
+        let sp=unsafe{core::ptr::read_unaligned(src.add(i))};
+        let dp=unsafe{core::ptr::read_unaligned(dst.add(i))};
+        if (sp&3)!=3 || (dp&1)==0 {continue}
+        let spfn=sp>>6; let dpfn=dp>>6;
+        if !page_is_devmem_pfn(spfn)&&page_is_devmem_pfn(dpfn){
+            let va=start+(i as u64)*4096;
+            let old=hmm_mig_find(va).map(|r|r.old_pfn).unwrap_or(spfn);
+            if old!=0{crate::task::hmm_release_pfn(old);}
+            let mut t=HMM_MIG.lock();if let Some(e)=t.iter_mut().find(|e|e.used&&e.va==va){e.old_pfn=0;}
+        }
+    }
+}
+pub fn hmm_cpu_fault(addr:u64,write:bool)->bool{
+    let va=addr&!4095;
+    let rec=match hmm_mig_find(va){Some(r)=>r,None=>return false};
+    let vma=unsafe{crate::task::hmm_find_vma_ptr(crate::linux_compat::fake_mm_ptr(),va)};
+    if vma==0{return false}
+    let pgmap=page_pgmap_of(rec.dev_pfn);
+    if pgmap==0{return false}
+    let ops=unsafe{core::ptr::read_unaligned((pgmap as *const u8).add(112) as *const u64)};
+    if ops==0{return false}
+    let mtr=unsafe{core::ptr::read_unaligned((ops as *const u8).add(8) as *const u64)};
+    if mtr==0{return false}
+    let mut vmf=[0u8;112];
+    let page=page_token(rec.dev_pfn);
+    unsafe{
+        core::ptr::write_unaligned(vmf.as_mut_ptr() as *mut u64,vma);
+        core::ptr::write_unaligned(vmf.as_mut_ptr().add(24) as *mut u64,va);
+        core::ptr::write_unaligned(vmf.as_mut_ptr().add(40) as *mut u32,if write{1}else{0});
+        core::ptr::write_unaligned(vmf.as_mut_ptr().add(80) as *mut u64,page);
+    }
+    let f:unsafe extern "sysv64" fn(u64)->u32=unsafe{core::mem::transmute(mtr)};
+    let _=unsafe{crate::linux_compat::with_irqs_enabled(||f(vmf.as_mut_ptr() as u64))};
+    hmm_mig_find(va).is_none()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "sysv64" fn zone_device_page_init(page: u64, pgmap: u64, _order: u32) {
+    if page==0{return}
+    unsafe{core::ptr::write_unaligned(page as *mut u64,4u64<<51);core::ptr::write_unaligned((page as *mut u8).add(8) as *mut u64,pgmap);core::ptr::write_unaligned((page as *mut u8).add(16) as *mut u64,0);core::ptr::write_unaligned((page as *mut u8).add(52) as *mut u32,0);}
+}
 stub_fn!(mmput, 0);
-stub_fn!(mmu_interval_notifier_remove, 0);
-stub_fn!(mmu_interval_read_begin, 0);
 stub_fn!(mtree_load, 0);
 stub_fn!(out_of_line_wait_on_bit_lock, 0);
 stub_fn!(pci_device_is_present, 0);
@@ -165,21 +346,14 @@ stub_fn!(pci_device_is_present, 0);
 pub unsafe extern "sysv64" fn proc_symlink(_name: *const u8, _parent: *mut u8, _target: *const u8) -> *mut u8 {
     crate::kheap::kzalloc(64)
 }
-stub_fn!(request_free_mem_region, (-38i64) as u64);
 stub_fn!(set_cpus_allowed_ptr, 0);
 stub_fn!(set_page_dirty, 0);
 stub_fn!(unlock_page, 0);
 stub_fn!(wake_up_bit, 0);
-stub_fn!(zone_device_page_init, 0);
-/* No real MMU-interval-notifier backend yet; UVM_INITIALIZE only needs
-   registration to succeed. Pageable/HMM notifications remain unsupported. */
-stub_fn!(__mmu_notifier_register, 0);
+/* Minimal MMU-interval-notifier backend for UVM's HMM registration. */
+#[unsafe(no_mangle)] pub unsafe extern "sysv64" fn __mmu_notifier_register(_a:u64,_b:u64)->i32{0}
 stub_fn!(get_user_pages_remote, (-95i64) as u64);
 stub_fn!(handle_mm_fault, 2);
-stub_fn!(hmm_range_fault, (-95i64) as u64);
-stub_fn!(migrate_device_range, (-95i64) as u64);
-stub_fn!(migrate_vma_setup, (-95i64) as u64);
-stub_fn!(mmu_interval_notifier_insert, (-95i64) as u64);
 stub_fn!(pci_p2pdma_add_resource, (-95i64) as u64);
 stub_fn!(pin_user_pages_remote, (-95i64) as u64);
 
@@ -491,3 +665,7 @@ pub unsafe extern "sysv64" fn __task_pid_nr_ns(_task: u64, _type: u64, _ns: u64)
     crate::task::current_pid() as u64
 }
 
+
+pub use crate::drm_core::{vmf_insert_pfn, vmf_insert_mixed, __drm_atomic_state_free, drm_atomic_state_alloc, drm_atomic_state_default_clear, drm_atomic_state_default_release, drm_atomic_state_init, drm_atomic_commit, drm_fbdev_ttm_driver_fbdev_probe,
+__drm_atomic_helper_connector_destroy_state, __drm_atomic_helper_connector_duplicate_state, __drm_atomic_helper_connector_reset, __drm_atomic_helper_crtc_destroy_state, __drm_atomic_helper_crtc_duplicate_state, __drm_atomic_helper_plane_destroy_state, drm_connector_atomic_hdr_metadata_equal, drm_connector_attach_colorspace_property, drm_connector_attach_hdr_output_metadata_property, drm_connector_attach_vrr_capable_property, drm_connector_list_iter_begin, drm_connector_list_iter_end, drm_connector_list_iter_next, drm_connector_set_vrr_capable_property, drm_connector_update_edid_property, drm_crtc_enable_color_mgmt, drm_edid_override_connector_update, drm_encoder_cleanup, drm_encoder_init, drm_file_get_master, drm_format_info, drm_framebuffer_cleanup, drm_gem_mmap_obj, drm_gem_prime_export, drm_gem_prime_fd_to_handle, drm_gem_prime_handle_to_fd, drm_helper_hpd_irq_event, drm_kms_helper_poll_disable, drm_kms_helper_poll_enable, drm_kms_helper_poll_fini, drm_kms_helper_poll_init, drm_master_put, drm_mode_config_cleanup, drm_mode_create, drm_mode_create_dp_colorspace_property, drm_mode_create_dvi_i_properties, drm_mode_create_hdmi_colorspace_property, drm_mode_crtc_set_gamma_size, drm_mode_object_find, drm_mode_object_put, drm_mode_set_name, drm_mode_vrefresh, drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_backoff, drm_modeset_drop_locks, drm_modeset_lock_all, drm_modeset_lock_all_ctx, drm_modeset_unlock_all, drm_object_attach_property, drm_object_property_set_value, drm_plane_cleanup, drm_plane_create_alpha_property, drm_plane_create_blend_mode_property, drm_plane_create_color_properties, drm_plane_create_rotation_property, drm_prime_gem_destroy, drm_prime_pages_to_sg, drm_property_blob_put, drm_property_create, drm_property_create_enum, drm_property_create_range, drm_universal_plane_init, drm_vma_node_is_allowed, drm_vma_offset_lookup_locked
+};

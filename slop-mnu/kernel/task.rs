@@ -36,6 +36,32 @@ static mut UTS_NAMESPACES:[[u8;65];16]=[[0;65];16];
 fn uts_init(){unsafe{UTS_NAMESPACES[1][..4].copy_from_slice(b"slop");}}
 /* One Process per user task slot; kernel-only tasks leave their entry empty. */
 static PROCS:IrqSpinLock<[Option<Process>;MAX_TASKS]>=IrqSpinLock::new([const{None};MAX_TASKS]);
+/* vfork/clone(CLONE_VFORK) parent-suspension table: (child pid, parent pid).
+   Entries are installed before the child is published so a fast child can
+   never finish before its parent is registered. */
+static VFORK_WAITS:IrqSpinLock<[(u32,u32);MAX_TASKS]>=IrqSpinLock::new([(0,0);MAX_TASKS]);
+fn register_vfork_wait(child:u32,parent:u32){
+ if child==0||parent==0{return;}
+ let mut t=VFORK_WAITS.lock();
+ for e in t.iter_mut(){if e.0==0{*e=(child,parent);return;}}
+ crate::println!("vfork: wait table full child={} parent={}",child,parent);
+}
+/* Called on successful exec and final exit: releases a suspended vfork
+   parent. Idempotent because the table entry is consumed here. */
+pub fn notify_vfork_done(){
+ let me=current_pid();
+ let parent={let mut t=VFORK_WAITS.lock();let mut p=0u32;
+  for e in t.iter_mut(){if e.0==me{p=e.1;*e=(0,0);break;}}
+  p};
+ if parent!=0{let _=wake_pid(parent);}
+}
+pub fn vfork_wait(child:u32){
+ loop{
+  let pending={let t=VFORK_WAITS.lock();t.iter().any(|e|e.0==child)};
+  if !pending{return;}
+  block_current();
+ }
+}
 static mut STACKS:[Stack;MAX_TASKS]=[const{Stack([0;STACK_SIZE])};MAX_TASKS];
 static NEED_RESCHED:[AtomicBool;NCPU]=[const{AtomicBool::new(false)};NCPU];
 /* Direct-handoff hint: slot of a just-woken task to prefer on the next
@@ -305,6 +331,7 @@ pub fn with_current_vm<R>(f:impl FnOnce(&mut Process)->R)->Option<R>{
  procs[use_slot].as_mut().map(f)
 }
 pub fn fault_user_page(addr:u64,write:bool)->bool{
+ if crate::nvidia_compat::hmm_cpu_fault(addr,write){return true}
  let vma=with_current_vm(|p|p.vm.find_vma(addr as usize).map(|a|a.lin_vma).unwrap_or(0)).unwrap_or(0);
  if vma!=0&&unsafe{crate::linux_compat::linux_vma_has_fault(vma)}{
   return unsafe{crate::linux_compat::linux_vma_fault(vma,addr,write)};
@@ -350,7 +377,13 @@ pub fn unmap_linux_mapping(mapping:u64,hole_begin:u64,hole_len:u64){
   while va<end{let _=root.unmap_page(&phys,va);va+=4096;}
  }
 }
-pub fn has_current_process()->bool{let m=SCHED.lock().cpu_current[cpu()];if m==IDLE_USIZE{return false}PROCS.lock()[m].is_some()}
+pub fn has_current_process()->bool{
+ let c=cpu();
+ if c>=NCPU{return false}
+ let m=SCHED.lock().cpu_current[c];
+ if m==IDLE_USIZE||m>=MAX_TASKS{return false}
+ PROCS.lock()[m].is_some()
+}
 /* Sums the accounted CPU ticks of a process and all its live threads. */
 pub fn process_cpu_ns_sum(tgid:u32)->u64{
  let slots:[u32;MAX_TASKS]={let s=SCHED.lock();let mut v=[0;MAX_TASKS];let mut n=0;for i in 0..MAX_TASKS{let t=&s.tasks[i];if t.state==State::Unused{continue}if t.tgid==tgid{v[n]=i as u32;n+=1}}(v)};
@@ -358,6 +391,55 @@ pub fn process_cpu_ns_sum(tgid:u32)->u64{
 }
 
 /* Immutable view of another live process, for /proc/<pid> introspection. */
+/* HMM helpers: locate a process VMA whose range covers/crosses addr and
+   fault its CPU page in from a GPU-fault kernel thread. */
+pub fn hmm_find_vma_area(addr:u64)->Option<crate::vm::Area>{
+ let procs=PROCS.lock();
+ for p in procs.iter().flatten(){if let Some(a)=p.vm.find_vma_ceil(addr as usize){return Some(a)}}
+ None
+}
+pub fn hmm_touch_page(addr:u64,write:bool)->Option<(u64,u64)>{
+ let identity=crate::arch::x86_64::phys::Identity;
+ let mut procs=PROCS.lock();
+ for p in procs.iter_mut().flatten(){
+  if p.vm.find_vma(addr as usize).is_none(){continue}
+  if !p.mapped_for_test(addr,write){if p.handle_page_fault(addr,write).is_err(){return None}}
+  let root=p.root();
+  return root.query(&identity,addr);
+ }
+ None
+}
+pub fn hmm_find_vma_ptr(mm:u64,addr:u64)->u64{unsafe{crate::nvidia_compat::find_vma(mm,addr)}}
+pub fn hmm_unmap_user_page(addr:u64,write:bool)->Option<u64>{
+ let identity=crate::arch::x86_64::phys::Identity;
+ let mut procs=PROCS.lock();
+ for p in procs.iter_mut().flatten(){
+  if p.vm.find_vma(addr as usize).is_none(){continue}
+  if !p.mapped_for_test(addr,write){if p.handle_page_fault(addr,write).is_err(){return None}}
+  let root=p.root();
+  let (pa,pte)=root.query(&identity,addr)?;
+  if pte&crate::arch::x86_64::paging::PRESENT==0{return None}
+  let _=root.unmap_page(&identity,addr);
+  return Some(pa & crate::arch::x86_64::paging::ADDR);
+ }
+ None
+}
+pub fn hmm_install_user_page(addr:u64,pa:u64,write:bool)->bool{
+ let identity=crate::arch::x86_64::phys::Identity;
+ let root_pa=pa&crate::arch::x86_64::paging::ADDR;
+ let mut procs=PROCS.lock();
+ for p in procs.iter_mut().flatten(){
+  let Some(area)=p.vm.find_vma(addr as usize) else{continue};
+  let root=p.root();
+  let _=root.unmap_page(&identity,addr);
+  let mut flags=crate::arch::x86_64::paging::PRESENT|crate::arch::x86_64::paging::USER|crate::arch::x86_64::paging::NX;
+  if write||area.flags.contains(crate::vm::VmFlags::WRITE){flags|=crate::arch::x86_64::paging::WRITABLE}
+  if root.map_page(&identity,addr,root_pa,flags).is_ok(){return true}
+  return false;
+ }
+ false
+}
+pub fn hmm_release_pfn(pfn:u64){let _=crate::memory::release_frame(pfn<<12);}
 pub fn with_process_pid<R>(pid:u32,f:impl FnOnce(&Process)->R)->Option<R>{let slot={let s=SCHED.lock();(0..MAX_TASKS).find(|&i|s.tasks[i].pid==pid&&s.tasks[i].state!=State::Unused)?};let procs=PROCS.lock();procs[slot].as_ref().map(f)}
 pub fn live_pids(mut cb:impl FnMut(u32)){let s=SCHED.lock();let mut seen=[0u32;MAX_TASKS];let mut n=0usize;for t in &s.tasks{if t.state==State::Unused||t.is_thread||seen[..n].contains(&t.pid){continue}seen[n]=t.pid;n+=1;cb(t.pid);}}
 pub fn thread_count(tgid:u32)->usize{let s=SCHED.lock();s.tasks.iter().filter(|t|t.tgid==tgid&&t.state!=State::Unused&&t.state!=State::Zombie).count().max(1)}
@@ -481,18 +563,19 @@ pub fn spawn_user(loaded:crate::exec_runtime::Loaded)->Result<u32,i64>{
   publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:loaded.cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},0);
  poke_idle(c);Ok(pid)
 }
-pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame,child_set_tid:u64)->Result<u32,i64>{
+pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame,child_set_tid:u64,vfork_parent:u32)->Result<u32,i64>{
  let c=cpu();
  let child_cr3=child.cr3;
  let (ppid,pgid,sid,fs_base)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0,0)}else{(s.tasks[me].tgid,s.tasks[me].pgid,s.tasks[me].sid,s.tasks[me].fs_base)}};
  let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{child.abandon();return Err(e)}};
  let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
   FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
+  if vfork_parent!=0{register_vfork_wait(pid,vfork_parent);}
   publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:child_cr3,fs_base,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},child_set_tid);
  poke_idle(c);Ok(pid)
 }
 pub fn fork_process(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64)->Result<u32,i64>{fork_process_with_tids(frame,flags,0,0)}
-pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3,false)){Some(Ok(v))=>v,Some(Err(e))=>{let _=crate::memory::free_frame(child_cr3);return Err(e)},None=>{let _=crate::memory::free_frame(child_cr3);return Err(crate::errno::ESRCH)}};child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}spawn_fork(child,frame,child_set_tid)}
+pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3,false)){Some(Ok(v))=>v,Some(Err(e))=>{let _=crate::memory::free_frame(child_cr3);return Err(e)},None=>{let _=crate::memory::free_frame(child_cr3);return Err(crate::errno::ESRCH)}};if let Err(e)=child.vm.dup_linux_vmas(){child.abandon();return Err(e)}child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}let vfork_parent=if flags&0x4000!=0{current_pid()}else{0};spawn_fork(child,frame,child_set_tid,vfork_parent)}
 extern "sysv64" fn user_thread_trampoline()->!{
  let c=cpu();
  let slot=SCHED.lock().cpu_current[c];let loaded=USER_STARTS.lock()[slot].take().unwrap();
@@ -570,6 +653,7 @@ static LAST_NR:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 static LAST_REPORTED:[AtomicU64;NCPU]=[const{AtomicU64::new(0)};NCPU];
 fn note_progress(c:usize,nr:u64){if c<NCPU{LAST_PROGRESS[c].store(crate::arch::x86_64::apic::ticks(),Ordering::Relaxed);LAST_NR[c].store(nr,Ordering::Relaxed);}}
 pub fn on_timer_tick(user:bool,delta_ns:u64){
+
  let c=cpu();
  let now=crate::arch::x86_64::apic::ticks();account_tick(user,delta_ns);wake_sleepers(now);crate::posix_timer::tick(now);
  let idle={let g=SCHED.lock();c>=NCPU||g.cpu_current[c]==IDLE_USIZE};
@@ -1171,6 +1255,7 @@ fn finish(code:i32,signal:u8)->!{{
   s.tasks[current].state=State::Zombie;s.tasks[current].exit_code=code;s.tasks[current].term_signal=signal;
    let parent=s.tasks[current].ppid;let is_thread=s.tasks[current].is_thread;let tgid=s.tasks[current].tgid;
    drop(s);
+   notify_vfork_done();
    if is_thread{wake_group_exit_leader(tgid);}
   if parent!=0&&!is_thread{
    /* No core dumps: signal deaths report CLD_KILLED, exits CLD_EXITED. */

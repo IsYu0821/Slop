@@ -136,9 +136,12 @@ tramp64:
 2:
     /* Stage marker: APIC ID matched a table entry. */
     movl $0x44444444, 0x28(%rbx)
-    /* Load this CPU's kernel stack (tops table indexed by CPU). */
+    /* Load this CPU's kernel stack (tops table indexed by CPU). The jump
+       below is not a call, so leave the 8-byte return-address slot that
+       the SysV ABI's entry alignment (rsp % 16 == 8) expects. */
     mov 0x20(%rbx), %rcx
     mov (%rcx,%rdx,8), %rsp
+    sub $8, %rsp
     /* Hand RDI=APIC ID, RSI=cpu index to the kernel entry. */
     mov %eax, %edi
     mov %edx, %esi

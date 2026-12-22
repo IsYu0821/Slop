@@ -26,6 +26,7 @@ pub mod time;
 pub mod vfs;
 pub mod device;
 pub mod drm;
+pub mod drm_core;
 pub mod ext2;
 pub mod ext4;
 pub mod inotify;
@@ -143,6 +144,8 @@ extern "sysv64" fn kmain_high_continue()->!{
     println!("resources: fd accounting self-test passed");
     if !vm::resource_self_test(){println!("mmap ledger self-test failed");arch::halt()}
     println!("resources: mmap ledger self-test passed");
+    if !linux_compat::linux_vma_fork_self_test(){println!("fork VMA ownership self-test failed");arch::halt()}
+    println!("resources: fork VMA ownership self-test passed");
     if !memory::refcount_self_test(){println!("memory refcount self-test failed");arch::halt()}
     println!("resources: memory refcount self-test passed");
     if let Err(e)=task::scheduler_self_test(){println!("scheduler self-test failed: {}",e);arch::halt()}

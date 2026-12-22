@@ -8,10 +8,10 @@ fn hostname_init(){unsafe{HOSTNAME[..4].copy_from_slice(b"slop");}}
 fn hostname_bytes()->[u8;65]{let h=unsafe{HOSTNAME}; if h[0]==0 { let mut d=[0u8;65]; d[..4].copy_from_slice(b"slop"); d } else { h } }
 pub fn dispatch(n:u64,a:[u64;6])->i64 {
  let r=dispatch_inner(n,a);
+ crate::linux_compat::run_linux_workqueue();
  crate::linux_compat::drain_linux_vma_closes();
  r
 }
-#[allow(dead_code)]
 fn dispatch_inner(n:u64,a:[u64;6])->i64 {
  if crate::task::with_current_process(|p|p.seccomp_mode).unwrap_or(0)==1 {
    match n { nr::READ|nr::WRITE|nr::EXIT|nr::RT_SIGRETURN=>{}, _=>crate::task::exit_signal(9), }
@@ -72,7 +72,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::SYSLOG=>0, nr::PERSONALITY=>0,
     nr::UNAME=>sys_uname(a[0]), nr::ARCH_PRCTL=>sys_arch_prctl(a[0],a[1]),
     nr::SET_TID_ADDRESS=>sys_set_tid_address(a[0]),
-    nr::CLONE=>sys_clone(a), nr::WAIT4=>sys_wait4(a[0] as i64,a[1],a[2],a[3]),
+    nr::CLONE=>sys_clone(a), nr::WAIT4=>sys_wait4((a[0] as u32 as i32) as i64,a[1],a[2],a[3]),
     nr::KILL=>sys_kill(a[0] as u32,a[1] as i32),
     nr::RT_SIGACTION=>sys_rt_sigaction(a[0] as i32,a[1],a[2]),
     nr::SIGQUEUE=>sys_sigqueue(a[0] as u32,a[1] as i32,a[2]),
@@ -106,6 +106,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::ACCESS=>sys_faccessat(-100,a[0],a[1],0),
     nr::EXECVEAT=>sys_execveat((a[0] as u32 as i32) as i64,a[1],a[2],a[3],a[4]),
     nr::SCHED_GETAFFINITY=>sys_sched_getaffinity(a[0] as u32,a[1] as usize,a[2]),
+    nr::SCHED_GET_PRIORITY_MAX=>sys_sched_priority(a[0],true), nr::SCHED_GET_PRIORITY_MIN=>sys_sched_priority(a[0],false),
     nr::POLL=>sys_poll(a[0],a[1] as i32,a[2] as i32),
     nr::PPOLL=>sys_ppoll(a[0],a[1] as i32,a[2],a[3]),
     nr::RT_SIGSUSPEND=>sys_rt_sigsuspend(a[0]),
@@ -120,9 +121,7 @@ fn dispatch_inner(n:u64,a:[u64;6])->i64 {
     nr::TIMER_CREATE=>sys_timer_create(a[0] as i32,a[1],a[2]), nr::TIMER_SETTIME=>sys_timer_settime(a[0] as u32,a[1],a[2],a[3]), nr::TIMER_GETTIME=>sys_timer_gettime(a[0] as u32,a[1]), nr::TIMER_GETOVERRUN=>sys_timer_getoverrun(a[0] as u32), nr::TIMER_DELETE=>sys_timer_delete(a[0] as u32),
     nr::CLONE3=>sys_clone3(a[0]),
     nr::FORK=>sys_fork(),
-    /* vfork shares the parent's stack in Linux; a copied child is a safe
-       equivalent for programs that exec immediately. */
-    nr::VFORK=>sys_fork(),
+    nr::VFORK=>sys_vfork(),
     nr::SOCKET=>sys_socket(a[0] as i32,a[1] as i32,a[2] as i32),
     nr::BIND=>sys_bind(a[0] as usize,a[1],a[2]),
     nr::SETSOCKOPT=>sys_setsockopt(a[0] as usize,a[1] as i32,a[2] as i32,a[3],a[4]),
@@ -307,6 +306,8 @@ fn sys_fstat(fd:u64,ptr:u64)->i64 {let id=match fd_id(fd){Some(id)=>id,None=>ret
   Some(crate::fd::OpenKind::Drm(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=(226u64<<8)|0;},
   Some(crate::fd::OpenKind::PtyMaster(_))=>{st.st_mode=S_IFCHR|0o666;st.st_nlink=1;st.st_rdev=((crate::pty::PTMX_MAJOR as u64)<<8)|(crate::pty::PTMX_MINOR as u64);},
   Some(crate::fd::OpenKind::PtySlave(i))=>{st.st_mode=S_IFCHR|0o620;st.st_nlink=1;st.st_rdev=((crate::pty::PTS_MAJOR as u64)<<8)|(i as u64);},
+  Some(crate::fd::OpenKind::DmaBuf(o))=>{st.st_mode=crate::vfs::S_IFREG|0o600;st.st_nlink=1;st.st_size=crate::drm_core::dmabuf_size(o) as i64;},
+  Some(crate::fd::OpenKind::SyncFile(_))=>{st.st_mode=S_IFCHR|0o600;st.st_nlink=1;st.st_rdev=0;},
   None=>return errno::neg(errno::EBADF),
  }
  st.st_blksize=4096;copy_obj(ptr,&st)}
@@ -344,6 +345,7 @@ fn sys_clone(a:[u64;6])->i64{
    let clear_tid=if flags&CLONE_CHILD_CLEARTID!=0{a[3]}else{0};
    let pid=match crate::task::fork_process_with_tids(frame,flags,set_tid,clear_tid){Ok(pid)=>pid,Err(e)=>return errno::neg(e)};
    if flags&CLONE_PARENT_SETTID!=0&&a[2]!=0{let rc=copy_obj(a[2],&pid);if rc<0{return rc}}
+   if flags&CLONE_VFORK!=0{crate::task::vfork_wait(pid);}
    pid as i64
   }
  }
@@ -666,7 +668,8 @@ fn sys_execve_resolved(path:&str,argv_ptr:u64,envp_ptr:u64)->i64{
  crate::posix_timer::release_pid(crate::task::current_pid());
  crate::task::set_current_fs_base(0);
  unsafe{crate::arch::x86_64::syscall::commit_exec_return(loaded.entry,loaded.rsp)}
- crate::println!("execve: committed {} rip={:#x} rsp={:#x}",path,loaded.entry,loaded.rsp);0
+ crate::println!("execve: committed {} rip={:#x} rsp={:#x}",path,loaded.entry,loaded.rsp);
+ crate::task::notify_vfork_done();0
 }
 
 /* Decodes the glibc-encoded CPU clock IDs: a negative ID carries the
@@ -1021,6 +1024,9 @@ fn sys_execveat(dirfd:i64,path:u64,argv:u64,envp:u64,flags:u64)->i64{
  let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  sys_execve_resolved(p,argv,envp)
 }
+fn sys_sched_priority(policy:u64,max:bool)->i64{
+ match policy{0|3|5=>0,1|2=>if max{99}else{1},_=>errno::neg(errno::EINVAL)}
+}
 fn sys_sched_getaffinity(pid:u32,len:usize,mask:u64)->i64{
  if pid!=0&&pid!=crate::task::current_pid(){return errno::neg(errno::ESRCH)}
  if len<8{return errno::neg(errno::EINVAL)}
@@ -1057,6 +1063,8 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::CharDevice(dev))=>crate::device::poll_readable((dev>>8) as u32,(dev&0xff) as u32),
        Some(crate::fd::OpenKind::PidFd(pid))=>crate::task::pid_exited(pid),
        Some(crate::fd::OpenKind::Drm(d))=>crate::drm::has_event(d),
+       Some(crate::fd::OpenKind::SyncFile(sid))=>crate::linux_compat::sync_file_is_signaled(sid),
+       Some(crate::fd::OpenKind::TimerFd(_,_))=>crate::fd::timerfd_readable(id),
        Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_readable(i),
        Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_readable(i),
        _=>false,
@@ -1146,6 +1154,12 @@ fn sys_fork()->i64{
  let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
  match crate::task::fork_process(frame,0){Ok(pid)=>pid as i64,Err(e)=>errno::neg(e)}
 }
+fn sys_vfork()->i64{
+ let frame=match crate::arch::x86_64::syscall::capture_fork_frame(){Some(f)=>f,None=>return errno::neg(errno::EINVAL)};
+ let pid=match crate::task::fork_process_with_tids(frame,0x4000,0,0){Ok(pid)=>pid,Err(e)=>return errno::neg(e)};
+ crate::task::vfork_wait(pid);
+ pid as i64
+}
 fn sys_clone3(args:u64)->i64{
  let mut b=[0u8;64];
  if let Err(e)=unsafe{crate::usercopy::copy_from_user(&mut b,args as usize)}{return errno::neg(e)}
@@ -1184,6 +1198,7 @@ fn sys_clone3(args:u64)->i64{
    let child_clear=if flags&CLONE_CHILD_CLEARTID!=0{ctid}else{0};
    let pid=match crate::task::fork_process_with_tids(frame,flags,child_set,child_clear){Ok(pid)=>pid,Err(e)=>return errno::neg(e)};
    if flags&CLONE_PARENT_SETTID!=0&&ptid!=0{let rc=copy_obj(ptid,&pid);if rc<0{return rc}}
+   if flags&CLONE_VFORK!=0{crate::task::vfork_wait(pid);}
    pid as i64
   }
  }
@@ -2106,28 +2121,32 @@ fn sys_epoll_create1(flags:u64)->i64{
  match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>fd as i64,Some(Err(e))=>{crate::fd::release(id);errno::neg(e)},None=>{crate::fd::release(id);errno::neg(errno::ESRCH)}}
 }
 fn sys_timerfd_settime(fd:usize,flags:u64,newptr:u64,oldptr:u64)->i64{
+ if flags&!1!=0{return errno::neg(errno::EINVAL)}
  let id=match fd_id(fd as u64){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ if !matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::TimerFd(_,_))){return errno::neg(errno::EINVAL)}
  let mut buf=[0u8;32];
  if let Err(e)=crate::usercopy::copy_from_user(&mut buf,newptr as usize){return errno::neg(e)}
  let ival_sec=i64::from_ne_bytes(buf[0..8].try_into().unwrap());
  let ival_nsec=i64::from_ne_bytes(buf[8..16].try_into().unwrap());
  let val_sec=i64::from_ne_bytes(buf[16..24].try_into().unwrap());
  let val_nsec=i64::from_ne_bytes(buf[24..32].try_into().unwrap());
- if ival_sec<0||ival_nsec<0||val_sec<0||val_nsec<0{return errno::neg(errno::EINVAL)}
- let now=crate::arch::x86_64::apic::ticks();
- /* The length of a tick is measured at boot, so the delay is turned into
-    ticks with the measured rate and not with a fixed unit. */
- let delay_ns=(val_sec as u64).saturating_mul(1_000_000_000).saturating_add(val_nsec as u64);
- let delay_ticks=crate::time::ns_to_ticks_ceil(delay_ns).max(1);
- let exp=now.saturating_add(delay_ticks);
+ if ival_sec<0||ival_nsec<0||val_sec<0||val_nsec<0||ival_nsec>=1_000_000_000||val_nsec>=1_000_000_000{return errno::neg(errno::EINVAL)}
+ let now_ticks=crate::arch::x86_64::apic::ticks();
+ let val_ns=(val_sec as u64).saturating_mul(1_000_000_000).saturating_add(val_nsec as u64);
+ let clk=crate::fd::timerfd_clock(id);
+ let now_ns=if clk==0{crate::time::realtime_ns()}else{crate::time::monotonic_ns()};
+ let exp=if val_ns==0{u64::MAX}else if flags&1!=0{
+  let delay=val_ns.saturating_sub(now_ns);
+  if now_ns>=val_ns{now_ticks}else{now_ticks.saturating_add(crate::time::ns_to_ticks_ceil(delay))}
+ }else{
+  now_ticks.saturating_add(crate::time::ns_to_ticks_ceil(val_ns))
+ };
  let ivl_ns=(ival_sec as u64).saturating_mul(1_000_000_000).saturating_add(ival_nsec as u64);
- let ivl_ticks=crate::time::ns_to_ticks_ceil(ivl_ns);
- // update kind
+ let ivl_ticks=if ivl_ns==0{0}else{crate::time::ns_to_ticks_ceil(ivl_ns)};
  crate::fd::timerfd_set(id,exp,ivl_ticks);
  if oldptr!=0{
   let zeros=[0u8;32]; let _=crate::usercopy::copy_to_user(oldptr as usize,&zeros);
  }
- let _=flags;
  0
 }
 fn sys_timerfd_gettime(fd:usize,ptr:u64)->i64{
@@ -2135,13 +2154,13 @@ fn sys_timerfd_gettime(fd:usize,ptr:u64)->i64{
  let (exp,ivl)=match crate::fd::timerfd_get(id){Some(v)=>v,_=>return errno::neg(errno::EBADF)};
  let now=crate::arch::x86_64::apic::ticks();
  let rem=exp.saturating_sub(now);
- let ivl_ns=crate::time::ticks_to_ns(ivl);
- let rem_ns=crate::time::ticks_to_ns(rem);
+ let ivl_ns=if ivl==0{0}else{crate::time::ticks_to_ns(ivl)};
+ let rem_ns=if exp==u64::MAX{0}else{crate::time::ticks_to_ns(rem)};
  let mut buf=[0u8;32];
  buf[0..8].copy_from_slice(&(ivl_ns/1_000_000_000).to_ne_bytes());
- buf[8..16].copy_from_slice(&((ivl_ns%1_000_000_000)/1000).to_ne_bytes());
+ buf[8..16].copy_from_slice(&(ivl_ns%1_000_000_000).to_ne_bytes());
  buf[16..24].copy_from_slice(&(rem_ns/1_000_000_000).to_ne_bytes());
- buf[24..32].copy_from_slice(&((rem_ns%1_000_000_000)/1000).to_ne_bytes());
+ buf[24..32].copy_from_slice(&(rem_ns%1_000_000_000).to_ne_bytes());
  if let Err(e)=crate::usercopy::copy_to_user(ptr as usize,&buf){return errno::neg(e)}
  0
 }
@@ -2367,9 +2386,9 @@ fn sys_timerfd_create(clock:i32,flags:u64)->i64{
  const TFD_NONBLOCK:u64=0x800;const TFD_CLOEXEC:u64=0x80000;
  if clock!=0 && clock!=1{return errno::neg(errno::EINVAL)}
  if flags&!(TFD_NONBLOCK|TFD_CLOEXEC)!=0{return errno::neg(errno::EINVAL)}
- let first=crate::arch::x86_64::apic::ticks().saturating_add(crate::time::ns_to_ticks_ceil(1_000_000_000));
  let status=if flags&TFD_NONBLOCK!=0{crate::fd::O_NONBLOCK}else{0};
- let id=match crate::fd::alloc_file_flags(crate::fd::OpenKind::TimerFd(first,0),status){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ let id=match crate::fd::alloc_file_flags(crate::fd::OpenKind::TimerFd(u64::MAX,0),status){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ crate::fd::timerfd_set_clock(id,clock as u8);
  match crate::task::with_current_process(|p|p.fds.install(id)){Some(Ok(fd))=>{if flags&TFD_CLOEXEC!=0{let _=crate::task::with_current_process(|q|q.fds.set_close_exec(fd as usize,true));}fd as i64},Some(Err(e))=>{crate::fd::release(id);errno::neg(e)},None=>{crate::fd::release(id);errno::neg(errno::ESRCH)}}
 }
 fn sys_eventfd2(init:u64,flags:u64)->i64{
@@ -2771,7 +2790,7 @@ fn epoll_revents(events:u32,id:u32)->u32{
   crate::fd::OpenKind::CharDevice(_)=>true,
   crate::fd::OpenKind::EventFd(c,_)=>c!=0,
   crate::fd::OpenKind::SignalFd(mask)=>crate::fd::signalfd_readable(mask),
-  crate::fd::OpenKind::TimerFd(_,_)=>true,
+  crate::fd::OpenKind::TimerFd(_,_)=>crate::fd::timerfd_readable(id),
  crate::fd::OpenKind::PidFd(pid)=>crate::task::pid_exited(pid),
  crate::fd::OpenKind::Drm(d)=>crate::drm::has_event(d),
  crate::fd::OpenKind::PtyMaster(i)=>crate::pty::poll_master_readable(i),

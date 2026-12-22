@@ -64,13 +64,7 @@ pub unsafe fn init(){unsafe{for i in 0..256{(*core::ptr::addr_of_mut!(IDT).cast:
      space but carry private VMA ledgers, so the leader holds the mapping. */
   let handled=crate::task::fault_user_page(cr2,write);
    if handled { return; }
-   /* DIAG-A2: unhandled user fault — dump CR3 and PTE state. */
-   let (pid,cr3,q)=crate::task::with_current_process(|p|{
-    let r=crate::arch::x86_64::paging::PageTableRoot{pml4:p.cr3};
-    let qq=r.query(&crate::arch::x86_64::phys::Identity,cr2);
-    (crate::task::current_pid(),p.cr3,qq)
-   }).unwrap_or((0,0,None));
-   crate::println!("diag pf-unhandled pid={} cr3={:#x} cr2pte={:?}",pid,cr3,q);
+   crate::println!("user page fault unhandled pid={} cr2={:#x} rip={:#x}",crate::task::current_pid(),cr2,rip);
   }
  if cs&3==3 && crate::task::has_current_process() {
    crate::task::exit_fault(vector,error,rip,cr2)

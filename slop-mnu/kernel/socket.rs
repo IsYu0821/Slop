@@ -11,7 +11,7 @@ pub const MAX_SOCKETS:usize=16;
 pub const INET_UDP_BASE:u8=16;pub const INET_TCP_BASE:u8=32;
 pub fn inet_kind(id:u8)->Option<bool>{
  if id>=INET_TCP_BASE{Some(true)}else if id>=INET_UDP_BASE{Some(false)}else{None}
-}pub const CAPACITY:usize=4096;pub const PATH_MAX:usize=108;
+}pub const CAPACITY:usize=262144;pub const PATH_MAX:usize=108;
 pub const SOCK_STREAM:u32=1;pub const SOCK_DGRAM:u32=2;
 pub const DGRAM_DATA_MAX:usize=4096;pub const DGRAM_QUEUE:usize=8;
 #[derive(Clone,Copy,PartialEq)]pub enum SockState{Unbound,Listening,Connected}
@@ -53,23 +53,46 @@ struct Socket{
  anc_q:[AncItem;ANC_QUEUE],anc_head:usize,anc_len:usize,
  passcred:bool,
 }
-impl Socket{
+ impl Socket{
  const fn new()->Self{Self{used:false,kind:SockKind::Stream,state:SockState::Unbound,cred_pid:0,cred_uid:0,cred_gid:0,path:[0;PATH_MAX],path_len:0,peer:None,buf:[0;CAPACITY],head:0,len:0,peer_closed:false,write_closed:false,gone:false,dgram_peer:[0;PATH_MAX],dgram_peer_len:0,has_dgram_peer:false,dgram_q:[DgramMsg::empty();DGRAM_QUEUE],dgram_head:0,dgram_len:0,readq:WaitQueue::new(),writeq:WaitQueue::new(),acceptq:WaitQueue::new(),write_total:0,read_total:0,anc_q:[AncItem::empty();ANC_QUEUE],anc_head:0,anc_len:0,passcred:false}}
- fn path_bytes(&self)->&[u8]{&self.path[..self.path_len]}
- fn free(&mut self){
-  /* Release any in-flight passed fds so they do not leak when the socket
-     dies with undelivered ancillary data. */
-  for i in 0..self.anc_len{
-   let it=self.anc_q[(self.anc_head+i)%ANC_QUEUE];
-   for j in 0..it.data.nfds{crate::fd::release(it.data.fds[j]);}
+  /* Reset in place: Socket contains the 256 KiB stream buffer, so assigning
+     Socket::new() at runtime would build a ~262 KiB temporary on the 128 KiB
+     kernel stack and overwrite the neighbouring task stacks. */
+  fn reset_in_place(&mut self){
+   self.used=false;self.kind=SockKind::Stream;self.state=SockState::Unbound;
+   self.cred_pid=0;self.cred_uid=0;self.cred_gid=0;
+   self.path.fill(0);self.path_len=0;self.peer=None;
+   self.buf.fill(0);self.head=0;self.len=0;
+   self.peer_closed=false;self.write_closed=false;self.gone=false;
+   self.dgram_peer.fill(0);self.dgram_peer_len=0;self.has_dgram_peer=false;
+   for m in self.dgram_q.iter_mut(){
+    m.len=0;m.src_len=0;m.src.fill(0);m.data.fill(0);
+    m.nfds=0;m.fds=[0;ANC_FDS_MAX];m.cred=false;m.cred_pid=0;m.cred_uid=0;m.cred_gid=0;
+   }
+   self.dgram_head=0;self.dgram_len=0;
+   self.readq.clear();self.writeq.clear();self.acceptq.clear();
+   self.write_total=0;self.read_total=0;
+   for a in self.anc_q.iter_mut(){
+    a.pos=0;a.data.nfds=0;a.data.fds=[0;ANC_FDS_MAX];
+    a.data.cred=false;a.data.cred_pid=0;a.data.cred_uid=0;a.data.cred_gid=0;
+   }
+   self.anc_head=0;self.anc_len=0;self.passcred=false;
   }
-  for i in 0..self.dgram_len{
-   let m=self.dgram_q[(self.dgram_head+i)%DGRAM_QUEUE];
-   for j in 0..m.nfds{crate::fd::release(m.fds[j]);}
+  fn path_bytes(&self)->&[u8]{&self.path[..self.path_len]}
+  fn free(&mut self){
+   /* Release any in-flight passed fds so they do not leak when the socket
+      dies with undelivered ancillary data. */
+   for i in 0..self.anc_len{
+    let it=self.anc_q[(self.anc_head+i)%ANC_QUEUE];
+    for j in 0..it.data.nfds{crate::fd::release(it.data.fds[j]);}
+   }
+   for i in 0..self.dgram_len{
+    let m=self.dgram_q[(self.dgram_head+i)%DGRAM_QUEUE];
+    for j in 0..m.nfds{crate::fd::release(m.fds[j]);}
+   }
+   self.reset_in_place();
   }
-  *self=Socket::new();
  }
-}
 /* SO_PASSCRED flag for credential delivery on recvmsg. */
 pub fn set_passcred(id:u8,on:bool)->Result<(),i64>{
  if !valid(id){return Err(errno::EBADF)}
@@ -96,7 +119,7 @@ pub fn socket(kind:u32)->Result<u8,i64>{
   /* Fully reset: a reused slot must not inherit peer_closed, buffers or
      waiters from its previous incarnation (stale peer_closed caused
      EPIPE on fresh socketpairs). */
-  if !s.used{let (pid,uid,gid)=crate::task::with_current_process(|p|(crate::task::current_pid(),p.euid,p.egid)).unwrap_or((0,0,0));*s=Socket::new();s.used=true;s.kind=sk;s.state=SockState::Unbound;s.cred_pid=pid;s.cred_uid=uid;s.cred_gid=gid;*PENDING[i as usize].lock()=[(None,None);16];return Ok(i as u8)}
+  if !s.used{let (pid,uid,gid)=crate::task::with_current_process(|p|(crate::task::current_pid(),p.euid,p.egid)).unwrap_or((0,0,0));s.reset_in_place();s.used=true;s.kind=sk;s.state=SockState::Unbound;s.cred_pid=pid;s.cred_uid=uid;s.cred_gid=gid;*PENDING[i as usize].lock()=[(None,None);16];return Ok(i as u8)}
  }
  Err(errno::EMFILE)
 }
@@ -646,11 +669,16 @@ pub fn poll_writable(id:u8)->bool{
   return if tcp{crate::net::tcp_writable(idx)}else{true};
  }
  if !valid(id){return false}
- let s=SOCKS[id as usize].lock();
- if !s.used{return false}
- match s.kind{
-  SockKind::Stream=>s.state==SockState::Listening||(!s.write_closed&&s.len<CAPACITY),
-  SockKind::Dgram=>s.dgram_len<DGRAM_QUEUE,
+ let (kind,state,peer,write_closed,dgram_len)={let s=SOCKS[id as usize].lock();if !s.used{return false}(s.kind,s.state,s.peer,s.write_closed,s.dgram_len)};
+ match kind{
+  SockKind::Stream=>{
+   if state==SockState::Listening{return true}
+   if write_closed{return false}
+   let p=match peer{Some(p)=>p,None=>return false};
+   let ps=SOCKS[p as usize].lock();
+   ps.used&&ps.peer==Some(id)&&!ps.gone&&ps.len<CAPACITY
+  }
+  SockKind::Dgram=>dgram_len<DGRAM_QUEUE,
  }
 }
 /* SO_PEERCRED source: the creator's credentials recorded at socket(). */
