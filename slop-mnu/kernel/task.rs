@@ -10,7 +10,7 @@ use crate::process::Process;
 use crate::sync::IrqSpinLock;
 const MAX_TASKS:usize=32;
 pub const MAX_TASKS_PUB:usize=MAX_TASKS;
-const STACK_SIZE:usize=131072;
+const STACK_SIZE:usize=262144;
 /// A task with this pin runs on any CPU; otherwise only on that MADT slot.
 pub const PIN_ANY:u32=u32::MAX;
 const NO_OWNER:u32=u32::MAX;

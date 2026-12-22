@@ -153,7 +153,7 @@ impl Process{
   let anon=flags&MAP_ANON!=0;
  let iouring=!anon && self.fds.get(fd as usize).map(|id|matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::IoUring))).unwrap_or(false);
  if !anon && !iouring &&(fd<0||offset%4096!=0){return Err(crate::errno::EINVAL)}
-  if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|MAP_32BIT|0x20000|0x100)!=0{return Err(crate::errno::EINVAL)}
+  if flags&!(MAP_FIXED|MAP_ANON|MAP_PRIVATE|MAP_SHARED|MAP_POPULATE|MAP_32BIT|0x20000|0x100|0x4000)!=0{return Err(crate::errno::EINVAL)}
   let shared_memfd=!anon&&!iouring&&(flags&MAP_SHARED!=0)&&fd>=0&&self.fds.get(fd as usize).and_then(|id|match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>Some(crate::vfs::inode_is_memfd_shared(n.ino)),_=>None}).unwrap_or(false);
   if !anon && !iouring &&(flags&MAP_SHARED!=0)&&!shared_memfd{return Err(crate::errno::ENODEV)}
   let size=Self::up(len as u64)?;

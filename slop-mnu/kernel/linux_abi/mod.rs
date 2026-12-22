@@ -274,9 +274,30 @@ fn sys_read(fd:u64,ptr:u64,len:u64)->i64 {
  }
  done as i64
 }
+const ATOMIC_WRITE_MAX:usize=1024*1024;
+fn atomic_write_kind(id:u32)->bool{
+ matches!(crate::fd::kind(id),Some(crate::fd::OpenKind::Socket(_))|Some(crate::fd::OpenKind::PipeWrite(_))|Some(crate::fd::OpenKind::PtyMaster(_))|Some(crate::fd::OpenKind::PtySlave(_)))
+}
 fn sys_write(fd:u64,ptr:u64,len:u64)->i64 {
   if len>isize::MAX as u64{return errno::neg(errno::EFAULT)}
  let id=match fd_id(fd){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ /* A stream write must not be split across user copies: Xlib/XCB sends a
+    whole protocol request with writev/write from multiple threads, and
+    interleaving chunks produces xcb sequence-number assertions. */
+ if atomic_write_kind(id)&&len as usize<=ATOMIC_WRITE_MAX{
+  let n=len as usize;
+  if n==0{return 0}
+  let mut stack=[0u8;4096];
+  let heap=if n>stack.len(){let p=crate::kheap::kzalloc(n);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
+  let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,n)}}else{&mut stack[..n]};
+  if let Err(e)=crate::usercopy::copy_from_user(buf,ptr as usize){
+   if let Some(p)=heap{crate::kheap::kfree(p);}
+   return errno::neg(e)
+  }
+  let r=crate::fd::write(id,buf);
+  if let Some(p)=heap{crate::kheap::kfree(p);}
+  return match r{Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
+ }
  let mut done=0usize; let mut buf=[0u8;256]; while done<len as usize {let n=core::cmp::min(buf.len(),len as usize-done);
   let src=match (ptr as usize).checked_add(done){Some(v)=>v,None=>return errno::neg(errno::EFAULT)};
   if let Err(e)=crate::usercopy::copy_from_user(&mut buf[..n],src){return if done==0{errno::neg(e)}else{done as i64}}
@@ -830,6 +851,33 @@ fn sys_readv(fd:u64,ptr:u64,count:i32)->i64{
 fn sys_writev(fd:u64,ptr:u64,count:i32)->i64{
  if count<=0{return errno::neg(errno::EINVAL)}
  let id=match fd_id(fd){Some(id)=>id,None=>return errno::neg(errno::EBADF)};
+ if atomic_write_kind(id){
+  let mut total=0usize;
+  for i in 0..count as usize{
+   let mut hdr=[0u8;16];
+   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,ptr as usize+i*16){return errno::neg(e)}
+   let len=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+   total=match total.checked_add(len){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
+   if total>ATOMIC_WRITE_MAX{return errno::neg(errno::EINVAL)}
+  }
+  if total==0{return 0}
+  let mut stack=[0u8;4096];
+  let heap=if total>stack.len(){let p=crate::kheap::kzalloc(total);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
+  let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,total)}}else{&mut stack[..total]};
+  let mut off=0usize;
+  for i in 0..count as usize{
+   let mut hdr=[0u8;16];
+   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,ptr as usize+i*16){if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
+   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap()) as usize;
+   let len=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+   if len==0{continue}
+   if let Err(e)=crate::usercopy::copy_from_user(&mut buf[off..off+len],base){if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
+   off+=len;
+  }
+  let r=crate::fd::write(id,buf);
+  if let Some(p)=heap{crate::kheap::kfree(p);}
+  return match r{Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
+ }
  let mut total=0i64;
  for i in 0..count{
   let mut hdr=[0u8;16];
@@ -3517,51 +3565,55 @@ fn sys_sendmsg(fd:usize,msg:u64,_flags:i32)->i64{
   for i in 0..iovlen.min(16){
    let mut hdr=[0u8;16];
    if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
-   total += usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+   total = match total.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
   }
   return total as i64;
  }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
- // aggregate
  let (name,namelen,iov,iovlen,_flags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let mut total=0usize;
- let mut buf=[0u8;512];
  for i in 0..iovlen.min(16){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
-  let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap());
+  total = match total.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
+  if total>ATOMIC_WRITE_MAX{return errno::neg(errno::EMSGSIZE)}
+ }
+ let mut stack=[0u8;4096];
+ let heap=if total>stack.len(){let p=crate::kheap::kzalloc(total);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
+ let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,total)}}else{&mut stack[..total]};
+ let mut off=0usize;
+ for i in 0..iovlen.min(16){
+  let mut hdr=[0u8;16];
+  if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
+  let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap()) as usize;
   let len=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
   if len==0{continue}
-  let n=core::cmp::min(len,buf.len()-total);
-  if n>0{
-   if let Err(e)=crate::usercopy::copy_from_user(&mut buf[total..total+n],base as usize){return errno::neg(e)}
-   total+=n;
-  }
+  if let Err(e)=crate::usercopy::copy_from_user(&mut buf[off..off+len],base){if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
+  off+=len;
  }
  // unix (always via send_anc so SO_PASSCRED auto-attaches even for plain sends).
  // Anc is parsed once here; zero-byte data with no anc is a no-op like before.
- let anc=match parse_send_anc(msg){Ok(a)=>a,Err(e)=>return errno::neg(e)};
- if total==0&&(anc.nfds==0&&!anc.cred){crate::socket::anc_release(&anc);return 0}
- if crate::socket::inet_kind(sock).is_some(){
+ let anc=match parse_send_anc(msg){Ok(a)=>a,Err(e)=>{if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}};
+ if total==0&&(anc.nfds==0&&!anc.cred){crate::socket::anc_release(&anc);if let Some(p)=heap{crate::kheap::kfree(p);}return 0}
+ let result=if crate::socket::inet_kind(sock).is_some(){
   if anc.nfds>0||anc.cred{
+   crate::socket::anc_release(&anc);errno::neg(errno::EINVAL)
+  }else{
    crate::socket::anc_release(&anc);
-   return errno::neg(errno::EINVAL);
-  }
-  crate::socket::anc_release(&anc);
-  if let Some(tcp)=crate::socket::inet_kind(sock){
-   if tcp{
-    return match crate::net::tcp_send(sock-crate::socket::INET_TCP_BASE,&buf[..total]){Ok(n)=>n as i64,Err(e)=>errno::neg(e)};
-   } else {
-    let mut ip=0u32;let mut port=0u16;
-    if name!=0 && namelen>=16{
-     if let Ok((i,p))=sockaddr_in_of(name,namelen as u64){ip=i;port=p;}
+   if let Some(tcp)=crate::socket::inet_kind(sock){
+    if tcp{match crate::net::tcp_send(sock-crate::socket::INET_TCP_BASE,buf){Ok(n)=>n as i64,Err(e)=>errno::neg(e)}}
+    else{
+     let mut ip=0u32;let mut port=0u16;
+     if name!=0 && namelen>=16{if let Ok((i,p))=sockaddr_in_of(name,namelen as u64){ip=i;port=p;}}
+     match crate::net::udp_send(sock-crate::socket::INET_UDP_BASE,if name!=0{Some((ip,port))}else{None},buf){Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
     }
-    return match crate::net::udp_send(sock-crate::socket::INET_UDP_BASE,if name!=0{Some((ip,port))}else{None},&buf[..total]){Ok(n)=>n as i64,Err(e)=>errno::neg(e)};
-   }
+   }else{0}
   }
-  return 0;
- }
- match crate::socket::send_anc(sock,&buf[..total],nonblock,anc){Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
+ }else{
+  match crate::socket::send_anc(sock,buf,nonblock,anc){Ok(n)=>n as i64,Err(e)=>errno::neg(e)}
+ };
+ if let Some(p)=heap{crate::kheap::kfree(p);}
+ result
 }
 fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(flags as u64)&0x40!=0;
@@ -3572,32 +3624,27 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  for i in 0..iovlen.min(16){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
-  total_cap += usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+  total_cap = match total_cap.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
  }
  if total_cap==0{return 0}
- let mut buf=[0u8;512];
- let n=core::cmp::min(total_cap,buf.len());
+ let n=total_cap.min(ATOMIC_WRITE_MAX);
+ let mut stack=[0u8;4096];
+ let heap=if n>stack.len(){let p=crate::kheap::kzalloc(n);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
+ let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,n)}}else{&mut stack[..n]};
+ macro_rules! fail {($e:expr)=>{{if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg($e);}}}
  let got=if let Some(tcp)=crate::socket::inet_kind(sock){
-  if tcp{match crate::net::tcp_recv(sock-crate::socket::INET_TCP_BASE,&mut buf[..n]){Ok(g)=>g,Err(e)=>return errno::neg(e)}}
-  else{match crate::net::udp_recv(sock-crate::socket::INET_UDP_BASE,&mut buf[..n]){Ok((g,_,_))=>g,Err(e)=>return errno::neg(e)}}
+  if tcp{match crate::net::tcp_recv(sock-crate::socket::INET_TCP_BASE,buf){Ok(g)=>g,Err(e)=>fail!(e)}}
+  else{match crate::net::udp_recv(sock-crate::socket::INET_UDP_BASE,buf){Ok((g,_,_))=>g,Err(e)=>fail!(e)}}
  }else{
-   let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,&mut buf[..n],nonblock){Ok(v)=>v,Err(e)=>return errno::neg(e)};
-   /* Always normalize msg_controllen (Linux updates it even for zero
-      control data): a stale input length makes the peer walk phantom
-      cmsgs in its uninitialized control buffer (observed: libwayland
-      decode_cmsg EOVERFLOW close-walk off the stack top). */
+   let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,buf,nonblock){Ok(v)=>v,Err(e)=>fail!(e)};
    if anc.nfds>0||anc.cred||anc_trunc{
     let r=recv_build_cmsg(msg,anc,anc_trunc,(flags as u32)&0x40000000!=0);
-    if let Err(e)=r{return errno::neg(e)}
+    if let Err(e)=r{fail!(e)}
    } else {
     let mut back=[0u8;16];
-    if crate::usercopy::copy_from_user(&mut back,msg as usize+40).is_err(){
-     crate::socket::anc_release(&anc);return errno::neg(errno::EFAULT);
-    }
+    if crate::usercopy::copy_from_user(&mut back,msg as usize+40).is_err(){crate::socket::anc_release(&anc);fail!(errno::EFAULT)}
     back[0..8].copy_from_slice(&0u64.to_ne_bytes());
-    if crate::usercopy::copy_to_user(msg as usize+40,&back).is_err(){
-     crate::socket::anc_release(&anc);return errno::neg(errno::EFAULT);
-    }
+    if crate::usercopy::copy_to_user(msg as usize+40,&back).is_err(){crate::socket::anc_release(&anc);fail!(errno::EFAULT)}
     crate::socket::anc_release(&anc);
    }
    g
@@ -3606,24 +3653,24 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  let mut off=0usize;
  for i in 0..iovlen.min(16){
   let mut hdr=[0u8;16];
-  if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
+  if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){fail!(e)}
   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap());
   let len=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
   if len==0{continue}
   let chunk=core::cmp::min(len,got.saturating_sub(off));
   if chunk>0{
-   if let Err(e)=crate::usercopy::copy_to_user(base as usize,&buf[off..off+chunk]){return errno::neg(e)}
+   if let Err(e)=crate::usercopy::copy_to_user(base as usize,&buf[off..off+chunk]){fail!(e)}
    off+=chunk;
   }
  }
  if name!=0{
-  // best-effort peer address for inet
   if crate::socket::inet_kind(sock).is_some(){
    let mut sa=[0u8;16];
    sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
    let _=crate::usercopy::copy_to_user(name as usize,&sa[..core::cmp::min(16,usize::from_ne_bytes([0;8]) )]);
   }
  }
+ if let Some(p)=heap{crate::kheap::kfree(p);}
  got as i64
 }
 fn sys_accept4(fd:usize,addr:u64,addrlen:u64,flags:i32)->i64{

@@ -946,3 +946,34 @@ future virgl-capable environment.
     wait4(-1) now succeed.
   - `vfork` child busy/syscall loops and `fork` child exec tests pass with
     no kernel fault; all prior memory/timerfd regressions remain green.
+
+## Desktop smoke test: Cinnamon 6.6.9 under Xvfb/Mesa (2026-12-22)
+
+Ran an unmodified Linux Mint `cinnamon --replace` (6.6.9) under unmodified
+`Xvfb :0` + `dbus-daemon --session` with Mesa llvmpipe software GLX in a
+CPU-only KVM guest. The desktop shell stayed alive for the full 20 s smoke
+window; only the harmless Wacom tablet database warning was logged. This
+required fixing multiple generic Linux ABI gaps found by the desktop stack:
+
+- **AF_UNIX pathname nodes**: `bind()` now creates the filesystem socket node
+  in VFS (`S_IFSOCK`) so `stat`/`chmod`/`unlink` observe bound sockets.
+  `dbus-daemon` requires `chmod(2)` on its socket path; without this it failed
+  with `Could not set mode 0777 on socket`.
+- **VMA ledger capacity**: `MAX_AREAS` raised 512 -> 1024 (Cinnamon's dynamic
+  loader reached ~720 mappings). Kernel task stacks raised to 256 KiB and the
+  boot/IRQ/IST stacks doubled so the larger `Map` ledger and `Process`
+  copies cannot overflow; the boot stack previously overlapped `BOOT_INITRD`
+  at 64 KiB of usable space.
+- **`MAP_NORESERVE`**: accepted as a no-op in `mmap`. SpiderMonkey's GJS JIT
+  reserves a 2 GiB `PROT_NONE` region with `MAP_NORESERVE`; rejecting the flag
+  made `js::jit::InitializeJit()` fail and aborted Cinnamon.
+- **Atomic stream writes**: `write`/`writev` now gather a whole request up to
+  1 MiB before calling the socket/pipe write path, and `sendmsg`/`recvmsg`
+  no longer truncate at 512 bytes. Interleaved 256-byte chunks between
+  Cinnamon threads caused Xlib/XCB sequence-number loss; large replies were
+  truncated by the receive buffer. This is generic stream-socket ABI
+  correctness, not a desktop-specific patch.
+- Validation: Cinnamon smoke reached `cinnamon-check: alive=1 exited=0`
+  (shell started, loaded JavaScript/GJS and X11, survived 20 s, then was
+  terminated by the harness); GNOME Shell and Plasma are next desktop
+  targets.

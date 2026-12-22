@@ -138,6 +138,10 @@ pub fn bind_bytes(id:u8,raw:&[u8])->Result<(),i64>{
   let s=SOCKS[i].lock();
   if s.used&&path_eq(s.path_bytes(),raw){return Err(errno::EADDRINUSE)}
  }
+ if raw[0]==b'/'{
+  let path=core::str::from_utf8(raw).map_err(|_|errno::EINVAL)?;
+  crate::vfs::mknod(path,0o140000|0o777,0)?;
+ }
  let mut s=SOCKS[id as usize].lock();
  s.path[..raw.len()].copy_from_slice(raw);s.path_len=raw.len();
  s.state=SockState::Unbound;
