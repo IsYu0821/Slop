@@ -343,7 +343,7 @@ pub fn selftest_bars() {
 use crate::arch::x86_64::paging::{PageTableRoot, PRESENT, WRITABLE, NX, PCD, PWT};
 use crate::arch::x86_64::phys::{Identity, KIMAGE_BASE};
 
-const MMIO_BASE: u64 = KIMAGE_BASE + 0x2000_0000; // +512 MiB, clear of kernel+modules
+const MMIO_BASE: u64 = KIMAGE_BASE + 0x4000_0000; // +1 GiB, clear of kernel image+stacks
 const MMIO_END: u64 = MMIO_BASE + 0x4_0000_0000; // 16 GiB window (GPU BARs)
 static MMIO_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(MMIO_BASE);
 // Freed VA ranges for reuse (exact-size match, else bump). Without this

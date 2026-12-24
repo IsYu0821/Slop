@@ -3,7 +3,7 @@
 use crate::{errno,sync::SpinLock,vfs};
 /* Linux allows 1024 descriptors per process and a far larger system-wide
    table; the old 32/64 limits made ordinary shells fail with EMFILE. */
-pub const MAX_FDS:usize=1024;pub const MAX_OPEN:usize=512;
+pub const MAX_FDS:usize=1024;pub const MAX_OPEN:usize=2048;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ResourceStats{pub descriptors:usize,pub open_descriptions:usize,pub open_references:usize}
 #[derive(Clone,Copy)]pub enum OpenKind{Console,Inode(vfs::Inode),PipeRead(u8),PipeWrite(u8),Socket(u8),EventFd(u64,u8),Epoll,TimerFd(u64,u64),CharDevice(u64),BlockDevice(u64),Inotify,SignalFd(u64),Netlink,IoUring,PidFd(u32),Drm(u32),PtyMaster(u8),PtySlave(u8),DmaBuf(u64),SyncFile(u64)}
@@ -29,7 +29,7 @@ static mut IOURING_CLOSING:[bool;MAX_OPEN]=[false;MAX_OPEN];
 const FREE_FD:i32=-1;
 const RESERVED_FD:i32=-2;
 const CLOSE_WORDS:usize=MAX_FDS/64;
-const MAX_FD_TABLES:usize=64;
+const MAX_FD_TABLES:usize=128;
 const INVALID_FD_TABLE:u16=u16::MAX;
 #[derive(Clone,Copy)]struct FdState{used:bool,refs:u32,slots:[i32;MAX_FDS],close_exec:[u64;CLOSE_WORDS]}
 const EMPTY_FD_STATE:FdState=FdState{used:false,refs:0,slots:[FREE_FD;MAX_FDS],close_exec:[0;CLOSE_WORDS]};
@@ -53,7 +53,8 @@ impl FdTable{
   for fd in 0..3{state.slots[fd]=ids[fd]as i32;}
   Ok(table)
  }
-  pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS{return None}let tables=FD_TABLES.lock();let s=tables[self.id as usize].slots[fd];if s<0{None}else{Some(s as u32)}}
+  pub fn get(&self,fd:usize)->Option<u32>{if fd>=MAX_FDS||self.id==INVALID_FD_TABLE{return None}let tables=FD_TABLES.lock();let s=tables[self.id as usize].slots[fd];if s<0{None}else{Some(s as u32)}}
+  pub fn valid(&self)->bool{self.id!=INVALID_FD_TABLE}
   pub fn reserve(&self)->Result<usize,i64>{let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];let fd=(0..MAX_FDS).find(|&i|state.slots[i]==FREE_FD).ok_or(errno::EMFILE)?;state.slots[fd]=RESERVED_FD;Self::clear_close(state,fd);Ok(fd)}
   pub fn install_reserved(&mut self,fd:usize,id:u32)->Result<i32,i64>{if fd>=MAX_FDS{return Err(errno::EBADF)}let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];if state.slots[fd]!=RESERVED_FD{return Err(errno::EBADF)}state.slots[fd]=id as i32;Self::clear_close(state,fd);Ok(fd as i32)}
   pub fn cancel_reserved(&mut self,fd:usize){if fd>=MAX_FDS{return}let mut tables=FD_TABLES.lock();let state=&mut tables[self.id as usize];if state.slots[fd]==RESERVED_FD{state.slots[fd]=FREE_FD;Self::clear_close(state,fd);}}
@@ -418,12 +419,10 @@ pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
   },
   OpenKind::Epoll=>Err(errno::EBADF),
   OpenKind::Inotify=>crate::inotify::read(id,dst),
-   OpenKind::SignalFd(mask)=>{
-     return signalfd_read(mask,dst,id)
-   },
-  OpenKind::Netlink=>Ok(0),
-  OpenKind::IoUring=>Err(crate::errno::EBADF),
-  OpenKind::PidFd(_)=>Err(crate::errno::EBADF),
+  OpenKind::SignalFd(mask)=>signalfd_read(mask,dst,id),
+  OpenKind::Netlink=>crate::netlink::recv(id,dst,nonblock),
+  OpenKind::IoUring=>Err(errno::EBADF),
+  OpenKind::PidFd(_)=>Err(errno::EBADF),
   OpenKind::TimerFd(exp,ivl)=>{
     let mut exp=exp; let mut ivl=ivl;
     let mut now=crate::arch::x86_64::apic::ticks();
@@ -463,26 +462,6 @@ pub fn read(id:u32,dst:&mut[u8])->Result<usize,i64>{
   OpenKind::SyncFile(_)=>Err(errno::EBADF),
   OpenKind::PtyMaster(i)=>crate::pty::read_master(i,dst,nonblock),
   OpenKind::PtySlave(i)=>crate::pty::read_slave(i,dst,nonblock),
-  OpenKind::CharDevice(dev)=>crate::device::read((dev>>8)as u32,(dev&0xff)as u32,dst,nonblock),
-  OpenKind::BlockDevice(dev)=>{let got=crate::device::blk_read((dev>>8)as u32,(dev&0xff)as u32,offset,dst)?; if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset+=got as u64;} Ok(got)},
-  OpenKind::Inotify=>crate::inotify::read(id,dst),
-  OpenKind::SignalFd(mask)=>{
-    let pending=crate::task::with_current_process(|p|p.pending).unwrap_or(0);
-    let m=pending & mask;
-    if m==0{return Err(errno::EAGAIN)}
-    let sig=(m.trailing_zeros() as i32)+1;
-    let _=crate::task::with_current_process(|p|{p.pending &= !crate::signal::bit(sig);});
-    let mut buf=[0u8;128];
-    buf[0..4].copy_from_slice(&sig.to_ne_bytes());
-    let pid=crate::task::current_pid() as i32;
-    buf[12..16].copy_from_slice(&pid.to_ne_bytes());
-    if dst.len()<128{return Err(errno::EINVAL)}
-    dst[..128].copy_from_slice(&buf);
-    Ok(128)
-  },
-  OpenKind::Netlink=>Ok(0),
-  OpenKind::IoUring=>Err(errno::EBADF),
-  OpenKind::PidFd(_)=>Err(errno::EBADF),
  }
 }
 pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
@@ -519,7 +498,7 @@ pub fn write(id:u32,src:&[u8])->Result<usize,i64>{
   OpenKind::PtyMaster(i)=>crate::pty::write_master(i,src,nonblock),
   OpenKind::PtySlave(i)=>crate::pty::write_slave(i,src,nonblock),
   OpenKind::BlockDevice(dev)=>{let got=crate::device::blk_write((dev>>8)as u32,(dev&0xff)as u32,offset,src)?; if let Some(f)=OPEN.lock()[id as usize].as_mut(){f.offset+=got as u64;} Ok(got)},
-  OpenKind::Netlink=>Ok(src.len()),
+  OpenKind::Netlink=>{let _=crate::netlink::send(id,src)?;Ok(src.len())},
   OpenKind::Drm(_)=>Err(errno::EINVAL),
   OpenKind::DmaBuf(_)=>Err(errno::EBADF),
   OpenKind::SyncFile(_)=>Err(errno::EBADF),

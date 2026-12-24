@@ -154,8 +154,11 @@ fn resolve(hop:u32)->Result<[u8;6],i64>{
 }
 pub fn mac_for(ip:u32)->Result<[u8;6],i64>{
  if ip==0xFFFF_FFFF{return Ok(BROADCAST)}
- let hop=if ip&NETMASK==our_ip()&NETMASK{ip}else{gateway()};
- resolve(hop)
+ /* QEMU user-net answers ARP only for the virtual host/gateway; same-subnet
+    virtual endpoints such as the DNS stub (10.0.2.3) must be sent to the
+    gateway MAC or resolve() spins until EHOSTUNREACH. */
+ let _=ip;
+ resolve(gateway())
 }
 
 /* ---------- ICMP ---------- */
@@ -174,7 +177,7 @@ fn icmp_input(src_ip:u32,src_mac:&[u8;6],icmp:&[u8]){
 
 /* ---------- UDP ---------- */
 
-pub const MAX_UDP:usize=8;
+pub const MAX_UDP:usize=16;
 const UDPQ:usize=4;const DGRAM_MAX:usize=1472;
 struct UdpSocket{
  used:bool,laddr:u32,lport:u16,connected:bool,raddr:u32,rport:u16,
@@ -341,7 +344,7 @@ pub fn udp_peername(id:u8)->Result<(u32,u16),i64>{
 
 /* ---------- TCP (client) ---------- */
 
-pub const MAX_TCP:usize=8;
+pub const MAX_TCP:usize=32;
 const TCP_RCV_CAP:usize=8192;const TCP_SND_CAP:usize=4096;
 const SYN:u8=0x02;const ACK:u8=0x10;const FIN:u8=0x01;const RST:u8=0x04;const PSH:u8=0x08;
 #[derive(Clone,Copy,PartialEq)]enum TcpState{Closed,SynSent,Listen,SynRcvd,Established,FinWait1,FinWait2,CloseWait,LastAck,TimeWait}
@@ -979,6 +982,13 @@ fn dispatch_arp(frame:&[u8]){
 fn dispatch_ip(frame:&[u8]){
  let ip=&frame[14..];
  if ip.len()<20{return}
+ /* Ethernet frames shorter than 60 bytes are zero-padded; the IP total
+    length field bounds the real packet, so the padding must never become
+    TCP payload (a padded ACK otherwise injects six NUL bytes into the
+    stream and corrupts HTTP responses). */
+ let total=be16(ip,2)as usize;
+ if total<20||total>ip.len(){return}
+ let ip=&ip[..total];
  let ihl=((ip[0]&0x0f)as usize)*4;
  if ihl<20||ip.len()<ihl{return}
  let proto=ip[9];
@@ -986,6 +996,7 @@ fn dispatch_ip(frame:&[u8]){
  let dst=be32(ip,16);
  if dst!=our_ip()&&dst!=0xFFFF_FFFF{return}
  let payload=&ip[ihl..];
+
  match proto{
   IP_ICMP=>icmp_input(src,&[frame[6],frame[7],frame[8],frame[9],frame[10],frame[11]],payload),
   IP_UDP=>udp_input(src,payload),

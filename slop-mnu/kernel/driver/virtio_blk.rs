@@ -140,9 +140,22 @@ fn do_request_data(typ:u32,sector:u64,has_data:bool,data_len:usize)->Result<(),i
   if used==start{
    crate::slop_stats::blk_hlt();
    let flags:u64;unsafe{core::arch::asm!("pushfq","pop {}",out(reg)flags,options(nomem));}
-   unsafe{core::arch::asm!("sti","hlt",options(nomem,nostack));}
-   if flags&(1<<9)==0{unsafe{core::arch::asm!("cli",options(nomem,nostack));}}
-   used=used_idx(r,size).read_volatile();
+   if flags&(1<<9)!=0{
+    unsafe{core::arch::asm!("sti","hlt",options(nomem,nostack));}
+    used=used_idx(r,size).read_volatile();
+   }else{
+    /* The caller already disabled interrupts (an IRQ-safe lock such as the
+       task-process table is held across a page-in). Do not re-enable them
+       here: a timer interrupt would re-enter that lock and deadlock. Poll
+       the used ring instead; the device progresses independently. */
+    let mut spins=0u32;
+    while used==start&&spins<20_000_000{
+     core::hint::spin_loop();
+     spins+=1;
+     if spins&0xff==0{used=used_idx(r,size).read_volatile();}
+    }
+    used=used_idx(r,size).read_volatile();
+   }
   }
    if used!=start{break}
    attempt+=1;

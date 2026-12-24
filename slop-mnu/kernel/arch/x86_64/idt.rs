@@ -36,7 +36,7 @@ pub unsafe fn init(){unsafe{for i in 0..256{(*core::ptr::addr_of_mut!(IDT).cast:
    if let Some(sig)=crate::task::stop_requested(){crate::task::stop_current(sig);}
    /* Preemption trap (no stop pending): hand over and resume. Spurious
       #DB with no work waiting just re-selects the current task. */
-   else{crate::task::yield_if_needed();}
+   else{crate::task::yield_now();}
   }
   return;
  }

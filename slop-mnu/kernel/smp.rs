@@ -287,11 +287,12 @@ pub extern "sysv64" fn ap_main(apic_id: u32, slot: usize) -> ! {
     if slot >= MAX_CPUS {
         unsafe { crate::arch::halt() }
     }
+
     CPU_STATE[slot].store(CPU_STARTED, Ordering::Release);
     unsafe {
         crate::arch::x86_64::msr::wrmsr(
             crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
-            per_cpu_ptr(slot) as u64,
+            0,
         );
         crate::arch::x86_64::msr::wrmsr(
             crate::arch::x86_64::msr::IA32_GS_BASE,
@@ -420,7 +421,7 @@ pub fn bringup(rsdp: u64) -> u32 {
     unsafe {
         crate::arch::x86_64::msr::wrmsr(
             crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,
-            per_cpu_ptr(bsp_slot) as u64,
+            0,
         );
         crate::arch::x86_64::msr::wrmsr(
             crate::arch::x86_64::msr::IA32_GS_BASE,

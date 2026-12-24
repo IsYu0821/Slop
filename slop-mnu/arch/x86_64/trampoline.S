@@ -74,10 +74,16 @@ prot32:
     mov $0x7e00, %esp
     /* Stage marker: protected mode with our segments. */
     movl $0x22222222, 0x7328
-    /* PAE + OSFXSR on (matches the BSP); keep the rest as found. */
-    mov %cr4, %eax
-    or $(CR4_PAE|CR4_OSFXSR), %eax
-    mov %eax, %cr4
+    /* PAE + OSFXSR + FSGSBASE (when CPUID advertises it) on, matching BSP. */
+    mov %cr4, %edi
+    or $(CR4_PAE|CR4_OSFXSR), %edi
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $1, %ebx
+    jz 1f
+    or $(1<<16), %edi
+1:  mov %edi, %cr4
     /* Point at the kernel page tables. */
     mov MB_PML4, %eax
     mov %eax, %cr3

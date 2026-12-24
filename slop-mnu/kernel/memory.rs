@@ -43,7 +43,7 @@ pub fn alloc_contiguous(pages: usize)->Option<u64>{
  {
   let mut s=ALLOC.lock();
   let want=(pages as u64)*PAGE_SIZE;
-  let align=want.next_power_of_two();
+  let align=PAGE_SIZE;
   for i in 0..s.len{
    let r=s.ranges[i];
    let Some(b)=align_up(r.next,align) else { continue };

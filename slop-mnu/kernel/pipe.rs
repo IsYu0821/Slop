@@ -1,7 +1,7 @@
 //! Anonymous pipes: a fixed pool of ring buffers with blocking ends.
 //! Readers and writers count open descriptions, giving Linux EOF/EPIPE behavior.
 use crate::{sync::SpinLock,wait_queue::WaitQueue};
-pub const CAPACITY:usize=4096;const MAX_PIPES:usize=16;
+pub const CAPACITY:usize=4096;const MAX_PIPES:usize=128;
 struct Pipe{used:bool,buf:[u8;CAPACITY],head:usize,len:usize,readers:u32,writers:u32,readq:WaitQueue,writeq:WaitQueue}
 impl Pipe{
  const fn new()->Self{Self{used:false,buf:[0;CAPACITY],head:0,len:0,readers:0,writers:0,readq:WaitQueue::new(),writeq:WaitQueue::new()}}

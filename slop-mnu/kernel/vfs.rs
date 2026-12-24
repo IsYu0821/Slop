@@ -982,7 +982,10 @@ pub fn reserve_ino(ino:u64,end:u64)->Result<()>{
 
 pub const S_IFLNK:u32=0o120000;
 
-static mut PROC_BUF:[u8;8192]=[0;8192];
+const PROC_BUF_SIZE:usize=65536;
+const PROC_BUF_SLOTS:usize=256;
+static mut PROC_BUFS:[[u8;PROC_BUF_SIZE];PROC_BUF_SLOTS]=[[0;PROC_BUF_SIZE];PROC_BUF_SLOTS];
+fn proc_buf_ptr()->*mut u8{let slot=crate::task::current_slot_index().min(PROC_BUF_SLOTS-1);unsafe{(&raw mut PROC_BUFS[slot]).cast::<u8>()}}
 
 #[derive(Clone,Copy,PartialEq)]enum ProcSubject{SelfProc,Pid(u32)}
 fn parse_proc(path:&str)->Option<(ProcSubject,&str)>{
@@ -996,10 +999,10 @@ fn parse_proc(path:&str)->Option<(ProcSubject,&str)>{
  None
 }
 fn proc_with<R>(subject:ProcSubject,f:impl FnOnce(&crate::process::Process)->R)->Option<R>{
- match subject{ProcSubject::SelfProc=>crate::task::with_current_process(|p|f(p)),ProcSubject::Pid(pid)=>crate::task::with_process_pid(pid,f)}
+ match subject{ProcSubject::SelfProc=>crate::task::with_current_vm(|p|f(p)),ProcSubject::Pid(pid)=>crate::task::with_process_pid(pid,f)}
 }
 fn proc_exists(subject:ProcSubject)->bool{proc_with(subject,|_|()).is_some()}
-fn subject_pid(subject:ProcSubject)->u32{match subject{ProcSubject::SelfProc=>crate::task::current_pid(),ProcSubject::Pid(pid)=>pid}}
+fn subject_pid(subject:ProcSubject)->u32{match subject{ProcSubject::SelfProc=>crate::task::current_tgid(),ProcSubject::Pid(pid)=>pid}}
 fn proc_file_name(name:&str)->bool{matches!(name,"cmdline"|"environ"|"status"|"stat"|"statm"|"maps")}
 fn proc_sys_name(name:&str)->bool{matches!(name,"cpuinfo"|"meminfo"|"uptime"|"version"|"loadavg"|"mounts"|"slop-stats")}
 fn num_str<'a>(v:u32,buf:&'a mut[u8;12])->&'a str{let mut i=buf.len();let mut x=v;loop{i-=1;buf[i]=b'0'+(x%10)as u8;x/=10;if x==0{break}}core::str::from_utf8(&buf[i..]).unwrap_or("0")}
@@ -1069,9 +1072,9 @@ fn write_map_line(buf:&mut[u8],off:&mut usize,start:u64,end:u64,perm:&[u8;4],off
  append_hex(buf,off,start);append(buf,off,b"-");append_hex(buf,off,end);append(buf,off,b" ");append(buf,off,perm);append(buf,off,b" ");append_hex(buf,off,offset);append(buf,off,b" 00:00 ");append_num(buf,off,ino);append(buf,off,b" ");append(buf,off,path);append(buf,off,b"\n");
 }
 fn proc_fill(subject:ProcSubject,file:&str)->usize{
- unsafe{PROC_BUF=[0;8192]}
+ let pbuf=proc_buf_ptr();unsafe{core::ptr::write_bytes(pbuf,0,PROC_BUF_SIZE)}
  let mut off=0usize;
- let buf=unsafe{&mut *(&raw mut PROC_BUF)};
+ let buf=unsafe{core::slice::from_raw_parts_mut(pbuf,PROC_BUF_SIZE)};
  match file{
   "sys/vm/mmap_min_addr"=>{append(buf,&mut off,b"65536\n");}
  "driver/nvidia/params"=>{append(buf,&mut off,b"ModifyDeviceFiles: 1\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\nRestrictProfilingToAdminUsers: 0\nEnableUserNUMAManagement: 1\n");}
@@ -1447,8 +1450,8 @@ pub fn inode_is_memfd_shared(ino:u64)->bool{
    mapped keeps its backing pages alive while munmapping the last VMA after
    the fd is closed releases it. */
 #[derive(Clone,Copy)]
-struct MemfdRef{used:bool,ino:u64,refs:u32}
-const EMPTY_MEMFD_REF:MemfdRef=MemfdRef{used:false,ino:0,refs:0};
+struct MemfdRef{used:bool,ino:u64,refs:u32,seals:u32}
+const EMPTY_MEMFD_REF:MemfdRef=MemfdRef{used:false,ino:0,refs:0,seals:0};
 const MAX_MEMFD_REFS:usize=1024;
 static MEMFD_REFS:SpinLock<[MemfdRef;MAX_MEMFD_REFS]>=SpinLock::new([EMPTY_MEMFD_REF;MAX_MEMFD_REFS]);
 pub fn memfd_is_tracked(ino:u64)->bool{
@@ -1458,8 +1461,18 @@ pub fn memfd_is_tracked(ino:u64)->bool{
 pub fn memfd_ref_get(ino:u64){
  let mut t=MEMFD_REFS.lock();
  if let Some(e)=t.iter_mut().find(|e|e.used&&e.ino==ino){e.refs=e.refs.saturating_add(1);return;}
- if let Some(e)=t.iter_mut().find(|e|!e.used){*e=MemfdRef{used:true,ino,refs:1};return;}
+ if let Some(e)=t.iter_mut().find(|e|!e.used){*e=MemfdRef{used:true,ino,refs:1,seals:0};return;}
  crate::println!("memfd ref table full ino={:#x}",ino);
+}
+pub fn memfd_seals_get(ino:u64)->Option<u32>{
+ let t=MEMFD_REFS.lock();t.iter().find(|e|e.used&&e.ino==ino).map(|e|e.seals)
+}
+pub fn memfd_seals_add(ino:u64,add:u32)->Result<()>{
+ if add&!0x1f!=0{return Err(crate::errno::EINVAL)}
+ let mut t=MEMFD_REFS.lock();
+ let e=t.iter_mut().find(|e|e.used&&e.ino==ino).ok_or(crate::errno::EINVAL)?;
+ if e.seals&1!=0{return Err(crate::errno::EPERM)}
+ e.seals|=add;Ok(())
 }
 pub fn memfd_ref_put(ino:u64){
  let free={let mut t=MEMFD_REFS.lock();
@@ -1609,9 +1622,9 @@ fn is_sys_file(path:&str)->bool{
  matches!(path,"/sys/kernel/hostname"|"/sys/kernel/osrelease"|"/sys/class/net/eth0/address"|"/sys/class/net/eth0/operstate"|"/sys/block/vda/size"|"/sys/block/vda/dev"|"/sys/devices/system/cpu/online"|"/sys/devices/system/cpu/possible"|"/sys/devices/system/cpu/present"|"/sys/devices/system/cpu/offline")
 }
 fn sys_fill(path:&str)->usize{
-  unsafe{PROC_BUF=[0;8192]}
+  let pbuf=proc_buf_ptr();unsafe{core::ptr::write_bytes(pbuf,0,PROC_BUF_SIZE)}
  let mut off=0usize;
- let buf=unsafe{&mut *(&raw mut PROC_BUF)};
+ let buf=unsafe{core::slice::from_raw_parts_mut(pbuf,PROC_BUF_SIZE)};
  match path{
   "/sys/kernel/hostname"=>{append(buf,&mut off,b"slop\n");},
   "/sys/kernel/osrelease"=>{append(buf,&mut off,b"6.6.0-slop\n");},
@@ -1640,7 +1653,7 @@ fn sys_lookup(path:&str)->Result<Inode>{
   let size=sys_fill(path);
   let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); name[..b.len()].copy_from_slice(b);
   let ino=0xa100+path.len() as u64;
-    return Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0,nlink:1})
+    return Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:b.len(),indirect:0,dindirect:0,size:size as u64,capacity:PROC_BUF_SIZE as u64,data:proc_buf_ptr(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0,nlink:1})
  }
  Err(errno::ENOENT)
 }
@@ -1649,7 +1662,7 @@ fn proc_file_inode(path:&str,subject:ProcSubject,file:&str)->Result<Inode>{
  let size=proc_fill(subject,file);
  let mut name=[0u8;NAME_MAX+1]; let b=path.as_bytes(); let n=core::cmp::min(b.len(),NAME_MAX); name[..n].copy_from_slice(&b[..n]);
  let ino=0x90000 + ((path.len() as u64)&0xfff);
-   Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:8192,data:unsafe{(&raw mut PROC_BUF).cast::<u8>()},rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0,nlink:1})
+   Ok(Inode{ino,mode:S_IFREG|0o444,uid:0,gid:0,name,name_len:n,indirect:0,dindirect:0,size:size as u64,capacity:PROC_BUF_SIZE as u64,data:proc_buf_ptr(),rdev:0,pages:[0;8],npages:0,atime_ns:0,mtime_ns:0,ctime_ns:0,nlink:1})
 }
 
 fn proc_symlink(path:&str,target:&[u8])->Result<Inode>{

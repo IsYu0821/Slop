@@ -17,6 +17,7 @@ pub mod memory;
 pub mod pipe;
 pub mod socket;
 pub mod net;
+pub mod netlink;
 pub mod process;
 pub mod pty;
 pub mod signal;
@@ -51,10 +52,10 @@ pub mod dma;
 pub mod slop_stats;
 
 #[repr(align(16))]
-struct Stack([u8; 262144]);
-static mut RING0_STACK: Stack = Stack([0; 262144]);
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; 262144]);
-static mut IRQ_STACK: Stack = Stack([0; 262144]);
+struct Stack([u8; 524288]);
+static mut RING0_STACK: Stack = Stack([0; 524288]);
+static mut DOUBLE_FAULT_STACK: Stack = Stack([0; 524288]);
+static mut IRQ_STACK: Stack = Stack([0; 524288]);
 
 static mut BOOT_PAGES:u64=0;
 static mut BOOT_IRQ:Option<crate::acpi::InterruptInfo>=None;
@@ -98,7 +99,7 @@ pub unsafe extern "sysv64" fn kmain_bootinfo(info: *const boot::BootInfo) -> ! {
     let delta=arch::x86_64::phys::KIMAGE_BASE as i64 - bi.image_base as i64;
     if let Err(e)=unsafe { boot::apply_relocations(arch::x86_64::phys::KIMAGE_BASE,delta) }{println!("kernel relocation failed: {}",e);arch::halt()}
     let rva=|va:u64|va-bi.image_base;
-    let rsp=arch::x86_64::phys::KIMAGE_BASE+rva(unsafe { core::ptr::addr_of!(RING0_STACK.0) as u64 })+262144-8;
+    let rsp=arch::x86_64::phys::KIMAGE_BASE+rva(unsafe { core::ptr::addr_of!(RING0_STACK.0) as u64 })+524288-8;
     let entry=arch::x86_64::phys::KIMAGE_BASE+rva(kmain_high_continue as usize as u64);
     unsafe { arch::x86_64::paging::enter_high(rsp,entry) }
 }
@@ -113,7 +114,7 @@ extern "sysv64" fn kmain_high_continue()->!{
     if let Err(e)=module::init_kernel_alias(){println!("kernel module alias init failed: {}",e);arch::halt()}
     linux_compat::init_arch_compat();
     let features=arch::x86_64::cpu::detect();
-    let rsp0=unsafe { core::ptr::addr_of!(RING0_STACK.0) as u64 + 131072 };
+    let rsp0=unsafe { core::ptr::addr_of!(RING0_STACK.0) as u64 + 262144 };
     let ist=unsafe { core::ptr::addr_of!(DOUBLE_FAULT_STACK.0) as u64 + 131072 };
     let irq_stack=unsafe { core::ptr::addr_of!(IRQ_STACK.0) as u64 + 131072 };
     let irq_info=match unsafe { core::ptr::addr_of_mut!(BOOT_IRQ).read() }{Some(v)=>v,None=>{println!("boot hand-off data lost");arch::halt()}};

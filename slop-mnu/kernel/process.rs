@@ -278,6 +278,10 @@ let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut 
      }
      return Ok(())
     }
+    if pte_flags & crate::arch::x86_64::paging::USER != 0 && (!write || pte_flags & crate::arch::x86_64::paging::WRITABLE != 0) {
+     unsafe { crate::arch::x86_64::paging::invlpg(page as u64); }
+     return Ok(())
+    }
     return Err(())
    }
   }
@@ -338,7 +342,8 @@ let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut 
  /* COW fork: shares the private frames of the caller with a fresh CR3, then
     revokes write access on both sides so the next store faults into the COW
     path. Frames carry refcounts; teardown releases them through release_frame. */
- pub fn clone_address_space(&self)->Result<u64,i64>{
+ pub fn clone_address_space(&mut self)->Result<u64,i64>{
+  self.vm.mark_all_cow();
   let access=Identity;
   let mut all=[self.image_slot,self.stack_slot,self.mmap_slot,self.interp_slot,BRK_SLOT,crate::vdso::VDSO_SLOT,crate::vdso::VVAR_SLOT];let mut n=0usize;
   for i in 0..all.len(){let s=all[i];if !all[..n].contains(&s){all[n]=s;n+=1;}}
@@ -346,13 +351,10 @@ let root=self.root();let phys=Identity;let flags=Self::pte_flags(prot)?;let mut 
   let child=self.root().clone_bootstrap(&access,slots)?;
   for &slot in slots{if let Err(e)=share_slot(&self.root(),&access,&child,slot){for &done in slots{let _=child.destroy_private_slot(&access,done);}let _=crate::memory::free_frame(child.pml4);return Err(e)}}
   for &slot in slots{make_slot_readonly(&self.root(),&access,slot)}
-  /* MAP_SHARED pages were never meant to be copied: re-enable writes on
-     both sides so the shared frames stay shared (no COW on either side). */
   self.vm.shared_writable_ranges(|s,e|{
    writable_range(&access,&self.root(),s as u64,e as u64);
    writable_range(&access,&child,s as u64,e as u64);
   });
-  /* Stale writable TLB entries would bypass the COW fault; reload CR3. */
   unsafe{PageTableRoot{pml4:self.cr3}.activate()}
   Ok(child.pml4)
  }

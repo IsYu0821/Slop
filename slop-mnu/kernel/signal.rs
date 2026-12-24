@@ -274,7 +274,6 @@ fn build_frame(sig:i32,action:Action,frame:*mut u64)->Result<Delivery,i64>{
     of the ucontext. The kernel keeps only the sixteen SSE registers; they
     sit at offset 160 like Linux, with MXCSR set to its reset value. */
  {
-  task::save_current_fpu();
   let mut area=[0u8;256];
   task::copy_current_fpu(&mut area);
   uc.fpstate[160..160+256].copy_from_slice(&area);
@@ -292,7 +291,7 @@ fn build_frame(sig:i32,action:Action,frame:*mut u64)->Result<Delivery,i64>{
   task::with_current_process(|p|p.altstack_flags|=SS_ONSTACK as u32);
  }
  let mut mask=saved_mask|action.mask;
- if action.flags&SA_NODEFER==0{mask&=!bit(sig)}
+ if action.flags&SA_NODEFER==0{mask|=bit(sig)}
  task::with_current_process(|p|p.sigmask=mask);
  /* A handler installed with SA_RESTART restarts the interrupted syscall;
     every other handler leaves the syscall with EINTR. Restart applies only

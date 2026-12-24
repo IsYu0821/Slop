@@ -8,9 +8,11 @@
 use core::sync::atomic::{AtomicBool,AtomicI32,AtomicU32,AtomicU64,Ordering};
 use crate::process::Process;
 use crate::sync::IrqSpinLock;
-const MAX_TASKS:usize=32;
+const MAX_TASKS:usize=512;
 pub const MAX_TASKS_PUB:usize=MAX_TASKS;
-const STACK_SIZE:usize=262144;
+/* Firefox's fork/exec and dynamic-loader paths exceed 512 KiB of kernel
+   stack once the VMA ledger grows, so keep a 1 MiB stack. */
+const STACK_SIZE:usize=1048576;
 /// A task with this pin runs on any CPU; otherwise only on that MADT slot.
 pub const PIN_ANY:u32=u32::MAX;
 const NO_OWNER:u32=u32::MAX;
@@ -22,10 +24,10 @@ const NCPU:usize=crate::smp::MAX_CPUS;
 const AP_IDLE_STACK_SIZE:usize=32768;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub struct ResourceStats{pub active:usize,pub zombies:usize,pub runnable:usize,pub sleeping:usize,pub unused:usize}
-#[repr(align(16))]struct Stack([u8;STACK_SIZE]);
+const STACK_PAGES:usize=STACK_SIZE/4096;
 #[derive(Clone,Copy,PartialEq)]pub enum State{Unused,Running,Runnable,Sleeping,Stopped,Zombie}
-#[derive(Clone,Copy)]pub struct Task{pub fpu:u64,pub pid:u32,pub tgid:u32,pub ppid:u32,pub pgid:u32,pub sid:u32,pub state:State,pub rsp:u64,pub kernel_stack_top:u64,pub cr3:u64,pub fs_base:u64,pub wake_tick:u64,pub wake_pending:bool,pub exit_code:i32,pub term_signal:u8,pub stop_sig:u8,pub cont_pending:bool,pub stop_epoch:u64,pub cont_epoch:u64,pub is_thread:bool,pub user_rsp:u64,pub sc_frame:u64,pub sc_exec_rip:u64,pub sc_sigret:u64,pub sc_exec_pending:bool,pub sc_sigret_valid:bool,pub sc_fpu_parked:bool,pub pinned:u32}
-const EMPTY:Task=Task{fpu:0,pid:0,tgid:0,ppid:0,pgid:0,sid:0,state:State::Unused,rsp:0,kernel_stack_top:0,cr3:0,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY};
+#[derive(Clone,Copy)]pub struct Task{pub fpu:u64,pub pid:u32,pub tgid:u32,pub ppid:u32,pub pgid:u32,pub sid:u32,pub state:State,pub rsp:u64,pub kernel_stack_top:u64,pub cr3:u64,pub fs_base:u64,pub gs_base:u64,pub wake_tick:u64,pub wake_pending:bool,pub exit_code:i32,pub term_signal:u8,pub stop_sig:u8,pub cont_pending:bool,pub stop_epoch:u64,pub cont_epoch:u64,pub is_thread:bool,pub user_rsp:u64,pub sc_frame:u64,pub sc_exec_rip:u64,pub sc_sigret:u64,pub sc_exec_pending:bool,pub sc_sigret_valid:bool,pub sc_fpu_parked:bool,pub pinned:u32}
+const EMPTY:Task=Task{fpu:0,pid:0,tgid:0,ppid:0,pgid:0,sid:0,state:State::Unused,rsp:0,kernel_stack_top:0,cr3:0,fs_base:0,gs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY};
 /* The FPU area of the running task, published for the syscall entry path so
    user SSE registers survive kernel execution. Updated on every switch. */
 #[unsafe(no_mangle)]pub static mut CURRENT_FPU:u64=0;
@@ -34,8 +36,20 @@ static SCHED:IrqSpinLock<Scheduler>=IrqSpinLock::new(Scheduler{tasks:[EMPTY;MAX_
 static NEXT_NS:AtomicU64=AtomicU64::new(2);
 static mut UTS_NAMESPACES:[[u8;65];16]=[[0;65];16];
 fn uts_init(){unsafe{UTS_NAMESPACES[1][..4].copy_from_slice(b"slop");}}
-/* One Process per user task slot; kernel-only tasks leave their entry empty. */
-static PROCS:IrqSpinLock<[Option<Process>;MAX_TASKS]>=IrqSpinLock::new([const{None};MAX_TASKS]);
+/* One Process per user task slot; kernel-only tasks leave their entry empty.
+   The process objects live on the kernel heap (one stable buffer per slot,
+   allocated lazily and reused) so the task table stays small in the kernel
+   image instead of embedding MAX_TASKS copies of the VMA ledger. */
+struct ProcSlot{ptr:usize,live:bool}
+impl ProcSlot{
+ const fn new()->Self{Self{ptr:0,live:false}}
+ fn as_ref(&self)->Option<&Process>{if self.live&&self.ptr!=0{Some(unsafe{&*(self.ptr as *const Process)})}else{None}}
+ fn as_mut(&mut self)->Option<&mut Process>{if self.live&&self.ptr!=0{Some(unsafe{&mut *(self.ptr as *mut Process)})}else{None}}
+ fn is_some(&self)->bool{self.live}
+ fn put(&mut self,p:Process){if self.ptr!=0{unsafe{core::ptr::write(self.ptr as *mut Process,p)};self.live=true;}else{crate::println!("process slot buffer missing");}}
+ fn take(&mut self)->Option<Process>{if !self.live||self.ptr==0{return None}self.live=false;Some(unsafe{core::ptr::read(self.ptr as *const Process)})}
+}
+static PROCS:IrqSpinLock<[ProcSlot;MAX_TASKS]>=IrqSpinLock::new([const{ProcSlot::new()};MAX_TASKS]);
 /* vfork/clone(CLONE_VFORK) parent-suspension table: (child pid, parent pid).
    Entries are installed before the child is published so a fast child can
    never finish before its parent is registered. */
@@ -62,7 +76,33 @@ pub fn vfork_wait(child:u32){
   block_current();
  }
 }
-static mut STACKS:[Stack;MAX_TASKS]=[const{Stack([0;STACK_SIZE])};MAX_TASKS];
+/* Kernel stacks are allocated lazily as a contiguous run of physical pages
+   mapped through the direct map, keeping their size out of the boot image
+   so the kernel can boot under 512 MiB while still supporting many tasks.
+   The per-slot allocation is reused when a task slot is recycled. */
+static STACK_TOP:[AtomicU64;MAX_TASKS]=[const{AtomicU64::new(0)};MAX_TASKS];
+fn stack_top(slot:usize)->u64{STACK_TOP[slot].load(Ordering::Acquire)}
+fn ensure_stack(slot:usize)->Result<(),i64>{
+ if stack_top(slot)!=0{return Ok(())}
+ /* Two unused guard pages sit below the stack to catch underflow before it
+    reaches the previous slot's process buffer. */
+ let pa=match crate::memory::alloc_contiguous(STACK_PAGES+2){Some(p)=>p,None=>return Err(crate::errno::ENOMEM)};
+ let base=crate::arch::x86_64::phys::phys_to_virt(pa)+2*4096;
+ unsafe{core::ptr::write_bytes(base as *mut u8,0,STACK_SIZE);}
+ STACK_TOP[slot].store(base+STACK_SIZE as u64,Ordering::Release);
+ Ok(())
+}
+fn ensure_process_buffer(slot:usize)->Result<(),i64>{
+ if PROCS.lock()[slot].ptr!=0{return Ok(())}
+ let align=core::mem::align_of::<Process>();
+ let size=core::mem::size_of::<Process>();
+ let raw=crate::kheap::kzalloc(size+align);
+ if raw.is_null(){return Err(crate::errno::ENOMEM)}
+ let ptr=((raw as usize)+(align-1))&!(align-1);
+ PROCS.lock()[slot].ptr=ptr;
+ Ok(())
+}
+fn prepare_slot(slot:usize)->Result<(),i64>{ensure_stack(slot)?;ensure_process_buffer(slot)?;Ok(())}
 static NEED_RESCHED:[AtomicBool;NCPU]=[const{AtomicBool::new(false)};NCPU];
 /* Direct-handoff hint: slot of a just-woken task to prefer on the next
    schedule, so a woken waiter runs before the waker re-locks. Best-effort:
@@ -136,6 +176,8 @@ fn fpu_area(slot:usize)->u64{unsafe{core::ptr::addr_of!(FPU_AREAS[slot])as u64}}
 fn idle_fpu(slot:usize)->u64{unsafe{core::ptr::addr_of!(IDLE_FPU[slot])as u64}}
 unsafe extern "sysv64"{fn fpu_save_regs(area:*mut u8);fn fpu_restore_regs(area:*const u8);}
 fn fpu_save(addr:u64){let _=addr;}
+unsafe fn clear_slot_fpu(slot:usize){unsafe{core::ptr::write_bytes(fpu_area(slot)as*mut u8,0,FPU_AREA);}}
+unsafe fn copy_current_fpu_to_slot(slot:usize){let area=current_fpu_area();if area!=0{unsafe{core::ptr::copy_nonoverlapping(area as*const u8,fpu_area(slot)as*mut u8,FPU_AREA);}}}
 unsafe fn task_restore_fpu(area:u64){unsafe{fpu_restore_regs(area as *const u8)}}
 /* Running CPU as a MADT slot index. Uses the APIC-ID scan (same source as
    smp::current_cpu); GS already pins the per-CPU block, but the slot
@@ -154,7 +196,7 @@ pub fn init(bootstrap_stack_top:u64){
  let mut s=SCHED.lock();
  let cr3=crate::arch::x86_64::paging::PageTableRoot::current().pml4;
  KERNEL_CR3.store(cr3,Ordering::Relaxed);
- s.tasks[0]=Task{fpu:fpu_area(0),pid:1,tgid:1,ppid:0,pgid:1,sid:1,state:State::Running,rsp:0,kernel_stack_top:bootstrap_stack_top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:bsp as u32};
+ s.tasks[0]=Task{fpu:fpu_area(0),pid:1,tgid:1,ppid:0,pgid:1,sid:1,state:State::Running,rsp:0,kernel_stack_top:bootstrap_stack_top,cr3,fs_base:0,gs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:bsp as u32};
  s.cpu_current[bsp]=0;
  TASK_OWNER[0].store(bsp as u32,Ordering::Release);
  CPU_CUR[bsp].store(0,Ordering::Release);
@@ -310,6 +352,7 @@ pub fn set_uts_hostname(ns:u64,name:&[u8]){let idx=(ns as usize)%16;unsafe{UTS_N
 pub fn alloc_uts_ns(src:u64)->u64{let id=alloc_ns();let idx=(id as usize)%16;let srcidx=(src as usize)%16;unsafe{UTS_NAMESPACES[idx]=UTS_NAMESPACES[srcidx];}id}
 pub fn sched_pids()->[u32;MAX_TASKS]{let s=SCHED.lock();let mut p=[0;MAX_TASKS];for i in 0..MAX_TASKS{p[i]=s.tasks[i].pid};p}
 pub fn current_kernel_stack_top()->u64{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return idle_top(cpu())}s.tasks[m].kernel_stack_top}
+pub fn current_slot_index()->usize{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{0}else{m}}
 pub fn resource_stats()->ResourceStats{
  let s=SCHED.lock();let mut stats=ResourceStats::default();
   for task in &s.tasks{match task.state{State::Unused=>stats.unused+=1,State::Zombie=>stats.zombies+=1,State::Runnable=>{stats.active+=1;stats.runnable+=1},State::Sleeping=>{stats.active+=1;stats.sleeping+=1},State::Stopped=>{stats.active+=1},State::Running=>stats.active+=1}}
@@ -395,13 +438,14 @@ pub fn process_cpu_ns_sum(tgid:u32)->u64{
    fault its CPU page in from a GPU-fault kernel thread. */
 pub fn hmm_find_vma_area(addr:u64)->Option<crate::vm::Area>{
  let procs=PROCS.lock();
- for p in procs.iter().flatten(){if let Some(a)=p.vm.find_vma_ceil(addr as usize){return Some(a)}}
+ for slot in 0..MAX_TASKS{let Some(p)=procs[slot].as_ref() else{continue};if let Some(a)=p.vm.find_vma_ceil(addr as usize){return Some(a)}}
  None
 }
 pub fn hmm_touch_page(addr:u64,write:bool)->Option<(u64,u64)>{
  let identity=crate::arch::x86_64::phys::Identity;
  let mut procs=PROCS.lock();
- for p in procs.iter_mut().flatten(){
+ for slot in 0..MAX_TASKS{
+  let Some(p)=procs[slot].as_mut() else{continue};
   if p.vm.find_vma(addr as usize).is_none(){continue}
   if !p.mapped_for_test(addr,write){if p.handle_page_fault(addr,write).is_err(){return None}}
   let root=p.root();
@@ -413,7 +457,8 @@ pub fn hmm_find_vma_ptr(mm:u64,addr:u64)->u64{unsafe{crate::nvidia_compat::find_
 pub fn hmm_unmap_user_page(addr:u64,write:bool)->Option<u64>{
  let identity=crate::arch::x86_64::phys::Identity;
  let mut procs=PROCS.lock();
- for p in procs.iter_mut().flatten(){
+ for slot in 0..MAX_TASKS{
+  let Some(p)=procs[slot].as_mut() else{continue};
   if p.vm.find_vma(addr as usize).is_none(){continue}
   if !p.mapped_for_test(addr,write){if p.handle_page_fault(addr,write).is_err(){return None}}
   let root=p.root();
@@ -428,7 +473,8 @@ pub fn hmm_install_user_page(addr:u64,pa:u64,write:bool)->bool{
  let identity=crate::arch::x86_64::phys::Identity;
  let root_pa=pa&crate::arch::x86_64::paging::ADDR;
  let mut procs=PROCS.lock();
- for p in procs.iter_mut().flatten(){
+ for slot in 0..MAX_TASKS{
+  let Some(p)=procs[slot].as_mut() else{continue};
   let Some(area)=p.vm.find_vma(addr as usize) else{continue};
   let root=p.root();
   let _=root.unmap_page(&identity,addr);
@@ -459,7 +505,7 @@ fn try_take_slot(s:&Scheduler)->Option<usize>{
    A dead thread's slot is reclaimed first (reaped with the lock released).
    Returns (slot, pid). The slot stays Sleeping+owned until publish_spawn. */
 fn reserve_slot(c:usize)->Result<(usize,u32),i64>{
- if let Some(slot)={let mut s=SCHED.lock();
+ let (slot,pid)=if let Some(pair)={let mut s=SCHED.lock();
   if let Some(i)=try_take_slot(&s){
    let pid=alloc_pid(&mut s);
    /* Sleeping+owned+cleared: invisible to claimers (need Runnable), slot
@@ -469,13 +515,20 @@ fn reserve_slot(c:usize)->Result<(usize,u32),i64>{
    s.tasks[i]=EMPTY;s.tasks[i].state=State::Sleeping;s.tasks[i].wake_tick=u64::MAX;TASK_OWNER[i].store(c as u32,Ordering::Release);
    Some((i,pid))
   }else{None}
- }{return Ok(slot)}
- let victim=reap_thread_slot(c)?;
- let mut s=SCHED.lock();
- /* The victim was reserved by reap_thread_slot; claim the reservation. */
- if TASK_OWNER[victim].load(Ordering::Acquire)!=c as u32{return Err(crate::errno::EAGAIN)}
- let pid=alloc_pid(&mut s);
- Ok((victim,pid))
+ }{pair}else{
+  let victim=reap_thread_slot(c)?;
+  let mut s=SCHED.lock();
+  /* The victim was reserved by reap_thread_slot; claim the reservation. */
+  if TASK_OWNER[victim].load(Ordering::Acquire)!=c as u32{return Err(crate::errno::EAGAIN)}
+  let pid=alloc_pid(&mut s);
+  (victim,pid)
+ };
+ if prepare_slot(slot).is_err(){
+  let mut s=SCHED.lock();
+  s.tasks[slot]=EMPTY;TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);
+  return Err(crate::errno::ENOMEM);
+ }
+ Ok((slot,pid))
 }
 /* Reclaims one dead thread slot for reuse (threads are joined in userspace;
    the kernel never waits for them). The victim is reserved under the
@@ -516,35 +569,33 @@ fn publish_spawn(slot:usize,task:Task,child_set_tid:u64){
  let mut s=SCHED.lock();
  debug_assert!(s.tasks[slot].state==State::Sleeping&&s.tasks[slot].pid==0);
  s.tasks[slot]=task;
- /* Fresh SSE file: no stale values from a previous occupant (fork
-    inheritance of live XMM is a separate follow-up; executables set
-    their own state). */
- unsafe{core::ptr::write_bytes(task.fpu as *mut u8,0,256)};
  RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);
 }
 fn alloc_pid(s:&mut Scheduler)->u32{let pid=s.next_pid;s.next_pid=s.next_pid.wrapping_add(1).max(2);pid}
-fn build_kernel_stack(slot:usize,entry:u64)->u64{let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let mut sp=(top&!15)-8;unsafe{sp-=8;*(sp as*mut u64)=entry;for _ in 0..6{sp-=8;*(sp as*mut u64)=0;}sp-=8;*(sp as*mut u64)=0x202;}sp}
+fn build_kernel_stack(slot:usize,entry:u64)->u64{let top=stack_top(slot);let mut sp=(top&!15)-8;unsafe{sp-=8;*(sp as*mut u64)=entry;for _ in 0..6{sp-=8;*(sp as*mut u64)=0;}sp-=8;*(sp as*mut u64)=0x202;}sp}
+static NEXT_USER_PIN:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(0);
+fn user_pin(pid:u32)->u32{let n=crate::smp::online_count();if n<=1{return 0}if pid==4{return n-1}NEXT_USER_PIN.fetch_add(1,core::sync::atomic::Ordering::Relaxed)%(n-1)}
 pub fn spawn_kernel(entry:fn())->Result<u32,i64>{
  let c=cpu();
  let (ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid)}};
  let (slot,pid)=reserve_slot(c)?;
- let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
+ let top=stack_top(slot);let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);unsafe{clear_slot_fpu(slot);}
  KERNEL_ENTRIES.lock()[slot]=Some(entry);
  KERNEL_ARG_ENTRIES.lock()[slot]=None;
  let cr3=KERNEL_CR3.load(Ordering::Relaxed);
-  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,gs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }
 pub fn spawn_kernel_arg(entry:unsafe extern "sysv64" fn(u64)->i32,arg:u64)->Result<u32,i64>{
  let c=cpu();
  let (ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid)}};
  let (slot,pid)=reserve_slot(c)?;
- let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
+ let top=stack_top(slot);let sp=build_kernel_stack(slot,kernel_thread_trampoline as *const () as u64);unsafe{clear_slot_fpu(slot);}
  KERNEL_ARG_ENTRIES.lock()[slot]=Some(entry);
  KERNEL_ARGS[slot].store(arg,Ordering::Relaxed);
  KERNEL_ENTRIES.lock()[slot]=None;
  let cr3=KERNEL_CR3.load(Ordering::Relaxed);
- publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
+ publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:0,gs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:crate::smp::bsp_slot() as u32},0);
  poke_idle(c);Ok(pid)
 }
 static KERNEL_ENTRIES:IrqSpinLock<[Option<fn()>;MAX_TASKS]>=IrqSpinLock::new([None;MAX_TASKS]);
@@ -558,24 +609,25 @@ pub fn spawn_user(loaded:crate::exec_runtime::Loaded)->Result<u32,i64>{
  if loaded.stack_top>loaded.stack_base{let mut fl=crate::vm::VmFlags::USER;fl.0|=crate::vm::VmFlags::READ.0;fl.0|=crate::vm::VmFlags::WRITE.0;let _=proc.vm.insert(loaded.stack_base as usize,(loaded.stack_top-loaded.stack_base) as usize,fl,crate::vm::VmKind::Stack,false);}
  let (ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0)}else{(s.tasks[me].pid,s.tasks[me].pgid,s.tasks[me].sid)}};
  let (slot,pid)=reserve_slot(c)?;
- let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,user_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
- PROCS.lock()[slot]=Some(proc);USER_STARTS.lock()[slot]=Some(loaded);
-  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:loaded.cr3,fs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},0);
+ let top=stack_top(slot);let sp=build_kernel_stack(slot,user_thread_trampoline as *const () as u64);unsafe{clear_slot_fpu(slot);}
+ PROCS.lock()[slot].put(proc);USER_STARTS.lock()[slot]=Some(loaded);
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:loaded.cr3,fs_base:0,gs_base:0,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:user_pin(pid)},0);
  poke_idle(c);Ok(pid)
 }
 pub fn spawn_fork(mut child:Process,frame:crate::arch::x86_64::syscall::UserFrame,child_set_tid:u64,vfork_parent:u32)->Result<u32,i64>{
  let c=cpu();
  let child_cr3=child.cr3;
  let (ppid,pgid,sid,fs_base)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(0,0,0,0)}else{(s.tasks[me].tgid,s.tasks[me].pgid,s.tasks[me].sid,s.tasks[me].fs_base)}};
+ let child_gs=read_kernel_gs_base();
  let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{child.abandon();return Err(e)}};
- let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
-  FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
+ let top=stack_top(slot);let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);unsafe{copy_current_fpu_to_slot(slot);}
+  FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot].put(child);
   if vfork_parent!=0{register_vfork_wait(pid,vfork_parent);}
-  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:child_cr3,fs_base,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:PIN_ANY},child_set_tid);
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid:pid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3:child_cr3,fs_base,gs_base:child_gs,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:false,user_rsp:0,pinned:user_pin(pid)},child_set_tid);
  poke_idle(c);Ok(pid)
 }
 pub fn fork_process(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64)->Result<u32,i64>{fork_process_with_tids(frame,flags,0,0)}
-pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_process(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_process(|p|p.fork_child(child_cr3,false)){Some(Ok(v))=>v,Some(Err(e))=>{let _=crate::memory::free_frame(child_cr3);return Err(e)},None=>{let _=crate::memory::free_frame(child_cr3);return Err(crate::errno::ESRCH)}};if let Err(e)=child.vm.dup_linux_vmas(){child.abandon();return Err(e)}child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}let vfork_parent=if flags&0x4000!=0{current_pid()}else{0};spawn_fork(child,frame,child_set_tid,vfork_parent)}
+pub fn fork_process_with_tids(frame:crate::arch::x86_64::syscall::UserFrame,flags:u64,child_set_tid:u64,child_clear_tid:u64)->Result<u32,i64>{let child_cr3=match with_current_vm(|p|p.clone_address_space()){Some(Ok(v))=>v,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};let mut child=match with_current_vm(|p|p.fork_child(child_cr3,false)){Some(Ok(v))=>v,Some(Err(e))=>{let _=crate::memory::free_frame(child_cr3);return Err(e)},None=>{let _=crate::memory::free_frame(child_cr3);return Err(crate::errno::ESRCH)}};if let Err(e)=child.vm.dup_linux_vmas(){child.abandon();return Err(e)}child.set_clear_child_tid(child_clear_tid);if let Err(e)=apply_ns_flags(&mut child,flags){child.abandon();return Err(e)}let vfork_parent=if flags&0x4000!=0{current_pid()}else{0};spawn_fork(child,frame,child_set_tid,vfork_parent)}
 extern "sysv64" fn user_thread_trampoline()->!{
  let c=cpu();
  let slot=SCHED.lock().cpu_current[c];let loaded=USER_STARTS.lock()[slot].take().unwrap();
@@ -587,7 +639,7 @@ extern "sysv64" fn user_thread_trampoline()->!{
    table, runs on the caller-provided stack with the given TLS base. */
 pub fn spawn_thread(frame:crate::arch::x86_64::syscall::UserFrame,child_stack:u64,tls:u64,ctid:u64,ptid:u64,ns_flags:u64)->Result<u32,i64>{
   const CLONE_PARENT_SETTID:u64=0x100000;const CLONE_CHILD_CLEARTID:u64=0x200000;const CLONE_CHILD_SETTID:u64=0x1000000;
-  let mut child=match with_current_process(|p|p.fork_child(p.cr3,true)){
+  let mut child=match with_current_vm(|p|p.fork_child(p.cr3,true)){
    Some(Ok(child))=>child,Some(Err(e))=>return Err(e),None=>return Err(crate::errno::ESRCH)};
    child.pending=0;child.sigframe=0;child.clear_child_tid=if ns_flags&CLONE_CHILD_CLEARTID!=0{ctid}else{0};
   let cr3=child.cr3;
@@ -595,10 +647,11 @@ pub fn spawn_thread(frame:crate::arch::x86_64::syscall::UserFrame,child_stack:u6
   let mut frame=frame;frame.rsp=child_stack;
  let c=cpu();
  let (slot,pid)=match reserve_slot(c){Ok(v)=>v,Err(e)=>{drop(child);return Err(e)}};
- let (tgid,ppid,pgid,sid)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(pid,0,0,0)}else{let m=&s.tasks[me];(m.tgid,m.tgid,m.pgid,m.sid)}};
- let top=unsafe{core::ptr::addr_of!(STACKS[slot].0)as u64+STACK_SIZE as u64};let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);fpu_save(fpu_area(slot));
- FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot]=Some(child);
-  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:tls,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:true,user_rsp:child_stack,pinned:PIN_ANY},0);
+ let (tgid,ppid,pgid,sid,pin)={let s=SCHED.lock();let me=s.cpu_current[c];if me==IDLE_USIZE{(pid,0,0,0,crate::smp::bsp_slot()as u32)}else{let m=&s.tasks[me];(m.tgid,m.tgid,m.pgid,m.sid,m.pinned)}};
+ let top=stack_top(slot);let sp=build_kernel_stack(slot,fork_thread_trampoline as *const () as u64);unsafe{copy_current_fpu_to_slot(slot);}
+ let child_gs=read_kernel_gs_base();
+ FORK_RESUMES.lock()[slot]=Some(frame);PROCS.lock()[slot].put(child);
+  publish_spawn(slot,Task{fpu:fpu_area(slot),pid,tgid,ppid,pgid,sid,state:State::Runnable,rsp:sp,kernel_stack_top:top,cr3,fs_base:tls,gs_base:child_gs,wake_tick:0,wake_pending:false,exit_code:0,term_signal:0,stop_sig:0,cont_pending:false,stop_epoch:0,cont_epoch:0,sc_frame:0,sc_exec_rip:0,sc_sigret:0,sc_exec_pending:false,sc_sigret_valid:false,sc_fpu_parked:false,is_thread:true,user_rsp:child_stack,pinned:pin},0);
  poke_idle(c);
  /* CLONE_PARENT_SETTID: store the child TID in the parent's memory (same
     address space here); CLONE_CHILD_SETTID: store it in the child's copy. */
@@ -722,8 +775,12 @@ fn defer_current_syscall_yield(defer:bool){let s=SCHED.lock();let current=s.cpu_
    stack (syscall return, #DB trap): hand the CPU over when another task
    can use it. Never call with locks held or from IST interrupt context. */
 pub fn yield_if_needed(){
- let need=take_need_resched();let runq=runqueue_nonempty();
- if need||runq{crate::slop_stats::yield_reason(need,runq);yield_now();}
+ /* At syscall return only honor explicit reschedule requests; scanning the
+    run queue here thrashes heavily for multithreaded processes. Timer
+    preemption goes through the #DB stop trap, which yields unconditionally
+    when it has already decided another task should run. */
+ let need=take_need_resched();
+ if need{crate::slop_stats::yield_reason(need,false);yield_now();}
 }
 pub fn note_ipi_recv(){let c=cpu();CPU_IPI_RECV[c].fetch_add(1,Ordering::Relaxed);}
 pub fn note_syscall(nr:u64)->bool{let c=cpu();note_progress(c,nr);if c<NCPU{let n=nr as usize;if n<SYSCALL_NR_COUNT{let old=CPU_SYSCALL_NR[c][n].fetch_add(1,Ordering::Relaxed);return old&63==0}else{CPU_SYSCALL_OVERFLOW[c].fetch_add(1,Ordering::Relaxed);}}false}
@@ -1354,7 +1411,7 @@ fn robust_exit(){
 }
 fn clear_child_tid_current(){
  let ctid=with_current_process(|p|{let v=p.clear_child_tid;p.clear_child_tid=0;v}).unwrap_or(0);
- if ctid!=0{let zero=0u64;let _=crate::usercopy::copy_to_user(ctid as usize,&zero.to_ne_bytes());let _=crate::futex::wake(ctid,1,crate::futex::FUTEX_BITSET_MATCH_ANY);}
+ if ctid!=0{let zero=0u32;let _=crate::usercopy::copy_to_user(ctid as usize,&zero.to_ne_bytes());let _=crate::futex::wake(ctid,1,crate::futex::FUTEX_BITSET_MATCH_ANY);}
 }
 pub fn exit(code:i32)->!{
  let is_thread={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{crate::arch::halt()}s.tasks[m].is_thread};
@@ -1373,8 +1430,8 @@ pub fn exit_signal(sig:i32)->!{clear_child_tid_current();robust_exit();crate::pr
 pub fn stack_guard(){
  let r:u64;unsafe{core::arch::asm!("mov {}, rsp",out(reg)r,options(nostack,preserves_flags));}
  let top=current_kernel_stack_top();
- let base=unsafe{core::ptr::addr_of!(STACKS)as u64};
- if top>=base&&top<=base+(MAX_TASKS*(STACK_SIZE+64))as u64&&r+1024<top.saturating_sub(STACK_SIZE as u64){
+ let slot=current_slot_index();
+ if stack_top(slot)!=0&&top!=0&&r+1024<top.saturating_sub(STACK_SIZE as u64){
   crate::println!("fatal: kernel stack overflow pid={} rsp={:#x} top={:#x}",current_pid(),r,top);
   crate::arch::halt();
  }
@@ -1450,6 +1507,7 @@ fn schedule(blocked:bool){
      switch the same way: park them too, or a task switched back in would
      observe whatever the intervening task left behind. */
   if s.tasks[old].state!=State::Unused{unsafe{
+   s.tasks[old].gs_base=crate::task::read_kernel_gs_base();
    s.tasks[old].user_rsp=crate::arch::x86_64::syscall::read_user_rsp();
    s.tasks[old].sc_frame=crate::arch::x86_64::syscall::read_syscall_frame();
    s.tasks[old].sc_exec_rip=crate::arch::x86_64::syscall::read_exec_rip();
@@ -1557,6 +1615,9 @@ fn schedule(blocked:bool){
 
 pub fn set_current_fs_base(value:u64){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current==IDLE_USIZE{return}s.tasks[current].fs_base=value;drop(s);unsafe{crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE,value)}}
 pub fn fs_base()->u64{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return 0}s.tasks[m].fs_base}
+pub fn read_kernel_gs_base()->u64{unsafe{crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE)}}
+pub fn set_current_gs_base(value:u64){let mut s=SCHED.lock();let current=s.cpu_current[cpu()];if current!=IDLE_USIZE{s.tasks[current].gs_base=value;}drop(s);unsafe{crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,value)}}
+pub fn gs_base()->u64{let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return 0}s.tasks[m].gs_base}
 pub fn bind_current_address_space(cr3:u64,kernel_stack_top:u64){let c=cpu();let mut s=SCHED.lock();let current=s.cpu_current[c];if current==IDLE_USIZE{return}s.tasks[current].cr3=cr3;s.tasks[current].kernel_stack_top=kernel_stack_top;drop(s);unsafe{set_rsp0_cpu(c,kernel_stack_top);crate::arch::x86_64::syscall::set_kernel_stack(kernel_stack_top)}}
 /* TSS RSP0 is per-CPU (BSP uses BOOT_TSS, APs their CPU_TSS slot). A task
    switch must update the switching CPU's own TSS, never another CPU's. */
@@ -1568,7 +1629,7 @@ unsafe fn set_rsp0_cpu(cpu:usize,v:u64){unsafe{if cpu==crate::smp::bsp_slot(){cr
     Skipping the reload on address match leaves stale TLB entries behind,
     faulting user text that the page tables map correctly. No PCID here. */
  crate::arch::x86_64::paging::PageTableRoot{pml4:task.cr3}.activate();
- crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE,task.fs_base);set_rsp0_cpu(cpu,task.kernel_stack_top);crate::arch::x86_64::syscall::set_kernel_stack(task.kernel_stack_top);}}
+ crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE,task.fs_base);crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,task.gs_base);set_rsp0_cpu(cpu,task.kernel_stack_top);crate::arch::x86_64::syscall::set_kernel_stack(task.kernel_stack_top);}}
 /* Idle-arch state: a known-good kernel CR3, no user TLS, and the per-CPU
    idle stack for the TSS and the syscall entry path. */
 unsafe fn apply_idle_state(cpu:usize){
@@ -1579,6 +1640,7 @@ unsafe fn apply_idle_state(cpu:usize){
    crate::arch::x86_64::paging::PageTableRoot{pml4:kcr3}.activate();
   }
   crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_FS_BASE,0);
+  crate::arch::x86_64::msr::wrmsr(crate::arch::x86_64::msr::IA32_KERNEL_GS_BASE,0);
   let top=idle_top(cpu);
   set_rsp0_cpu(cpu,top);
   crate::arch::x86_64::syscall::set_kernel_stack(top);
@@ -1637,23 +1699,15 @@ pub fn diag_ap_progress(){
 }
 /* DIAG-MS93: check whether an rsp belongs to a known kernel stack region. */
 pub fn diag_stacks(rsp:u64){
- unsafe{
-  let s0=core::ptr::addr_of!(STACKS[0].0) as u64;
-  let sN=core::ptr::addr_of!(STACKS[MAX_TASKS-1].0) as u64 + STACK_SIZE as u64;
-  let i0=core::ptr::addr_of!(AP_IDLE_STACKS[0]) as u64;
-  let iN=core::ptr::addr_of!(AP_IDLE_STACKS[NCPU-1]) as u64 + AP_IDLE_STACK_SIZE as u64;
-  let in_task=rsp>=s0&&rsp<sN;
-  let in_idle=rsp>=i0&&rsp<iN;
-  crate::println!("diag stacks rsp={:#x} task=[{:#x},{:#x})={} idle=[{:#x},{:#x})={}",
-   rsp,s0,sN,in_task as u8,i0,iN,in_idle as u8);
-  /* Task 0 runs on the bootstrap stack (RING0_STACK), not STACKS[]. */
-  if let Some(s)=SCHED.try_lock(){
-   let t0top=s.tasks[0].kernel_stack_top;
-   let t0rsp=s.tasks[0].rsp;
-   crate::println!("diag t0top={:#x} t0rsp={:#x} in128k={}",t0top,t0rsp,(rsp<=t0top&&rsp+131072>=t0top) as u8);
-  }else{
-   crate::println!("diag sched locked");
-  }
+ let top=current_kernel_stack_top();
+ let in_task=top!=0&&rsp<=top&&rsp.saturating_add(STACK_SIZE as u64)>=top;
+ crate::println!("diag stacks rsp={:#x} top={:#x} in_stack={}",rsp,top,in_task as u8);
+ if let Some(s)=SCHED.try_lock(){
+  let t0top=s.tasks[0].kernel_stack_top;
+  let t0rsp=s.tasks[0].rsp;
+  crate::println!("diag t0top={:#x} t0rsp={:#x}",t0top,t0rsp);
+ }else{
+  crate::println!("diag sched locked");
  }
 }
 /* DIAG-MS93: task table snapshot for crash diagnostics. Uses try_lock so a

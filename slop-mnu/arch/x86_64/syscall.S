@@ -4,10 +4,10 @@
 .type syscall_entry,@function
 #endif
 syscall_entry:
+    swapgs
     /* SYSCALL leaves user RIP in RCX and RFLAGS in R11; it does not switch RSP.
-       GS_BASE is pinned to the per-CPU block by boot (userspace never owns
-       GS here: no ARCH_SET_GS), so no swapgs is needed and %gs always
-       addresses the running CPU's state, in any ring. */
+       Userspace may own GS_BASE (RLBox wasm2c Segue uses it for linear-memory
+       addressing), so swap to the kernel GS base on entry and back on exit. */
     mov %rsp, %gs:16
     mov %gs:8, %rsp
     /* Linux guarantees every user register except RAX, RCX and R11 survives a syscall. */
@@ -87,6 +87,11 @@ syscall_entry:
        number, the siginfo pointer and the ucontext pointer. The frame lives
        on this task's kernel stack, so a task that blocked inside a syscall
        still finds its own context. */
+    /* rt_sigreturn has already built the restored user context: do not
+       deliver another pending signal on top of it (that would overwrite the
+       restored syscall result with the rt_sigreturn result 0). */
+    cmpb $0, %gs:72
+    jne .Lafter_signal_check
     mov %rsp, %rdi
     /* The saved frame holds an odd number of words, so the stack is 8 mod 16
        here. The System V ABI wants 16-byte alignment at a call, so the
@@ -94,12 +99,14 @@ syscall_entry:
     sub $8, %rsp
     call signal_pending_check
     add $8, %rsp
+.Lafter_signal_check:
     /* The syscall result travels back to the user in RAX. A signal handler
-       that returned through rt_sigreturn has its own value. */
+       that returned through rt_sigreturn has its own value, consumed once. */
     mov %gs:32, %rax
     cmpb $0, %gs:72
     je .Lno_sigret
     mov %gs:48, %rax
+    movb $0, %gs:72
 .Lno_sigret:
     /* The FPU area may have been updated by rt_sigreturn, so the exit
        restores whatever the running task now owns. */
@@ -157,6 +164,7 @@ syscall_entry:
     push %r11
     push USER_CS(%rip)
     push %rcx
+    swapgs
     iretq
 .Lbad_pre:
     mov 104(%rsp), %rcx

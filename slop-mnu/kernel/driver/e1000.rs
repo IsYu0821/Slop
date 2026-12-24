@@ -250,7 +250,7 @@ pub fn poll_frame(out: &mut [u8]) -> Option<usize> {
         unsafe { (daddr as *mut u8).add(12).write_volatile(0); }
         let mut n = E1000.lock();
         n.rx_next = (slot + 1) % RX_DESCS;
-        w32(bar, R_RDT, n.rx_next as u32);
+        w32(bar, R_RDT, slot as u32);
         return None;
     }
     let n = core::cmp::min(len, out.len());
@@ -261,7 +261,7 @@ pub fn poll_frame(out: &mut [u8]) -> Option<usize> {
     {
         let mut nn = E1000.lock();
         nn.rx_next = (slot + 1) % RX_DESCS;
-        w32(bar, R_RDT, nn.rx_next as u32);
+        w32(bar, R_RDT, slot as u32);
     }
     Some(n)
 }
@@ -284,14 +284,14 @@ pub fn send_frame(frame: &[u8]) -> Result<(), i64> {
         let p = daddr as *mut u64;
         p.write_volatile(crate::arch::x86_64::phys::virt_to_phys_full(tx_bufs + (slot as u64) * (BUF_SZ as u64)));
         (daddr as *mut u16).add(4).write_volatile(frame.len() as u16);
-        (daddr as *mut u8).add(12).write_volatile(TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS);
-        (daddr as *mut u8).add(13).write_volatile(0);
+        (daddr as *mut u8).add(11).write_volatile(TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS);
+        (daddr as *mut u8).add(12).write_volatile(0);
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     w32(bar, R_TDT, ((slot + 1) % TX_DESCS) as u32);
     let deadline = crate::arch::x86_64::apic::ticks().wrapping_add(250 + 2);
     loop {
-        let st = unsafe { (daddr as *const u8).add(13).read_volatile() };
+        let st = unsafe { (daddr as *const u8).add(12).read_volatile() };
         if st & TXD_STA_DD != 0 { return Ok(()); }
         core::hint::spin_loop();
         if crate::arch::x86_64::apic::ticks().wrapping_sub(deadline) < 0x8000_0000 {

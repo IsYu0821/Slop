@@ -17,7 +17,7 @@ pub const FUTEX_PRIVATE_FLAG:u32=0x80;pub const FUTEX_CLOCK_REALTIME:u32=0x100;
 pub const FUTEX_BITSET_MATCH_ANY:u32=0xffff_ffff;
 const FUTEX_TID_MASK:u32=0x3fff_ffff;
 const FUTEX_WAITERS:u32=0x8000_0000;
-const MAX_WAITERS:usize=64;
+const MAX_WAITERS:usize=512;
 struct Waiter{used:bool,uaddr:u64,pid:u32,bitset:u32,seq:u64}
 const EMPTY:Waiter=Waiter{used:false,uaddr:0,pid:0,bitset:0,seq:u64::MAX};
 static WAITERS:SpinLock<[Waiter;MAX_WAITERS]>=SpinLock::new([EMPTY;MAX_WAITERS]);

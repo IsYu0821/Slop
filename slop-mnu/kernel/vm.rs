@@ -1,5 +1,5 @@
 //! Architecture-neutral virtual-memory area ledger. Hardware PTE work stays in arch.
-pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=1024;
+pub const PAGE_SIZE:usize=4096; pub const MAX_AREAS:usize=2048;
 // Anonymous mappings live in PML4 slot 130. The region is alone in its
 // page table slot: two regions that share a slot also share the lower
 // level indices, so a mapping in one of them would overwrite the page
@@ -14,6 +14,7 @@ impl VmFlags { pub const READ:Self=Self(1);pub const WRITE:Self=Self(2);pub cons
 impl PartialEq for VmKind{fn eq(&self,other:&Self)->bool{match (self,other){(VmKind::Anon,VmKind::Anon)=>true,(VmKind::File{ino:ai,offset:ao},VmKind::File{ino:bi,offset:bo})=>ai==bi&&ao==bo,(VmKind::Stack,VmKind::Stack)=>true,(VmKind::Brk,VmKind::Brk)=>true,(VmKind::Device,VmKind::Device)=>true,_=>false}}}
 impl Default for VmKind { fn default()->Self { VmKind::Anon } }
 #[derive(Clone,Copy,Default,PartialEq)] pub struct Area{pub start:usize,pub end:usize,pub flags:VmFlags,pub kind:VmKind,pub cow:bool,pub locked:bool,pub lin_vma:u64}
+fn right_piece(a:Area,start:usize)->Area{let mut r=Area{start,..a};if let VmKind::File{ino,offset}=a.kind{r.kind=VmKind::File{ino,offset:offset.saturating_add((start-a.start)as u64)};}r}
 pub struct Map{areas:[Area;MAX_AREAS],len:usize,next_hint:usize}
 impl Clone for Map{
  fn clone(&self)->Self{
@@ -105,7 +106,7 @@ impl Map{
    let a=self.areas[i];
    if a.end<=start||a.start>=end{if n==MAX_AREAS{return Err(crate::errno::ENOMEM)}out[n]=a;n+=1;continue}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
-   if a.end>end{out[n]=Area{start:end,..a};n+=1}
+   if a.end>end{out[n]=right_piece(a,end);n+=1}
   }
   for i in 0..self.len{
    let a=self.areas[i];
@@ -128,7 +129,7 @@ impl Map{
    let a=self.areas[i];
    if a.end<=start||a.start>=end{if n==MAX_AREAS{return Err(crate::errno::ENOMEM)}out[n]=a;n+=1;continue}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
-   if a.end>end{out[n]=Area{start:end,..a};n+=1}
+   if a.end>end{out[n]=right_piece(a,end);n+=1}
   }
   for i in 0..self.len{
    let a=self.areas[i];
@@ -159,7 +160,7 @@ impl Map{
    if n+3>MAX_AREAS{return Err(crate::errno::ENOMEM)}
    if a.start<start{out[n]=Area{end:start,..a};n+=1}
    out[n]=Area{start:core::cmp::max(a.start,start),end:core::cmp::min(a.end,end),flags,..a};n+=1;
-   if a.end>end{out[n]=Area{start:end,..a};n+=1}
+   if a.end>end{out[n]=right_piece(a,end);n+=1}
   }
   for i in 0..self.len{
    let a=self.areas[i];

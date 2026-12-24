@@ -6,9 +6,9 @@
 //! sender's bound path so recvfrom can report it like Linux. Paths are raw
 //! bytes to cover filesystem names and abstract names (leading NUL).
 use crate::{errno,sync::SpinLock,wait_queue::WaitQueue};
-pub const MAX_SOCKETS:usize=16;
+pub const MAX_SOCKETS:usize=64;
 /* AF_INET endpoints are dispatched by id range: 16..48 hand off to net.rs. */
-pub const INET_UDP_BASE:u8=16;pub const INET_TCP_BASE:u8=32;
+pub const INET_UDP_BASE:u8=64;pub const INET_TCP_BASE:u8=80;
 pub fn inet_kind(id:u8)->Option<bool>{
  if id>=INET_TCP_BASE{Some(true)}else if id>=INET_UDP_BASE{Some(false)}else{None}
 }pub const CAPACITY:usize=262144;pub const PATH_MAX:usize=108;
@@ -21,7 +21,7 @@ pub const DGRAM_DATA_MAX:usize=4096;pub const DGRAM_QUEUE:usize=8;
     at recv) plus the sender's credentials. Honest subset: at most
     ANC_FDS_MAX descriptors per message; more is rejected at send. */
  nfds:usize,fds:[u32;ANC_FDS_MAX],cred:bool,cred_pid:u32,cred_uid:u32,cred_gid:u32}
-pub const ANC_FDS_MAX:usize=8;
+pub const ANC_FDS_MAX:usize=64;
 pub const ANC_QUEUE:usize=8;
 #[derive(Clone,Copy)]pub struct AncData{pub nfds:usize,pub fds:[u32;ANC_FDS_MAX],
  pub cred:bool,pub cred_pid:u32,pub cred_uid:u32,pub cred_gid:u32}
@@ -37,6 +37,10 @@ struct Socket{
  path:[u8;PATH_MAX],path_len:usize,
  peer:Option<u8>,
  buf:[u8;CAPACITY],head:usize,len:usize,
+ /* Stream write boundaries: recvmsg on AF_UNIX returns one sender write
+    chunk (Linux delivers one skb). Xlib/Xservers can misparse coalesced or
+    split requests, so track chunk lengths alongside the byte ring. */
+ chunks:[u32;64],chunk_head:usize,chunk_len:usize,
  /* peer_closed: the PEER closed its write side (my reads see EOF after
     draining). gone: the peer destroyed the socket. write_closed: I closed
     my own write side. */
@@ -54,7 +58,7 @@ struct Socket{
  passcred:bool,
 }
  impl Socket{
- const fn new()->Self{Self{used:false,kind:SockKind::Stream,state:SockState::Unbound,cred_pid:0,cred_uid:0,cred_gid:0,path:[0;PATH_MAX],path_len:0,peer:None,buf:[0;CAPACITY],head:0,len:0,peer_closed:false,write_closed:false,gone:false,dgram_peer:[0;PATH_MAX],dgram_peer_len:0,has_dgram_peer:false,dgram_q:[DgramMsg::empty();DGRAM_QUEUE],dgram_head:0,dgram_len:0,readq:WaitQueue::new(),writeq:WaitQueue::new(),acceptq:WaitQueue::new(),write_total:0,read_total:0,anc_q:[AncItem::empty();ANC_QUEUE],anc_head:0,anc_len:0,passcred:false}}
+ const fn new()->Self{Self{used:false,kind:SockKind::Stream,state:SockState::Unbound,cred_pid:0,cred_uid:0,cred_gid:0,path:[0;PATH_MAX],path_len:0,peer:None,buf:[0;CAPACITY],head:0,len:0,chunks:[0;64],chunk_head:0,chunk_len:0,peer_closed:false,write_closed:false,gone:false,dgram_peer:[0;PATH_MAX],dgram_peer_len:0,has_dgram_peer:false,dgram_q:[DgramMsg::empty();DGRAM_QUEUE],dgram_head:0,dgram_len:0,readq:WaitQueue::new(),writeq:WaitQueue::new(),acceptq:WaitQueue::new(),write_total:0,read_total:0,anc_q:[AncItem::empty();ANC_QUEUE],anc_head:0,anc_len:0,passcred:false}}
   /* Reset in place: Socket contains the 256 KiB stream buffer, so assigning
      Socket::new() at runtime would build a ~262 KiB temporary on the 128 KiB
      kernel stack and overwrite the neighbouring task stacks. */
@@ -63,6 +67,7 @@ struct Socket{
    self.cred_pid=0;self.cred_uid=0;self.cred_gid=0;
    self.path.fill(0);self.path_len=0;self.peer=None;
    self.buf.fill(0);self.head=0;self.len=0;
+   self.chunks=[0;64];self.chunk_head=0;self.chunk_len=0;
    self.peer_closed=false;self.write_closed=false;self.gone=false;
    self.dgram_peer.fill(0);self.dgram_peer_len=0;self.has_dgram_peer=false;
    for m in self.dgram_q.iter_mut(){
@@ -78,6 +83,9 @@ struct Socket{
    }
    self.anc_head=0;self.anc_len=0;self.passcred=false;
   }
+  fn push_chunk(&mut self,len:usize){if len==0{return}let n=len as u32;if self.chunk_len<64{let idx=(self.chunk_head+self.chunk_len)%64;self.chunks[idx]=n;self.chunk_len+=1}else{let idx=(self.chunk_head+self.chunk_len-1)%64;self.chunks[idx]=self.chunks[idx].saturating_add(n);}}
+  fn chunk_limit(&self)->usize{if self.chunk_len>0{self.chunks[self.chunk_head]as usize}else{usize::MAX}}
+  fn consume_chunk(&mut self,n:usize){if self.chunk_len==0{return}let mut left=n;while left>0&&self.chunk_len>0{let c=self.chunks[self.chunk_head]as usize;if left>=c{left-=c;self.chunk_head=(self.chunk_head+1)%64;self.chunk_len-=1}else{self.chunks[self.chunk_head]=(c-left)as u32;left=0;}}}
   fn path_bytes(&self)->&[u8]{&self.path[..self.path_len]}
   fn free(&mut self){
    /* Release any in-flight passed fds so they do not leak when the socket
@@ -123,7 +131,7 @@ pub fn socket(kind:u32)->Result<u8,i64>{
  }
  Err(errno::EMFILE)
 }
-pub fn kind_of(id:u8)->Option<SockKind>{if !valid(id){return None}Some(SOCKS[id as usize].lock().kind)}
+pub fn kind_of(id:u8)->Option<SockKind>{if !valid(id){return None}let s=SOCKS[id as usize].lock();if !s.used{return None}Some(s.kind)}
 fn path_eq(a:&[u8],b:&[u8])->bool{a.len()==b.len()&&a==b}
 pub fn bind(id:u8,path:&str)->Result<(),i64>{bind_bytes(id,path.as_bytes())}
 pub fn bind_bytes(id:u8,raw:&[u8])->Result<(),i64>{
@@ -188,11 +196,13 @@ pub fn connect_bytes(id:u8,raw:&[u8])->Result<(),i64>{
  /* Establish the pair immediately so the client can send before the server
     accepts; accept hands the already-connected endpoint over. */
  let server=match socket(SOCK_STREAM){Ok(s)=>s,Err(e)=>return Err(e)};
+ if server==id{SOCKS[server as usize].lock().free();return Err(errno::EBADF)}
  {
   let mut c=SOCKS[id as usize].lock();
   let mut sv=SOCKS[server as usize].lock();
   c.peer=Some(server);sv.peer=Some(id);
   c.state=SockState::Connected;sv.state=SockState::Connected;
+  let n=raw.len().min(PATH_MAX);sv.path[..n].copy_from_slice(&raw[..n]);sv.path_len=n;
  }
  let mut q=PENDING[listener as usize].lock();
  for slot in q.iter_mut(){
@@ -227,14 +237,7 @@ pub fn accept(listener:u8,nonblocking:bool)->Result<u8,i64>{
     None=>(None,None),
    }
   };
-  if let (Some(client),Some(server))=requester{
-   {
-    let mut sv=SOCKS[server as usize].lock();
-    let c=SOCKS[client as usize].lock();
-    let n=c.path_len.min(PATH_MAX);
-    sv.path[..n].copy_from_slice(&c.path[..n]);
-    sv.path_len=n;
-   }
+  if let (Some(_),Some(server))=requester{
    return Ok(server);
   }
     if nonblocking{return Err(errno::EAGAIN)}
@@ -446,7 +449,7 @@ pub fn send_anc(id:u8,data:&[u8],nonblock:bool,mut anc:AncData)->Result<usize,i6
    anc.cred_pid=pid;anc.cred_uid=uid;anc.cred_gid=gid;
    let mut p=SOCKS[peer as usize].lock();
    anc.cred=anc.cred||p.passcred;
-   let pos=p.write_total;
+   let pos=p.write_total.saturating_sub(n as u64);
    if p.anc_len<ANC_QUEUE{
     let idx=(p.anc_head+p.anc_len)%ANC_QUEUE;
     p.anc_q[idx]=AncItem{pos,data:anc};
@@ -472,10 +475,10 @@ pub fn send_anc(id:u8,data:&[u8],nonblock:bool,mut anc:AncData)->Result<usize,i6
    if CAPACITY-p.len>=data.len()&&p.anc_len<ANC_QUEUE{
     let base=p.head+p.len;
     for i in 0..data.len(){p.buf[(base+i)%CAPACITY]=data[i];}
-    p.len+=data.len();
+    p.len+=data.len();p.push_chunk(data.len());
+    let pos=p.write_total;
     p.write_total+=data.len() as u64;
     anc.cred=anc.cred||p.passcred;
-    let pos=p.write_total;
     let idx=(p.anc_head+p.anc_len)%ANC_QUEUE;
     p.anc_q[idx]=AncItem{pos,data:anc};
     p.anc_len+=1;
@@ -521,15 +524,16 @@ pub fn recv_anc(id:u8,dst:&mut[u8],nonblock:bool)->Result<(usize,AncData,bool),i
   let registered={
    let mut s=SOCKS[id as usize].lock();
    if s.len>0{
-    let n=core::cmp::min(s.len,dst.len());
+    let cl=s.chunk_limit();if cl==0{}
+    let n=core::cmp::min(core::cmp::min(s.len,dst.len()),cl);
     for i in 0..n{dst[i]=s.buf[s.head];s.head=(s.head+1)%CAPACITY;}
-    s.len-=n;s.read_total+=n as u64;
+    s.len-=n;s.consume_chunk(n);s.read_total+=n as u64;
     /* Collect covered anc items. */
     let mut out=AncData::empty();
     let mut truncated=false;
     while s.anc_len>0{
      let head=s.anc_q[s.anc_head];
-     if head.pos>s.read_total{break}
+     if head.pos>=s.read_total{break}
      /* Merge, releasing on overflow. */
      for j in 0..head.data.nfds{
       if out.nfds<ANC_FDS_MAX{out.fds[out.nfds]=head.data.fds[j];out.nfds+=1;}
@@ -601,6 +605,32 @@ pub fn send(id:u8,data:&[u8],nonblock:bool)->Result<usize,i64>{
  }
  let peer=match SOCKS[id as usize].lock().peer{Some(p)=>p,None=>return Err(errno::ENOTCONN)};
   if SOCKS[id as usize].lock().write_closed{return Err(errno::EPIPE)}
+  /* A single user-space write/writev must stay contiguous on a stream:
+     Xlib/XCB sends whole protocol requests from multiple threads, and
+     splitting one request across a blocking wakeup lets another thread's
+     request land in the gap (xcb sequence-number loss). Wait until the
+     whole buffer fits, then copy and publish it under one lock hold.
+     Only payloads larger than the ring capacity fall back to chunking. */
+  if data.len()<=CAPACITY{
+   loop{
+    let registered={
+     let mut p=SOCKS[peer as usize].lock();
+     if p.gone{return Err(errno::EPIPE)}
+     if CAPACITY-p.len>=data.len(){
+      let base=p.head+p.len;
+      for i in 0..data.len(){p.buf[(base+i)%CAPACITY]=data[i];}
+      p.len+=data.len();p.push_chunk(data.len());
+      p.write_total+=data.len() as u64;
+      p.readq.wake_all();
+      return Ok(data.len());
+     }
+     if nonblock{return Err(errno::EAGAIN)}
+     p.writeq.register().is_ok()
+    };
+    if !registered{return Err(errno::EAGAIN)}
+    crate::task::block_current();
+   }
+  }
   let mut done=0usize;
  while done<data.len(){
   let registered={
@@ -610,7 +640,7 @@ pub fn send(id:u8,data:&[u8],nonblock:bool)->Result<usize,i64>{
     let n=core::cmp::min(CAPACITY-p.len,data.len()-done);
     let base=p.head+p.len;
     for i in 0..n{p.buf[(base+i)%CAPACITY]=data[done+i];}
-    p.len+=n;done+=n;p.readq.wake_all();
+    p.len+=n;done+=n;p.push_chunk(n);p.write_total+=n as u64;p.readq.wake_all();
     false
    }else if nonblock{return if done>0{Ok(done)}else{Err(errno::EAGAIN)}}else{p.writeq.register().is_ok()}
   };
@@ -618,7 +648,6 @@ pub fn send(id:u8,data:&[u8],nonblock:bool)->Result<usize,i64>{
   if !registered{return Err(errno::EAGAIN)}
    crate::task::block_current();
   }
-  SOCKS[peer as usize].lock().write_total+=done as u64;
   Ok(done)
 }
 pub fn recv(id:u8,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
@@ -633,9 +662,9 @@ pub fn recv(id:u8,dst:&mut[u8],nonblock:bool)->Result<usize,i64>{
   let registered={
    let mut s=SOCKS[id as usize].lock();
    if s.len>0{
-     let n=core::cmp::min(s.len,dst.len());
+     let n=core::cmp::min(core::cmp::min(s.len,dst.len()),s.chunk_limit());
      for i in 0..n{dst[i]=s.buf[s.head];s.head=(s.head+1)%CAPACITY;}
-     s.len-=n;s.read_total+=n as u64;s.writeq.wake_all();
+     s.len-=n;s.consume_chunk(n);s.read_total+=n as u64;s.writeq.wake_all();
      return Ok(n);
     }
     if s.peer_closed{return Ok(0)}
@@ -701,6 +730,7 @@ pub fn shutdown(id:u8,how:i32)->Result<(),i64>{
   return if tcp{crate::net::tcp_shutdown(id-INET_TCP_BASE,how)}else{Ok(())};
  }
  if !valid(id){return Err(errno::EBADF)}
+
  if matches!(kind_of(id),Some(SockKind::Dgram)){return Ok(());}
  if how==0||how==2{
   SOCKS[id as usize].lock().peer_closed=true;
@@ -728,6 +758,7 @@ pub fn close(id:u8){
  let mut s=SOCKS[id as usize].lock();
  if !s.used{return}
  let peer=s.peer;
+
  s.free();
  drop(s);
  if let Some(p)=peer{

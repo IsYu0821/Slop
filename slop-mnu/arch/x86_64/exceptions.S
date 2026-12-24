@@ -20,6 +20,12 @@ isr_alignment_check: pushq $17; jmp common_exception
    iretq after handling a fault, so every GPR the handler may clobber has to be
    saved here and restored before returning. */
 common_exception:
+    /* If entered from user mode swap to the kernel GS base (per-CPU state);
+       interrupts/exceptions from kernel keep the kernel base. */
+    testb $3, 24(%rsp)
+    jz .Lexc_no_user_swapgs
+    swapgs
+.Lexc_no_user_swapgs:
     /* The faulting instruction is retried after the handler, so the SSE
        register file has to survive the call into Rust unchanged. The kernel
        itself uses XMM registers, and a demand-paging or COW fault on a
@@ -103,4 +109,8 @@ common_exception:
     /* Drop the SSE save area together with the synthetic vector and error
        words; the CPU frame (rip, cs, rflags, ...) follows. */
     addq $272, %rsp
+    testb $3, 8(%rsp)
+    jz .Lexc_no_user_unswap
+    swapgs
+.Lexc_no_user_unswap:
     iretq

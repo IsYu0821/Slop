@@ -221,10 +221,20 @@ fn mmap_dispatch(a:[u64;6])->i64{
  let is_anon_file=crate::task::with_current_process(|p|{
   p.fds.get(fd as usize).and_then(|id|crate::fd::kind(id)).map_or(false,|k|matches!(k,crate::fd::OpenKind::IoUring))
  }).unwrap_or(false);
- if !anon && !is_anon_file && writable && !shared && fd>=0 {
-  /* Private writable file mapping: anonymous + pre-copy. */
+ let emulated_file = !anon && !is_anon_file && fd>=0 && crate::task::with_current_process(|p|{
+  p.fds.get(fd as usize).and_then(|id|crate::fd::kind(id)).map_or(false,|k|match k{
+   crate::fd::OpenKind::Inode(n)=>!(crate::vfs::inode_is_memfd_shared(n.ino)),
+   _=>false,
+  })
+ }).unwrap_or(false) && (writable || shared);
+ if emulated_file {
+  /* Private-writable and shared regular-file mappings are backed by an
+     anonymous mapping plus an eager copy of the file bytes. Private mappings
+     are observably identical; shared regular-file users such as dconf only
+     need a working writable shared view. */
   let addr=a[0] as usize; let len=a[1] as usize; let prot=a[2]; let off=a[5];
-  let base:usize=match crate::task::with_current_vm(|p|p.mmap(addr,len,prot,fl|MAP_ANON,(0xffffffffu32 as i32) as i64,0)){
+  let map_prot=prot|2;
+  let base:usize=match crate::task::with_current_vm(|p|p.mmap(addr,len,map_prot,fl|MAP_ANON,(0xffffffffu32 as i32) as i64,0)){
    Some(Ok(v))=>v, Some(Err(e))=>return errno::neg(e), None=>return errno::neg(errno::ESRCH),
   };
   /* Copy file bytes [off, off+len); short read leaves zeros (BSS). */
@@ -242,6 +252,9 @@ fn mmap_dispatch(a:[u64;6])->i64{
    if crate::usercopy::copy_to_user(base+done,&tmp[..n]).is_err(){let _=crate::task::with_current_vm(|p|{let _=p.munmap(base,len);});return errno::neg(errno::EFAULT)}
    done+=n;
    if n<chunk{break}
+  }
+  if prot!=map_prot{
+   let _=crate::task::with_current_vm(|p|p.mprotect(base,len,prot));
   }
   return base as i64;
  }
@@ -602,6 +615,16 @@ fn sys_fcntl(fd:usize,cmd:u64,arg:u64)->i64{
     Err(e)=>errno::neg(e),
    }
   }
+  1033=>{ // F_ADD_SEALS
+   match fd_id(fd as u64){
+    Some(id)=>match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>match crate::vfs::memfd_seals_add(n.ino,arg as u32){Ok(())=>0,Err(e)=>errno::neg(e)},_=>errno::neg(errno::EINVAL)},None=>errno::neg(errno::EBADF)
+   }
+  }
+  1034=>{ // F_GET_SEALS
+   match fd_id(fd as u64){
+    Some(id)=>match crate::fd::kind(id){Some(crate::fd::OpenKind::Inode(n))=>match crate::vfs::memfd_seals_get(n.ino){Some(v)=>v as i64,None=>errno::neg(errno::EINVAL)},_=>errno::neg(errno::EINVAL)},None=>errno::neg(errno::EBADF)
+   }
+  }
   _=>0
  }
 }
@@ -634,7 +657,7 @@ fn sys_newfstatat(dirfd:i64,path:u64,ptr:u64,flags:u64)->i64{
   let p=match core::str::from_utf8(&out[..n]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};let node=match crate::vfs::lookup(p){Ok(n)=>n,Err(e)=>return errno::neg(e)};let mut st=Stat::default();set_stat_node(&mut st,&node);copy_obj(ptr,&st)}
 fn field(s:&str)->[u8;65]{let mut x=[0;65];let b=s.as_bytes();let n=core::cmp::min(64,b.len());x[..n].copy_from_slice(&b[..n]);x}
 fn sys_uname(ptr:u64)->i64{let ns=crate::task::with_current_process(|p|p.ns_uts).unwrap_or(1);let hn=crate::task::uts_hostname(ns);let nodename=core::str::from_utf8(&hn).unwrap_or("slop").trim_end_matches('\0');let u=UtsName{sysname:field("Linux"),nodename:field(nodename),release:field("6.6.0-mnu"),version:field("Slop/MNU 0.51.0"),machine:field("x86_64"),domainname:field("localdomain")};copy_obj(ptr,&u)}
-fn sys_arch_prctl(code:u64,addr:u64)->i64 {const SET_FS:u64=0x1002;const GET_FS:u64=0x1003;match code{SET_FS=>if crate::process::set_fs_base(addr){0}else{errno::neg(errno::EPERM)},GET_FS=>copy_obj(addr,&crate::task::fs_base()),_=>errno::neg(errno::EINVAL)}}
+fn sys_arch_prctl(code:u64,addr:u64)->i64 {const SET_GS:u64=0x1001;const SET_FS:u64=0x1002;const GET_FS:u64=0x1003;const GET_GS:u64=0x1004;match code{SET_GS=>{if addr==0||addr>=crate::usercopy::USER_MAX as u64{return errno::neg(errno::EPERM)}crate::task::set_current_gs_base(addr);0},SET_FS=>if crate::process::set_fs_base(addr){0}else{errno::neg(errno::EPERM)},GET_FS=>copy_obj(addr,&crate::task::fs_base()),GET_GS=>copy_obj(addr,&crate::task::read_kernel_gs_base()),_=>errno::neg(errno::EINVAL)}}
 fn sys_prlimit(a:[u64;6])->i64{if a[0]!=0&&a[0]!=crate::task::current_pid() as u64{return errno::neg(errno::ESRCH)} let idx=a[1] as usize; if idx>=crate::task::with_current_process(|p|p.rlimit.len()).unwrap_or(0) {return errno::neg(errno::EINVAL)}
  let old_lim=crate::task::with_current_process(|p|p.rlimit[idx]).unwrap_or(crate::process::RLIM_INFINITY);
  if a[2]!=0{let mut b=[0u8;16];if crate::usercopy::copy_from_user(&mut b,a[2] as usize).is_err(){return errno::neg(errno::EFAULT)} let cur=u64::from_ne_bytes(b[0..8].try_into().unwrap());let max=u64::from_ne_bytes(b[8..16].try_into().unwrap());if cur>max||max>crate::process::RLIM_INFINITY{return errno::neg(errno::EINVAL)} crate::task::with_current_process(|p|p.rlimit[idx]=cur);}
@@ -657,7 +680,6 @@ fn sys_execve(path_ptr:u64,argv_ptr:u64,envp_ptr:u64)->i64{ let (out,nr)=match r
  sys_execve_resolved(path,argv_ptr,envp_ptr)
 }
 fn sys_execve_resolved(path:&str,argv_ptr:u64,envp_ptr:u64)->i64{
-
  let node=match crate::vfs::lookup(path){Ok(n)=>n,Err(e)=>return errno::neg(e)};
  /* Staging: one heap run holds argv and envp blocks (2 x 128 KiB). */
  let pages=(2*EXEC_STAGING+4095)/4096;
@@ -688,6 +710,7 @@ fn sys_execve_resolved(path:&str,argv_ptr:u64,envp_ptr:u64)->i64{
  if loaded.stack_top>loaded.stack_base{let mut fl=crate::vm::VmFlags::USER;fl.0|=crate::vm::VmFlags::READ.0;fl.0|=crate::vm::VmFlags::WRITE.0;let _=p.vm.insert(loaded.stack_base as usize,(loaded.stack_top-loaded.stack_base) as usize,fl,crate::vm::VmKind::Stack,false);}});
  crate::posix_timer::release_pid(crate::task::current_pid());
  crate::task::set_current_fs_base(0);
+ crate::task::set_current_gs_base(0);
  unsafe{crate::arch::x86_64::syscall::commit_exec_return(loaded.entry,loaded.rsp)}
  crate::println!("execve: committed {} rip={:#x} rsp={:#x}",path,loaded.entry,loaded.rsp);
  crate::task::notify_vfork_done();0
@@ -1088,11 +1111,11 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
  /* Linux poll waits until a descriptor is ready, the timeout expires, or a
     handled signal arrives. The old code slept once without rechecking, so an
     event arriving during the wait (e.g. a SIGCHLD for signalfd) was lost. */
- let mut to_ns:u64=if timeout>0{(timeout as u64).saturating_mul(1_000_000)}else{0};
+ let mut to_ns:u64=if timeout>0{(timeout as u64).saturating_mul(1_000_000)}else if timeout<0{u64::MAX}else{0};
  let infinite=timeout<0;
  loop{
   let mut ready=0i64;
-  for i in 0..nfds.min(16){
+  for i in 0..nfds.min(1024){
    let mut b=[0u8;8];
    if let Err(e)=crate::usercopy::copy_from_user(&mut b,(fds as usize)+(i as usize*8)){return errno::neg(e)}
    let fd=i32::from_ne_bytes(b[0..4].try_into().unwrap());
@@ -1115,6 +1138,7 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::TimerFd(_,_))=>crate::fd::timerfd_readable(id),
        Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_readable(i),
        Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_readable(i),
+       Some(crate::fd::OpenKind::Netlink)=>crate::netlink::has_data(id),
        _=>false,
       };
       let writable=match crate::fd::kind(id){
@@ -1124,6 +1148,7 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
        Some(crate::fd::OpenKind::EventFd(_, _))=>true,
        Some(crate::fd::OpenKind::PtyMaster(i))=>crate::pty::poll_master_writable(i),
        Some(crate::fd::OpenKind::PtySlave(i))=>crate::pty::poll_slave_writable(i),
+       Some(crate::fd::OpenKind::Netlink)=>true,
        _=>false,
       };
       let error=match crate::fd::kind(id){Some(crate::fd::OpenKind::PipeWrite(p))=>crate::pipe::poll_error(p),_=>false};
@@ -1148,17 +1173,8 @@ fn sys_poll(fds:u64,nfds:i32,timeout:i32)->i64{
   if ready>0{return ready}
   /* A handled signal interrupts the wait, like wait4 and friends. */
   if crate::task::has_deliverable_signal(){return errno::neg(errno::EINTR)}
-  if infinite{
-   /* No single waitqueue covers a multi-fd poll set, and block_current()
-      has no wakeup source for socket readiness, so a wakeup arriving
-      between the check above and sleep would be lost forever. Re-check
-      on a bounded tick like the timeout path instead of sleeping
-      indefinitely. */
-   crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000u64));
-   continue
-  }
-  if to_ns==0{return 0}
-  let step=core::cmp::min(to_ns,1_000_000u64);
+  if !infinite && to_ns==0{return 0}
+  let step=core::cmp::min(to_ns,20_000_000u64);
   crate::task::sleep_until(crate::time::ticks_after_ns(step));
   to_ns=to_ns.saturating_sub(step);
  }
@@ -1320,7 +1336,7 @@ fn sys_socket(domain:i32,ty:i32,_proto:i32)->i64{
   _=>return errno::neg(errno::EAFNOSUPPORT),
  };
  let desc=if domain==16{
-  match crate::fd::alloc_file(crate::fd::OpenKind::Netlink){Ok(d)=>d,Err(e)=>return errno::neg(e)}
+  match crate::fd::alloc_file(crate::fd::OpenKind::Netlink){Ok(d)=>{crate::netlink::reset(d);d},Err(e)=>return errno::neg(e)}
  }else{
   match crate::fd::alloc_file(crate::fd::OpenKind::Socket(id)){Ok(d)=>d,Err(e)=>{if domain==2{if ty as u32&0xf==crate::socket::SOCK_DGRAM{crate::net::udp_close(id)}else{crate::net::tcp_close(id)}}else{crate::socket::close(id)};return errno::neg(e)}}
  };
@@ -1444,7 +1460,12 @@ fn sys_connect(fd:usize,addr:u64,len:u64)->i64{
 }
 fn sys_sendto(fd:usize,buf:u64,len:usize,_flags:u64,addr:u64,addrlen:u64)->i64{
  let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||_flags&0x40!=0;
- if netlink_fd(fd){let _=(buf,addr,addrlen);return len as i64;}
+ if netlink_fd(fd){
+  let oid=match fd_id(fd as u64){Some(v)=>v,None=>return errno::neg(errno::EBADF)};
+  let n=core::cmp::min(len,512);let mut b=[0u8;512];
+  if n>0{if let Err(e)=unsafe{crate::usercopy::copy_from_user(&mut b[..n],buf as usize)}{return errno::neg(e)}}
+  return match crate::netlink::send(oid,&b[..n]){Ok(_)=>len as i64,Err(e)=>errno::neg(e)};
+ }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
  if let Some(tcp)=crate::socket::inet_kind(sock){
   if tcp{
@@ -1474,6 +1495,17 @@ fn sys_sendto(fd:usize,buf:u64,len:usize,_flags:u64,addr:u64,addrlen:u64)->i64{
    return match crate::socket::send(sock,&msg[..len],nonblock){Ok(n)=>n as i64,Err(e)=>errno::neg(e)};
   }
  }
+ /* A stream send must be one contiguous write (XCB/Wayland requests). */
+ if len<=ATOMIC_WRITE_MAX{
+  if len==0{return 0}
+  let mut stack=[0u8;4096];
+  let heap=if len>stack.len(){let p=crate::kheap::kzalloc(len);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
+  let data=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,len)}}else{&mut stack[..len]};
+  if let Err(e)=unsafe{crate::usercopy::copy_from_user(data,buf as usize)}{if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
+  let r=crate::socket::send(sock,data,nonblock);
+  if let Some(p)=heap{crate::kheap::kfree(p);}
+  return match r{Ok(n)=>n as i64,Err(e)=>errno::neg(e)};
+ }
  let mut chunk=[0u8;512];let mut done=0usize;
  while done<len{
   let n=core::cmp::min(chunk.len(),len-done);
@@ -1485,12 +1517,24 @@ fn sys_sendto(fd:usize,buf:u64,len:usize,_flags:u64,addr:u64,addrlen:u64)->i64{
 fn sys_recvfrom(fd:usize,buf:u64,len:usize,_flags:u64,addr:u64,addrlen:u64)->i64{
  let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||_flags&0x40!=0;
  if len==0{return 0}
- if netlink_fd(fd){return 0;}
+ if netlink_fd(fd){
+  let oid=match fd_id(fd as u64){Some(v)=>v,None=>return errno::neg(errno::EBADF)};
+  let n=core::cmp::min(len,512);let mut b=[0u8;512];
+  let got=match crate::netlink::recv(oid,&mut b[..n],nonblock){Ok(g)=>g,Err(e)=>return errno::neg(e)};
+  if got>0{if let Err(e)=unsafe{crate::usercopy::copy_to_user(buf as usize,&b[..got])}{return errno::neg(e)}}
+  if addr!=0{
+   let mut sa=[0u8;12];sa[0..2].copy_from_slice(&16u16.to_ne_bytes());
+   if let Err(e)=unsafe{crate::usercopy::copy_to_user(addr as usize,&sa)}{return errno::neg(e)}
+   if addrlen!=0{let l=12u32;let _=unsafe{crate::usercopy::copy_to_user(addrlen as usize,&l.to_ne_bytes())};}
+  }
+  return got as i64;
+ }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
  if let Some(tcp)=crate::socket::inet_kind(sock){
   let n=core::cmp::min(len,1472);
   let mut chunk=[0u8;1472];
   if tcp{
+   if nonblock && !crate::net::tcp_readable(sock-crate::socket::INET_TCP_BASE){return errno::neg(errno::EAGAIN)}
    let got=match crate::net::tcp_recv(sock-crate::socket::INET_TCP_BASE,&mut chunk[..n]){Ok(g)=>g,Err(e)=>return errno::neg(e)};
    if got==0{return 0}
    if let Err(e)=unsafe{crate::usercopy::copy_to_user(buf as usize,&chunk[..got])}{return errno::neg(e)}
@@ -1499,6 +1543,7 @@ fn sys_recvfrom(fd:usize,buf:u64,len:usize,_flags:u64,addr:u64,addrlen:u64)->i64
    }
    return got as i64;
   }
+  if nonblock&&!crate::net::udp_readable(sock-crate::socket::INET_UDP_BASE){return errno::neg(errno::EAGAIN)}
   let(got,ip,port)=match crate::net::udp_recv(sock-crate::socket::INET_UDP_BASE,&mut chunk[..n]){Ok(v)=>v,Err(e)=>return errno::neg(e)};
   if let Err(e)=unsafe{crate::usercopy::copy_to_user(buf as usize,&chunk[..got])}{return errno::neg(e)}
   if let Err(e)=write_sockaddr_in(addr,addrlen,ip,port){return errno::neg(e)}
@@ -1910,13 +1955,13 @@ fn select_impl(nfds:i32,rfds:u64,wfds:u64,efds:u64,mut to_ns:u64,has_timeout:boo
   }
   if has_timeout{
    if to_ns==0{return 0}
-   let step=core::cmp::min(to_ns,1_000_000u64);
+   let step=core::cmp::min(to_ns,20_000_000u64);
    crate::task::sleep_until(crate::time::ticks_after_ns(step));
    to_ns=to_ns.saturating_sub(step);
   } else {
    if retries>50{return 0}
    retries+=1;
-   crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
+   crate::task::sleep_until(crate::time::ticks_after_ns(20_000_000));
   }
  }
 }
@@ -2747,10 +2792,11 @@ fn sys_tee(fd_in:usize,fd_out:usize,len:usize,_flags:u64)->i64{
 }
 
 static mut EPOLL_COUNT:[u8;crate::fd::MAX_OPEN]=[0;crate::fd::MAX_OPEN];
-static mut EPOLL_FDS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
-static mut EPOLL_IDS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
-static mut EPOLL_EVENTS:[[u32;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
-static mut EPOLL_DATA:[[u64;16];crate::fd::MAX_OPEN]=[[0;16];crate::fd::MAX_OPEN];
+const EPOLL_MAX:usize=64;
+static mut EPOLL_FDS:[[u32;EPOLL_MAX];crate::fd::MAX_OPEN]=[[0;EPOLL_MAX];crate::fd::MAX_OPEN];
+static mut EPOLL_IDS:[[u32;EPOLL_MAX];crate::fd::MAX_OPEN]=[[0;EPOLL_MAX];crate::fd::MAX_OPEN];
+static mut EPOLL_EVENTS:[[u32;EPOLL_MAX];crate::fd::MAX_OPEN]=[[0;EPOLL_MAX];crate::fd::MAX_OPEN];
+static mut EPOLL_DATA:[[u64;EPOLL_MAX];crate::fd::MAX_OPEN]=[[0;EPOLL_MAX];crate::fd::MAX_OPEN];
 static EPOLL_LOCK:crate::sync::SpinLock<()>=crate::sync::SpinLock::new(());
 
 pub fn epoll_destroy(id:usize){
@@ -2780,10 +2826,10 @@ fn epoll_find(epfd:usize,fd:usize,id:u32)->Option<usize>{
  for i in 0..c{ if unsafe{EPOLL_FDS[epfd][i]} as usize==fd&&unsafe{EPOLL_IDS[epfd][i]}==id {return Some(i)} }
  None
 }
-fn epoll_snapshot(id:usize)->([(u32,u32,u64);16],usize){
+fn epoll_snapshot(id:usize)->([(u32,u32,u64);EPOLL_MAX],usize){
  let _guard=EPOLL_LOCK.lock();
  let c=unsafe{EPOLL_COUNT[id]} as usize;
- let mut out=[(0u32,0u32,0u64);16];
+ let mut out=[(0u32,0u32,0u64);EPOLL_MAX];
  for i in 0..c{out[i]=(unsafe{EPOLL_IDS[id][i]},unsafe{EPOLL_EVENTS[id][i]},unsafe{EPOLL_DATA[id][i]});}
  (out,c)
 }
@@ -2805,7 +2851,7 @@ fn sys_epoll_ctl(epfd:usize,op:i32,fd:usize,event_ptr:u64)->i64{
   1=>{
    if epoll_find(ep_idx,fd,target_id).is_some(){return errno::neg(errno::EEXIST)}
     let c=unsafe{EPOLL_COUNT[ep_idx]} as usize;
-    if c>=16{return errno::neg(errno::ENOMEM)}
+    if c>=EPOLL_MAX{return errno::neg(errno::ENOMEM)}
     unsafe{EPOLL_FDS[ep_idx][c]=fd as u32;EPOLL_IDS[ep_idx][c]=target_id;EPOLL_EVENTS[ep_idx][c]=events;EPOLL_DATA[ep_idx][c]=data;EPOLL_COUNT[ep_idx]+=1;}
    0
   }
@@ -2885,11 +2931,12 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
     if ready_count>=maxevents as i64{break}
    }
   if ready_count>0{return ready_count}
+  if crate::task::has_deliverable_signal(){return errno::neg(errno::EINTR)}
   if timeout==0{return 0}
    if timeout>0{
     let end=crate::arch::x86_64::apic::ticks()+crate::time::ns_to_ticks_ceil((timeout as u64).saturating_mul(1_000_000));
     loop{
-     let poll_end=core::cmp::min(end,crate::time::ticks_after_ns(1_000_000));
+     let poll_end=core::cmp::min(end,crate::time::ticks_after_ns(20_000_000));
      crate::task::sleep_until(poll_end);
      let (registrations,c)=epoll_snapshot(id as usize);
      for i in 0..c{
@@ -2908,11 +2955,10 @@ fn sys_epoll_wait(epfd:usize,events_ptr:u64,maxevents:i32,timeout:i32)->i64{
      if crate::arch::x86_64::apic::ticks()>=end{return 0}
     }
   } else {
-   crate::task::sleep_until(crate::time::ticks_after_ns(1_000_000));
+   crate::task::sleep_until(crate::time::ticks_after_ns(20_000_000));
   }
  }
 }
-
 const CAP_SETGID:u32=6;const CAP_SETUID:u32=7;const CAP_SYS_CHROOT:u32=18;const CAP_SYS_ADMIN:u32=21;
 fn current_has_cap(cap:u32)->bool{crate::task::with_current_process(|p|p.cap_eff&(1u64<<cap)!=0).unwrap_or(false)}
 fn current_has_initial_cap(cap:u32)->bool{crate::task::with_current_process(|p|p.ns_user==1&&p.cap_eff&(1u64<<cap)!=0).unwrap_or(false)}
@@ -3374,6 +3420,16 @@ fn sys_getsockopt(fd:usize,_level:i32,_optname:i32,optval:u64,optlen:u64)->i64{
   }
   return 0
  }
+ /* SO_SNDBUF=7 / SO_RCVBUF=8: Firefox IPC checks that SO_SNDBUF is > 0
+    when it creates a socketpair channel; report the real stream capacity. */
+ if _level==1&&(_optname==7||_optname==8){
+  if optval!=0 && optlen!=0{
+   let v=crate::socket::CAPACITY as i32;
+   let _=crate::usercopy::copy_to_user(optval as usize,&v.to_ne_bytes());
+   let _=crate::usercopy::copy_to_user(optlen as usize,&4u32.to_ne_bytes());
+  }
+  return 0
+ }
  /* SO_PASSCRED (level SOL_SOCKET=1, optname 16) on AF_UNIX sockets. */
  if _level==1&&_optname==16&&crate::socket::inet_kind(sock).is_none(){
   if optval!=0 && optlen!=0{
@@ -3474,7 +3530,7 @@ fn recv_build_cmsg(msg:u64,anc:crate::socket::AncData,anc_trunc:bool,cloexec:boo
     each carry one ref (sender-side incref, now owned by this function);
     install() consumes that ref into the table slot. On install failure the
     ref is released; already-installed fds are closed. */
- let mut newfds=[0i32;8];
+ let mut newfds=[0i32;crate::socket::ANC_FDS_MAX];
  for i in 0..anc.nfds{
   let fd=crate::task::with_current_process(|pr|{
    let id=anc.fds[i];
@@ -3495,7 +3551,7 @@ fn recv_build_cmsg(msg:u64,anc:crate::socket::AncData,anc_trunc:bool,cloexec:boo
  if anc.nfds>0{
   let need=16+4*anc.nfds;
   if ctl!=0&&off+cmsg_align(need)<=ctl_cap{
-   let mut cmsg=[0u8;16+4*8];
+   let mut cmsg=[0u8;16+4*crate::socket::ANC_FDS_MAX];
    cmsg[0..8].copy_from_slice(&(need as u64).to_ne_bytes());
    cmsg[8..12].copy_from_slice(&SOL_SOCKET_I32.to_ne_bytes());
    cmsg[12..16].copy_from_slice(&SCM_RIGHTS_I32.to_ne_bytes());
@@ -3560,19 +3616,31 @@ fn parse_msghdr_iov(msg:u64)->Result<(u64,u64,u64,usize,i32),i64>{
 fn sys_sendmsg(fd:usize,msg:u64,_flags:i32)->i64{
  let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(_flags as u64)&0x40!=0;
  if netlink_fd(fd){
+  let oid=match fd_id(fd as u64){Some(v)=>v,None=>return errno::neg(errno::EBADF)};
   let (iov,iovlen)=match parse_msghdr_iov(msg){Ok(v)=>(v.2,v.3),Err(e)=>return errno::neg(e)};
   let mut total=0usize;
-  for i in 0..iovlen.min(16){
+  for i in 0..iovlen.min(1024){
    let mut hdr=[0u8;16];
    if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
    total = match total.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
+   if total>512{return errno::neg(errno::EMSGSIZE)}
   }
-  return total as i64;
+  let mut b=[0u8;512];let mut off=0usize;
+  for i in 0..iovlen.min(1024){
+   let mut hdr=[0u8;16];
+   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
+   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap()) as usize;
+   let l=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+   if l==0{continue}
+   if let Err(e)=unsafe{crate::usercopy::copy_from_user(&mut b[off..off+l],base)}{return errno::neg(e)}
+   off+=l;
+  }
+  return match crate::netlink::send(oid,&b[..off]){Ok(_)=>total as i64,Err(e)=>errno::neg(e)};
  }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
  let (name,namelen,iov,iovlen,_flags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let mut total=0usize;
- for i in 0..iovlen.min(16){
+ for i in 0..iovlen.min(1024){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
   total = match total.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
@@ -3582,7 +3650,7 @@ fn sys_sendmsg(fd:usize,msg:u64,_flags:i32)->i64{
  let heap=if total>stack.len(){let p=crate::kheap::kzalloc(total);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
  let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,total)}}else{&mut stack[..total]};
  let mut off=0usize;
- for i in 0..iovlen.min(16){
+ for i in 0..iovlen.min(1024){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg(e)}
   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap()) as usize;
@@ -3617,11 +3685,42 @@ fn sys_sendmsg(fd:usize,msg:u64,_flags:i32)->i64{
 }
 fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  let nonblock=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(flags as u64)&0x40!=0;
- if netlink_fd(fd){return 0;}
+ if netlink_fd(fd){
+  let oid=match fd_id(fd as u64){Some(v)=>v,None=>return errno::neg(errno::EBADF)};
+  let (name,namelen,iov,iovlen,_mf)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+  let mut cap=0usize;
+  for i in 0..iovlen.min(1024){
+   let mut hdr=[0u8;16];
+   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize+i*16){return errno::neg(e)}
+   cap=match cap.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
+  }
+  if cap==0{return 0}
+  let n=core::cmp::min(cap,512);let mut b=[0u8;512];
+  let got=match crate::netlink::recv(oid,&mut b[..n],nonblock){Ok(g)=>g,Err(e)=>return errno::neg(e)};
+  let mut off=0usize;
+  for i in 0..iovlen.min(1024){
+   let mut hdr=[0u8;16];
+   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize+i*16){return errno::neg(e)}
+   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap()) as usize;
+   let l=usize::from_ne_bytes(hdr[8..16].try_into().unwrap());
+   if l==0{continue}
+   let chunk=core::cmp::min(l,got.saturating_sub(off));
+   if chunk>0{if let Err(e)=unsafe{crate::usercopy::copy_to_user(base,&b[off..off+chunk])}{return errno::neg(e)}off+=chunk;}
+  }
+  if name!=0{
+   let mut sa=[0u8;12];sa[0..2].copy_from_slice(&16u16.to_ne_bytes());
+   let want=core::cmp::min(namelen as usize,12);
+   if want>0{let _=unsafe{crate::usercopy::copy_to_user(name as usize,&sa[..want])};}
+   let _=unsafe{crate::usercopy::copy_to_user(msg as usize+8,&(12u32).to_ne_bytes())};
+  }
+  let _=unsafe{crate::usercopy::copy_to_user(msg as usize+40,&0u64.to_ne_bytes())};
+  let _=unsafe{crate::usercopy::copy_to_user(msg as usize+48,&0i32.to_ne_bytes())};
+  return got as i64;
+ }
  let sock=match sock_fd(fd){Ok(s)=>s,Err(e)=>return errno::neg(e)};
- let (name,_namelen,iov,iovlen,_msgflags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
+ let (name,namelen,iov,iovlen,_msgflags)=match parse_msghdr_iov(msg){Ok(v)=>v,Err(e)=>return errno::neg(e)};
  let mut total_cap=0usize;
- for i in 0..iovlen.min(16){
+ for i in 0..iovlen.min(1024){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){return errno::neg(e)}
   total_cap = match total_cap.checked_add(usize::from_ne_bytes(hdr[8..16].try_into().unwrap())){Some(v)=>v,None=>return errno::neg(errno::EINVAL)};
@@ -3632,9 +3731,20 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  let heap=if n>stack.len(){let p=crate::kheap::kzalloc(n);if p.is_null(){return errno::neg(errno::ENOMEM)}Some(p)}else{None};
  let buf=if let Some(p)=heap{unsafe{core::slice::from_raw_parts_mut(p,n)}}else{&mut stack[..n]};
  macro_rules! fail {($e:expr)=>{{if let Some(p)=heap{crate::kheap::kfree(p);}return errno::neg($e);}}}
+ let nb=fd_id(fd as u64).map(crate::fd::is_nonblock).unwrap_or(false)||(flags as u32)&0x40!=0;
+ let mut src_ip=0u32;let mut src_port=0u16;let mut have_src=false;
  let got=if let Some(tcp)=crate::socket::inet_kind(sock){
-  if tcp{match crate::net::tcp_recv(sock-crate::socket::INET_TCP_BASE,buf){Ok(g)=>g,Err(e)=>fail!(e)}}
-  else{match crate::net::udp_recv(sock-crate::socket::INET_UDP_BASE,buf){Ok((g,_,_))=>g,Err(e)=>fail!(e)}}
+  if tcp{
+   let idx=sock-crate::socket::INET_TCP_BASE;
+   if nb&&!crate::net::tcp_readable(idx){fail!(errno::EAGAIN)}
+   let g=match crate::net::tcp_recv(idx,buf){Ok(g)=>g,Err(e)=>fail!(e)};
+   if let Ok((ip,port))=crate::net::tcp_peername(idx){src_ip=ip;src_port=port;have_src=true;}
+   g
+  }else{
+   let idx=sock-crate::socket::INET_UDP_BASE;
+   if nb&&!crate::net::udp_readable(idx){fail!(errno::EAGAIN)}
+   match crate::net::udp_recv(idx,buf){Ok((g,ip,port))=>{src_ip=ip;src_port=port;have_src=true;g},Err(e)=>fail!(e)}
+  }
  }else{
    let (g,anc,anc_trunc)=match crate::socket::recv_anc(sock,buf,nonblock){Ok(v)=>v,Err(e)=>fail!(e)};
    if anc.nfds>0||anc.cred||anc_trunc{
@@ -3651,7 +3761,7 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
  };
  // write iov
  let mut off=0usize;
- for i in 0..iovlen.min(16){
+ for i in 0..iovlen.min(1024){
   let mut hdr=[0u8;16];
   if let Err(e)=crate::usercopy::copy_from_user(&mut hdr,iov as usize + i*16){fail!(e)}
   let base=u64::from_ne_bytes(hdr[0..8].try_into().unwrap());
@@ -3663,13 +3773,17 @@ fn sys_recvmsg(fd:usize,msg:u64,flags:i32)->i64{
    off+=chunk;
   }
  }
- if name!=0{
-  if crate::socket::inet_kind(sock).is_some(){
-   let mut sa=[0u8;16];
-   sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
-   let _=crate::usercopy::copy_to_user(name as usize,&sa[..core::cmp::min(16,usize::from_ne_bytes([0;8]) )]);
-  }
+ if name!=0&&have_src&&crate::socket::inet_kind(sock).is_some(){
+  let mut sa=[0u8;16];
+  sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
+  sa[2..4].copy_from_slice(&src_port.to_be_bytes());
+  sa[4..8].copy_from_slice(&src_ip.to_be_bytes());
+  let want=core::cmp::min(namelen as usize,16);
+  if want>0{if let Err(e)=crate::usercopy::copy_to_user(name as usize,&sa[..want]){fail!(e)}}
+  let actual=16u32;
+  if let Err(e)=crate::usercopy::copy_to_user(msg as usize+8,&actual.to_ne_bytes()){fail!(e)}
  }
+ {let z=0i32;let _=crate::usercopy::copy_to_user(msg as usize+48,&z.to_ne_bytes());}
  if let Some(p)=heap{crate::kheap::kfree(p);}
  got as i64
 }
@@ -3680,7 +3794,8 @@ fn sys_accept4(fd:usize,addr:u64,addrlen:u64,flags:i32)->i64{
 
 static MEMFD_COUNTER:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(1);
 fn sys_memfd_create(name:u64,flags:u64)->i64{
- let _=(name,flags);
+ let _=name;
+ if flags&!3!=0{return errno::neg(errno::EINVAL)}
  let n=MEMFD_COUNTER.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
  let mut path=[0u8;64];
  let prefix=b"/memfd:";
@@ -3692,7 +3807,7 @@ fn sys_memfd_create(name:u64,flags:u64)->i64{
  path[off..off+i].copy_from_slice(&tmp[..i]); off+=i; path[off]=0;
  let p=match core::str::from_utf8(&path[..off]){Ok(v)=>v,Err(_)=>return errno::neg(errno::EINVAL)};
  let _=crate::vfs::create(p,0o666);
- match crate::fd::create_open(p,0o666){Ok(fd)=>fd as i64,Err(e)=>errno::neg(e)}
+ match crate::fd::create_open(p,0o666){Ok(fd)=>{if flags&1!=0{let _=crate::task::with_current_process(|pr|pr.fds.set_close_exec(fd as usize,true));}fd as i64},Err(e)=>errno::neg(e)}
 }
 
 fn sys_sendmmsg(fd:usize,msgvec:u64,vlen:u32,flags:i32)->i64{

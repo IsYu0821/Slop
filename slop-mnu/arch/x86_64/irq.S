@@ -5,6 +5,10 @@
 #endif
 apic_timer_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_1
+    swapgs
+.Lirq_swap_in_1:
     /* An interrupt can preempt user code and return to it, and it can also
        preempt kernel code in the middle of an SSE computation. Save the SSE
        register file around the handler; context switches save their own
@@ -114,6 +118,10 @@ apic_timer_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_2
+    swapgs
+.Lirq_swap_out_2:
     iretq
 #ifdef __ELF__
 .size apic_timer_entry,.-apic_timer_entry
@@ -126,6 +134,10 @@ apic_timer_entry:
 #endif
 apic_resched_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_3
+    swapgs
+.Lirq_swap_in_3:
     /* A reschedule IPI can preempt kernel code with live SSE state, so the
        register file is saved around the handler exactly like the timer. */
     sub $256, %rsp
@@ -223,6 +235,10 @@ apic_resched_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_4
+    swapgs
+.Lirq_swap_out_4:
     iretq
 #ifdef __ELF__
 .size apic_resched_entry,.-apic_resched_entry
@@ -235,6 +251,10 @@ apic_resched_entry:
 #endif
 irq_test_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_5
+    swapgs
+.Lirq_swap_in_5:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -303,6 +323,10 @@ irq_test_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_6
+    swapgs
+.Lirq_swap_out_6:
     iretq
 #ifdef __ELF__
 .size irq_test_entry,.-irq_test_entry
@@ -315,6 +339,10 @@ irq_test_entry:
 #endif
 irq_test2_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_7
+    swapgs
+.Lirq_swap_in_7:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -383,6 +411,10 @@ irq_test2_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_8
+    swapgs
+.Lirq_swap_out_8:
     iretq
 #ifdef __ELF__
 .size irq_test2_entry,.-irq_test2_entry
@@ -395,6 +427,10 @@ irq_test2_entry:
 #endif
 irq_msi0_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_9
+    swapgs
+.Lirq_swap_in_9:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -463,6 +499,10 @@ irq_msi0_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_10
+    swapgs
+.Lirq_swap_out_10:
     iretq
 #ifdef __ELF__
 .size irq_msi0_entry,.-irq_msi0_entry
@@ -475,6 +515,10 @@ irq_msi0_entry:
 #endif
 irq_msi1_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_11
+    swapgs
+.Lirq_swap_in_11:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -543,6 +587,10 @@ irq_msi1_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_12
+    swapgs
+.Lirq_swap_out_12:
     iretq
 #ifdef __ELF__
 .size irq_msi1_entry,.-irq_msi1_entry
@@ -555,6 +603,10 @@ irq_msi1_entry:
 #endif
 irq_msi2_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_13
+    swapgs
+.Lirq_swap_in_13:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -623,6 +675,10 @@ irq_msi2_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_14
+    swapgs
+.Lirq_swap_out_14:
     iretq
 #ifdef __ELF__
 .size irq_msi2_entry,.-irq_msi2_entry
@@ -635,6 +691,10 @@ irq_msi2_entry:
 #endif
 irq_msi3_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_15
+    swapgs
+.Lirq_swap_in_15:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -703,6 +763,10 @@ irq_msi3_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_16
+    swapgs
+.Lirq_swap_out_16:
     iretq
 #ifdef __ELF__
 .size irq_msi3_entry,.-irq_msi3_entry
@@ -715,6 +779,10 @@ irq_msi3_entry:
 #endif
 irq_msi4_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_17
+    swapgs
+.Lirq_swap_in_17:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -783,6 +851,10 @@ irq_msi4_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_18
+    swapgs
+.Lirq_swap_out_18:
     iretq
 #ifdef __ELF__
 .size irq_msi4_entry,.-irq_msi4_entry
@@ -795,6 +867,10 @@ irq_msi4_entry:
 #endif
 irq_msi5_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_19
+    swapgs
+.Lirq_swap_in_19:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -863,6 +939,10 @@ irq_msi5_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_20
+    swapgs
+.Lirq_swap_out_20:
     iretq
 #ifdef __ELF__
 .size irq_msi5_entry,.-irq_msi5_entry
@@ -875,6 +955,10 @@ irq_msi5_entry:
 #endif
 irq_msi6_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_21
+    swapgs
+.Lirq_swap_in_21:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -943,6 +1027,10 @@ irq_msi6_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_22
+    swapgs
+.Lirq_swap_out_22:
     iretq
 #ifdef __ELF__
 .size irq_msi6_entry,.-irq_msi6_entry
@@ -955,6 +1043,10 @@ irq_msi6_entry:
 #endif
 irq_msi7_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_23
+    swapgs
+.Lirq_swap_in_23:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -1023,6 +1115,10 @@ irq_msi7_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_24
+    swapgs
+.Lirq_swap_out_24:
     iretq
 #ifdef __ELF__
 .size irq_msi7_entry,.-irq_msi7_entry
@@ -1033,6 +1129,10 @@ irq_msi7_entry:
 #endif
 irq_intx_entry:
     cld
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_in_25
+    swapgs
+.Lirq_swap_in_25:
     sub $256, %rsp
     movups %xmm0,0(%rsp)
     movups %xmm1,16(%rsp)
@@ -1101,6 +1201,10 @@ irq_intx_entry:
     movups 224(%rsp),%xmm14
     movups 240(%rsp),%xmm15
     add $256, %rsp
+    testb $3, 8(%rsp)
+    jz .Lirq_swap_out_26
+    swapgs
+.Lirq_swap_out_26:
     iretq
 #ifdef __ELF__
 .size irq_intx_entry,.-irq_intx_entry

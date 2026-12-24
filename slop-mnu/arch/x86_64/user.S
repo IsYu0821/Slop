@@ -13,6 +13,7 @@ enter_user_asm:
     push %rdx
     push %rcx
     push %rdi
+    swapgs
     iretq
 #ifdef __ELF__
 .size enter_user_asm,.-enter_user_asm
@@ -47,6 +48,7 @@ resume_user_asm:
     mov 80(%rdi), %rsi
     mov 96(%rdi), %rax
     mov 88(%rdi), %rdi
+    swapgs
     iretq
 #ifdef __ELF__
 .size resume_user_asm,.-resume_user_asm
