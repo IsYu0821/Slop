@@ -1,10 +1,12 @@
 use crate::{boot::MemoryRegion,sync::SpinLock};
 pub const PAGE_SIZE:u64=4096;pub const USABLE:u32=1;const MAX_RANGES:usize=128;const RECYCLED:usize=262_144;/* Frames are refcounted for correct COW/MAP_SHARED lifetime. Cover
-   the full supported guest RAM range (up to 4 GiB = 1<<20 frames);
-   REFCOUNTS is 2 MiB of BSS. Frames beyond this (unsupported huge
-   RAM) are treated as untracked and never freed by release_frame, so
-   a mapping is never freed while still referenced. */
-const MAX_FRAMES:usize=1<<20;
+   16 GiB of physical frames (1<<22 frames); REFCOUNTS is 8 MiB of BSS.
+   QEMU's q35 memory map places RAM above the 4 GiB PCI hole even for a
+   4 GiB guest, so coverage must extend past 4 GiB or COW frames there
+   become untracked. Frames beyond this are treated as untracked and never
+   freed by release_frame, so a mapping is never freed while still
+   referenced. */
+const MAX_FRAMES:usize=1<<22;
 #[derive(Clone,Copy)]struct Range{next:u64,end:u64}const EMPTY:Range=Range{next:0,end:0};
 struct State{ranges:[Range;MAX_RANGES],len:usize,cursor:usize,total:u64,free:[u64;RECYCLED],free_len:usize}
 static ALLOC:SpinLock<State>=SpinLock::new(State{ranges:[EMPTY;MAX_RANGES],len:0,cursor:0,total:0,free:[0;RECYCLED],free_len:0});

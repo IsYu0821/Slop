@@ -597,10 +597,11 @@ pub fn unlink(path:&str)->Result<()>{
  Ok(())
 }
 pub fn mkdir(path:&str,mode:u32)->Result<Inode>{
+   let (uid,gid)=current_fsids();
    let ns=current_mount_ns();let _topology=topology_guard();
    let route=route_path(path,ns);
   if route.ro{return Err(errno::EROFS)}
-  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node(route.fs_id,rel,path,S_IFDIR|mode&0o777,0,None)},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext2::mkdir_path(rel,mode&0o7777)},Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext4::mkdir_path(rel,mode&0o7777)},None=>{}}
+  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node_owned(route.fs_id,rel,path,S_IFDIR|mode&0o777,0,None,uid,gid)},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext2::mkdir_path(rel,mode&0o7777)},Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext4::mkdir_path(rel,mode&0o7777)},None=>{}}
   let mut m=ROOT.lock();
  if !path.starts_with('/')||path.as_bytes().contains(&0){return Err(errno::EINVAL)}
  if m.len>=MAX_NODES{return Err(errno::ENOSPC)}
@@ -610,7 +611,6 @@ pub fn mkdir(path:&str,mode:u32)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1];name[..name_len].copy_from_slice(path.as_bytes());
   let now=now_realtime_ns();
-  let (uid,gid)=current_fsids();
    let node=Inode{ino,mode:S_IFDIR|mode&0o777,uid,gid,size:0,capacity:0,data:core::ptr::null_mut(),rdev:0,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len,atime_ns:now,mtime_ns:now,ctime_ns:now,nlink:2};
  let idx=m.len; m.nodes[idx]=node;
  m.len+=1;
@@ -1201,10 +1201,11 @@ fn proc_lookup(path:&str)->Result<Inode>{
 pub fn symlink(target:&str,path:&str)->Result<Inode>{
   if !path.starts_with('/')||path.as_bytes().contains(&0){return Err(errno::EINVAL)}
   if target.len()>4095{return Err(errno::ENAMETOOLONG)}
+  let (uid,gid)=current_fsids();
   let ns=current_mount_ns();let _topology=topology_guard();
   let route=route_path(path,ns);
   if route.ro{return Err(errno::EROFS)}
-  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node(route.fs_id,rel,path,S_IFLNK|0o777,0,Some(target.as_bytes()))},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;crate::ext2::symlink_path(rel,target)?;return lookup(path)},Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext4::symlink_path(rel,target)},None=>{}}
+  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node_owned(route.fs_id,rel,path,S_IFLNK|0o777,0,Some(target.as_bytes()),uid,gid)},Some(MountKind::Ext2)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;crate::ext2::symlink_path(rel,target)?;return lookup(path)},Some(MountKind::Ext4)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return crate::ext4::symlink_path(rel,target)},None=>{}}
   let mut m=ROOT.lock();
  if m.len>=MAX_NODES{return Err(errno::ENOSPC)}
  if m.nodes[..m.len].iter().any(|n|&n.name[..n.name_len]==path.as_bytes()){return Err(errno::EEXIST)}
@@ -1215,7 +1216,6 @@ pub fn symlink(target:&str,path:&str)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1]; let nl=path.len(); name[..nl].copy_from_slice(path.as_bytes());
   let now=now_realtime_ns();
-  let (uid,gid)=current_fsids();
    let node=Inode{ino,mode:S_IFLNK|0o777,uid,gid,size:tb.len() as u64,capacity:tb.len() as u64,data:phys_to_virt(frame)as*mut u8,rdev:0,pages:[phys_to_virt(frame),0,0,0,0,0,0,0],indirect:0,dindirect:0,npages:1,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now,nlink:1};
  let idx=m.len; m.nodes[idx]=node; m.len+=1;
  Ok(node)
@@ -1600,10 +1600,11 @@ pub fn write_off(inode:Inode,off:u64,src:&[u8])->Result<usize>{
 
 pub fn mknod(path:&str,mode:u32,rdev:u64)->Result<Inode>{
    if !path.starts_with('/')||path.as_bytes().contains(&0){return Err(errno::EINVAL)}
+   let (uid,gid)=current_fsids();
    let ns=current_mount_ns();let _topology=topology_guard();
    let route=route_path(path,ns);
   if route.ro{return Err(errno::EROFS)}
-  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node(route.fs_id,rel,path,mode,rdev,None)},Some(MountKind::Ext2)=>return Err(errno::EROFS),Some(MountKind::Ext4)=>return Err(errno::EROFS),None=>{}}
+  match route.kind{Some(MountKind::Tmpfs)=>{let rel=core::str::from_utf8(&route.relative[..route.rlen]).map_err(|_|errno::EINVAL)?;return tmpfs_add_node_owned(route.fs_id,rel,path,mode,rdev,None,uid,gid)},Some(MountKind::Ext2)=>return Err(errno::EROFS),Some(MountKind::Ext4)=>return Err(errno::EROFS),None=>{}}
   let mut m=ROOT.lock();
  if m.len>=MAX_NODES{return Err(errno::ENOSPC)}
  if m.nodes[..m.len].iter().any(|n|&n.name[..n.name_len]==path.as_bytes()){return Err(errno::EEXIST)}
@@ -1612,7 +1613,6 @@ pub fn mknod(path:&str,mode:u32,rdev:u64)->Result<Inode>{
  let ino=alloc_root_ino();
  let mut name=[0u8;NAME_MAX+1];name[..nl].copy_from_slice(path.as_bytes());
    let now=now_realtime_ns();
-   let (uid,gid)=current_fsids();
    let node=Inode{ino,mode,uid,gid,size:0,capacity:0,data:core::ptr::null_mut(),rdev,pages:[0;8],indirect:0,dindirect:0,npages:0,name,name_len:nl,atime_ns:now,mtime_ns:now,ctime_ns:now,nlink:1};
  let idx=m.len; m.nodes[idx]=node; m.len+=1;
  Ok(node)

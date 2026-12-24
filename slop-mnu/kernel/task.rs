@@ -149,6 +149,8 @@ static RUNQ_YIELD_CURRENT_PID:AtomicU32=AtomicU32::new(0);
 static DEFER_SYSCALL_YIELD:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 static GROUP_EXIT_PENDING:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 static GROUP_EXIT_CODE:[AtomicI32;MAX_TASKS]=[const{AtomicI32::new(0)};MAX_TASKS];
+static GROUP_EXIT_SIGNAL:[AtomicU32;MAX_TASKS]=[const{AtomicU32::new(0)};MAX_TASKS];
+static GROUP_EXIT_VECTOR:[AtomicU64;MAX_TASKS]=[const{AtomicU64::new(0)};MAX_TASKS];
 static GROUP_EXIT_ACTIVE:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 static CHILD_SET_TID_PENDING:[AtomicBool;MAX_TASKS]=[const{AtomicBool::new(false)};MAX_TASKS];
 static CHILD_SET_TID_ADDR:[AtomicU64;MAX_TASKS]=[const{AtomicU64::new(0)};MAX_TASKS];
@@ -536,10 +538,17 @@ fn reserve_slot(c:usize)->Result<(usize,u32),i64>{
    released. Its CPU time folds into its thread-group leader, matching
    Linux's per-process accounting. */
 fn reap_thread_slot(c:usize)->Result<usize,i64>{
- let (victim,tgid)={
+ let (victim,tgid)=loop{
   let mut s=SCHED.lock();
   match (1..MAX_TASKS).find(|&i|s.tasks[i].state==State::Zombie&&s.tasks[i].is_thread){
-   Some(i)=>{let t=s.tasks[i];s.tasks[i]=EMPTY;s.tasks[i].state=State::Sleeping;s.tasks[i].wake_tick=u64::MAX;TASK_OWNER[i].store(c as u32,Ordering::Release);(i,t.tgid)}
+   Some(i)=>{
+    /* A zombie stays on its CPU until schedule() finishes the switch to
+       another stack and the post-switch hook releases ownership. Do not
+       recycle its kernel stack while that CPU may still be executing on
+       it. */
+    if TASK_OWNER[i].load(Ordering::Acquire)!=NO_OWNER{drop(s);core::hint::spin_loop();continue}
+    let t=s.tasks[i];s.tasks[i]=EMPTY;s.tasks[i].state=State::Sleeping;s.tasks[i].wake_tick=u64::MAX;TASK_OWNER[i].store(c as u32,Ordering::Release);break (i,t.tgid)
+   }
    None=>return Err(crate::errno::EAGAIN),
   }
   };
@@ -563,6 +572,8 @@ fn publish_spawn(slot:usize,task:Task,child_set_tid:u64){
  DEFER_SYSCALL_YIELD[slot].store(false,Ordering::Relaxed);
  GROUP_EXIT_PENDING[slot].store(false,Ordering::Relaxed);
  GROUP_EXIT_CODE[slot].store(0,Ordering::Relaxed);
+ GROUP_EXIT_SIGNAL[slot].store(0,Ordering::Relaxed);
+ GROUP_EXIT_VECTOR[slot].store(0,Ordering::Relaxed);
  GROUP_EXIT_ACTIVE[slot].store(false,Ordering::Relaxed);
  CHILD_SET_TID_ADDR[slot].store(child_set_tid,Ordering::Relaxed);
  CHILD_SET_TID_PENDING[slot].store(child_set_tid!=0,Ordering::Release);
@@ -695,7 +706,7 @@ extern "sysv64" fn kernel_thread_trampoline()->!{
  crate::println!("smp: DOUBLE-KTHREAD cpu={} slot={} pid={} state={} owner={:#x} cur0={} cur1={}",
   c,slot,pid,state,owner,SCHED.lock().cpu_current[0],SCHED.lock().cpu_current[1]);
  crate::arch::halt()}
-pub fn yield_now(){schedule(false);}
+pub fn yield_now(){exit_group_pending();schedule(false);}
 /* Soft-lockup detector. A CPU that keeps running kernel code without a
    syscall entry or a reschedule for SOFTLOCKUP_TICKS timer ticks is wedged
    (no preemption point is reached); report the last syscall and the futex
@@ -1269,16 +1280,19 @@ fn wake_group_exit_leader(tgid:u32){
  }else{false}};
  if woke{kick_others();poke_idle(c)}
 }
-pub fn take_group_exit()->Option<(i32,bool)>{
+pub fn take_group_exit()->Option<(i32,u8,u64,bool)>{
  let c=cpu();if c>=NCPU{return None}
  let slot=CPU_CUR[c].load(Ordering::Acquire) as usize;if slot>=MAX_TASKS{return None}
  if !GROUP_EXIT_PENDING[slot].swap(false,Ordering::AcqRel){return None}
  let code=GROUP_EXIT_CODE[slot].load(Ordering::Relaxed);
+ let sig=GROUP_EXIT_SIGNAL[slot].load(Ordering::Relaxed) as u8;
+ let vector=GROUP_EXIT_VECTOR[slot].load(Ordering::Relaxed);
  let is_thread={let s=SCHED.lock();s.tasks[slot].is_thread};
- Some((code,is_thread))
+ Some((code,sig,vector,is_thread))
 }
-pub fn exit_group_pending(){if let Some((code,is_thread))=take_group_exit(){if is_thread{exit(code)}else{exit_group(code)}}}
-pub fn exit_group(code:i32)->!{
+pub fn exit_group_pending(){if let Some((code,sig,vector,is_thread))=take_group_exit(){if is_thread{exit(code)}else{exit_group_with(code,sig,vector)}}}
+pub fn exit_group(code:i32)->!{exit_group_with(code,0,0)}
+fn exit_group_with(code:i32,signal:u8,vector:u64)->!{
  let c=cpu();let (slot,tgid,is_thread,leader_slot)={let s=SCHED.lock();let slot=s.cpu_current[c];if slot==IDLE_USIZE{crate::arch::halt()}let tgid=s.tasks[slot].tgid;let leader=(0..MAX_TASKS).find(|&i|s.tasks[i].pid==tgid&&!s.tasks[i].is_thread&&s.tasks[i].state!=State::Unused).unwrap_or(slot);(slot,tgid,s.tasks[slot].is_thread,leader)};
  GROUP_EXIT_ACTIVE[leader_slot].store(true,Ordering::Release);
  {
@@ -1287,6 +1301,8 @@ pub fn exit_group(code:i32)->!{
    let t=&mut s.tasks[i];
    if t.tgid!=tgid||t.state==State::Unused||t.state==State::Zombie{continue}
    GROUP_EXIT_CODE[i].store(code,Ordering::Relaxed);
+   GROUP_EXIT_SIGNAL[i].store(signal as u32,Ordering::Relaxed);
+   GROUP_EXIT_VECTOR[i].store(vector,Ordering::Relaxed);
    GROUP_EXIT_PENDING[i].store(true,Ordering::Release);
    if t.state==State::Sleeping||t.state==State::Stopped{t.state=State::Runnable;t.wake_tick=0;t.wake_pending=false;RUNQ_PUSH.fetch_add(1,Ordering::Relaxed);}
   }
@@ -1294,9 +1310,42 @@ pub fn exit_group(code:i32)->!{
  kick_others();poke_idle(c);
  if is_thread{exit(code)}
  GROUP_EXIT_PENDING[slot].store(false,Ordering::Release);
- while thread_count(tgid)>1{block_current()}
+ /* Wait for every sibling to become Zombie AND finish switching off its
+    kernel stack before tearing down the shared address space. A thread
+    sets Zombie before it leaves its CPU; its post-switch hook releases
+    TASK_OWNER only after the old stack is no longer live. */
+ loop{
+  let(live,all_off)={
+   let s=SCHED.lock();let mut live=0usize;let mut off=true;
+   for i in 0..MAX_TASKS{
+    if i==slot{continue}
+    let t=&s.tasks[i];
+    if t.tgid!=tgid||t.state==State::Unused{continue}
+    if t.state==State::Zombie{
+     if TASK_OWNER[i].load(Ordering::Acquire)!=NO_OWNER{off=false}
+    }else{live+=1;off=false;}
+   }
+   (live,off)
+  };
+  if live==0&&all_off{break}
+  if live==0{core::hint::spin_loop();continue}
+  block_current();
+ }
  GROUP_EXIT_ACTIVE[leader_slot].store(false,Ordering::Release);
- exit(code)
+ exit_task(code,signal,vector)
+}
+fn exit_task(code:i32,signal:u8,vector:u64)->!{
+ let is_thread={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{crate::arch::halt()}s.tasks[m].is_thread};
+ clear_child_tid_current();robust_exit();
+ if is_thread{
+  crate::println!("thread {} exited {}",current_pid(),code);
+  finish(code,0);
+ }
+ if signal!=0{crate::println!("task {} terminated by signal {}",current_pid(),signal);}
+ else{crate::println!("task {} exited {}",current_pid(),code);}
+ let tail=with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,vector)});
+ if let Some(t)=tail{t.finish();}
+ finish(code,signal)
 }
 
 fn finish(code:i32,signal:u8)->!{{
@@ -1413,20 +1462,9 @@ fn clear_child_tid_current(){
  let ctid=with_current_process(|p|{let v=p.clear_child_tid;p.clear_child_tid=0;v}).unwrap_or(0);
  if ctid!=0{let zero=0u32;let _=crate::usercopy::copy_to_user(ctid as usize,&zero.to_ne_bytes());let _=crate::futex::wake(ctid,1,crate::futex::FUTEX_BITSET_MATCH_ANY);}
 }
-pub fn exit(code:i32)->!{
- let is_thread={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{crate::arch::halt()}s.tasks[m].is_thread};
- if is_thread{
-  clear_child_tid_current();
-  robust_exit();
-  crate::println!("thread {} exited {}",current_pid(),code);
-  finish(code,0);
- }
-  clear_child_tid_current();robust_exit();crate::println!("task {} exited {}",current_pid(),code);
-  let tail=with_current_process(|proc|{crate::println!("task exited status={}",code);proc.teardown_exit(code,0)});
-  if let Some(t)=tail{t.finish();}
-  finish(code,0)}
+pub fn exit(code:i32)->!{exit_task(code,0,0)}
 /* Kills the current task as if terminated by sig; wait status reports the signal. */
-pub fn exit_signal(sig:i32)->!{clear_child_tid_current();robust_exit();crate::println!("task {} terminated by signal {}",current_pid(),sig);let tail=with_current_process(|proc|proc.teardown_exit(128+sig,sig as u64));if let Some(t)=tail{t.finish();}finish(128+sig,sig as u8)}
+pub fn exit_signal(sig:i32)->!{exit_group_with(128+sig,sig as u8,sig as u64)}
 pub fn stack_guard(){
  let r:u64;unsafe{core::arch::asm!("mov {}, rsp",out(reg)r,options(nostack,preserves_flags));}
  let top=current_kernel_stack_top();
@@ -1436,7 +1474,7 @@ pub fn stack_guard(){
   crate::arch::halt();
  }
 }
-pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{clear_child_tid_current();robust_exit();crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);let tail=with_current_process(|proc|proc.teardown_exit(128+11,vector));if let Some(t)=tail{t.finish();}finish(128+11,11)}
+pub fn exit_fault(vector:u64,error:u64,rip:u64,cr2:u64)->!{crate::println!("user fault vector={} error={:#x} rip={:#x} cr2={:#x}",vector,error,rip,cr2);exit_group_with(128+11,11,vector)}
 /* Post-switch hook, called from switch_context on the incoming stack right
    after the new rsp is loaded. Completes the outgoing task's transition: a
    yielding task becomes Runnable and ownership is released. Doing this here
@@ -1494,12 +1532,12 @@ fn schedule(blocked:bool){
   let old=s.cpu_current[cpu];
   /* The idle loop never schedules: it claims directly. */
   if old==IDLE_USIZE{return}
-  /* A dead or reaped task never resumes: abandon its stack without saving.
-     No hook runs on the nosave path, so ownership is released here; a
-     Zombie/Unused slot is never claimable, so this cannot race. */
+  /* A dead task never resumes. Its slot must stay owned until the switch
+     to another stack has committed, otherwise a reaper on another CPU
+     could recycle the kernel stack while this CPU is still using it. The
+     post-switch hook releases ownership after the stack switch. */
   if s.tasks[old].state==State::Zombie||s.tasks[old].state==State::Unused{
    abandon_old=true;
-   TASK_OWNER[old].store(NO_OWNER,Ordering::Release);
   }
   /* The user RSP is process-wide state in the syscall path; park the outgoing
      task's copy so a resuming thread restores its own. The other per-CPU
@@ -1561,10 +1599,8 @@ fn schedule(blocked:bool){
       and owned until the switch commits, so no other CPU can claim a
       task whose old stack is still live. The hook (not here) moves a
       yielding task back to Runnable and releases ownership. */
-   if !abandon_old{
-    SWITCH_OLD[cpu].store(old as u32,Ordering::Release);
-    SWITCH_YIELD[cpu].store(!blocked,Ordering::Release);
-   }
+   SWITCH_OLD[cpu].store(old as u32,Ordering::Release);
+   SWITCH_YIELD[cpu].store(!blocked&&!abandon_old,Ordering::Release);
    sw_old=&mut s.tasks[old].rsp as *mut u64;
    /* A parked task keeps its user SSE file intact: divert the switch save
       to scratch instead of overwriting it with kernel scratch. */
@@ -1585,10 +1621,8 @@ fn schedule(blocked:bool){
       the nosave path runs no hook). */
    s.cpu_current[cpu]=IDLE_USIZE;
    CPU_CUR[cpu].store(IDLE_U32,Ordering::Release);
-   if !abandon_old{
-    SWITCH_OLD[cpu].store(old as u32,Ordering::Release);
-    SWITCH_YIELD[cpu].store(false,Ordering::Release);
-   }
+   SWITCH_OLD[cpu].store(old as u32,Ordering::Release);
+   SWITCH_YIELD[cpu].store(false,Ordering::Release);
    sw_old=&mut s.tasks[old].rsp as *mut u64;
    sw_old_fpu=if s.tasks[old].sc_fpu_parked{scratch_fpu(cpu)}else{s.tasks[old].fpu};
    to_idle=true;
@@ -1598,18 +1632,13 @@ fn schedule(blocked:bool){
    unsafe{crate::arch::x86_64::syscall::write_user_rsp(0)};
   unsafe{apply_idle_state(cpu)};
   let idle_rsp=unsafe{IDLE_CTX_RSP[cpu]};
-  if abandon_old{
-   unsafe{switch_context_nosave(idle_rsp,sw_old_fpu,idle_fpu(cpu))};
-  }else{
-   unsafe{switch_context(sw_old,idle_rsp,sw_old_fpu,idle_fpu(cpu))};
-  }
+  unsafe{switch_context(sw_old,idle_rsp,sw_old_fpu,idle_fpu(cpu))};
   return;
  }
    if let Some(nt)=next_task{
    PID.store(nt.pid,Ordering::Relaxed);
    unsafe{restore_task_state(nt);apply_arch_state(cpu,nt);
-   if abandon_old{switch_context_nosave(nt.rsp,sw_old_fpu,nt.fpu)}
-   else{switch_context(sw_old,sw_new_rsp,sw_old_fpu,sw_new_fpu)}}
+   switch_context(sw_old,sw_new_rsp,sw_old_fpu,sw_new_fpu)}
  }
 }
 
@@ -1654,8 +1683,27 @@ pub fn reap_child(pid_sel:i64,nohang:bool)->Result<WaitOutcome,i64>{reap_child_o
 pub fn reap_child_opts(pid_sel:i64,nohang:bool,untraced:bool,continued:bool)->Result<WaitOutcome,i64>{
  let me=current_tgid();let(pslot,my_pgid)={let s=SCHED.lock();let m=s.cpu_current[cpu()];if m==IDLE_USIZE{return Err(crate::errno::ECHILD)}(m,s.tasks[m].pgid)};
  let matches=|t:&Task|t.ppid==me&&(pid_sel==-1||(pid_sel==0&&t.pgid==my_pgid)||(pid_sel>0&&t.pid==pid_sel as u32)||(pid_sel< -1&&t.pgid==(-pid_sel) as u32));
+ let c=cpu();
+ loop{
  let mut s=SCHED.lock();
- if let Some(slot)=s.tasks.iter().position(|t|t.state==State::Zombie&&matches(t)){let t=s.tasks[slot];s.tasks[slot]=EMPTY;TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);drop(s);KERNEL_ENTRIES.lock()[slot]=None;USER_STARTS.lock()[slot]=None;FORK_RESUMES.lock()[slot]=None;let(utime,stime)={let mut procs=PROCS.lock();let times=procs[slot].take().map(|p|(p.utime_ns.saturating_add(p.cutime_ns),p.stime_ns.saturating_add(p.cstime_ns))).unwrap_or((0,0));if !t.is_thread{if let Some(pp)=procs[pslot].as_mut(){pp.cutime_ns=pp.cutime_ns.saturating_add(times.0);pp.cstime_ns=pp.cstime_ns.saturating_add(times.1);}}times};return Ok(WaitOutcome::Reaped(t.pid,encode_status(t),utime,stime))}
+ if let Some(slot)=s.tasks.iter().position(|t|t.state==State::Zombie&&matches(t)){
+  if TASK_OWNER[slot].load(Ordering::Acquire)!=NO_OWNER{
+   /* The exiting task sets Zombie before switching off its kernel stack.
+      Wait for the post-switch hook to release ownership before touching
+      the slot; it will do so without needing another wake from us. */
+   drop(s);core::hint::spin_loop();continue
+  }
+  let t=s.tasks[slot];
+  /* Reserve the slot while its Process word and per-slot tables are
+     detached: leaving it Unused here lets another CPU reserve and publish
+     a new process before we take the old Process, corrupting the new one. */
+  s.tasks[slot]=EMPTY;s.tasks[slot].state=State::Sleeping;s.tasks[slot].wake_tick=u64::MAX;TASK_OWNER[slot].store(c as u32,Ordering::Release);
+  drop(s);
+  KERNEL_ENTRIES.lock()[slot]=None;USER_STARTS.lock()[slot]=None;FORK_RESUMES.lock()[slot]=None;
+  let(utime,stime)={let mut procs=PROCS.lock();let times=procs[slot].take().map(|p|(p.utime_ns.saturating_add(p.cutime_ns),p.stime_ns.saturating_add(p.cstime_ns))).unwrap_or((0,0));if !t.is_thread{if let Some(pp)=procs[pslot].as_mut(){pp.cutime_ns=pp.cutime_ns.saturating_add(times.0);pp.cstime_ns=pp.cstime_ns.saturating_add(times.1);}}times};
+  let mut s=SCHED.lock();s.tasks[slot]=EMPTY;TASK_OWNER[slot].store(NO_OWNER,Ordering::Release);drop(s);
+  return Ok(WaitOutcome::Reaped(t.pid,encode_status(t),utime,stime))
+ }
  if untraced{
   if let Some(t)=s.tasks.iter().find(|t|t.state==State::Stopped&&matches(t)){let pid=t.pid;let sig=t.stop_sig;drop(s);return Ok(WaitOutcome::Stopped(pid,encode_stopped(sig)))}
  }
@@ -1664,7 +1712,8 @@ pub fn reap_child_opts(pid_sel:i64,nohang:bool,untraced:bool,continued:bool)->Re
  }
  let has_child=s.tasks.iter().any(|t|t.state!=State::Unused&&matches(t));drop(s);
  if !has_child{return Err(crate::errno::ECHILD)}
- if nohang{Ok(WaitOutcome::NoHang)}else{Ok(WaitOutcome::Blocked)}
+ if nohang{return Ok(WaitOutcome::NoHang)}else{return Ok(WaitOutcome::Blocked)}
+ }
 }
 pub fn wait_child(child_pid:u32)->Result<i32,i64>{loop{match reap_child(child_pid as i64,false)?{WaitOutcome::Reaped(_,code,_,_)=>return Ok(code),_=>{defer_current_syscall_yield(true);yield_now();defer_current_syscall_yield(false);/* Idle until the next interrupt after returning from a child yield. The wait hint keeps this kernel task out of syscall-return preemption while the child runs. */unsafe{core::arch::asm!("sti","hlt","cli",options(nomem,nostack));}}}}}
 pub fn scheduler_self_test()->Result<(),&'static str>{static A:AtomicU32=AtomicU32::new(0);static B:AtomicU32=AtomicU32::new(0);static TLS_OK:AtomicU32=AtomicU32::new(0);static CPU_A:AtomicU32=AtomicU32::new(0xFFFF_FFFF);static CPU_B:AtomicU32=AtomicU32::new(0xFFFF_FFFF);fn a(){CPU_A.store(cpu() as u32,Ordering::Relaxed);set_current_fs_base(0x1000);A.fetch_add(1,Ordering::Relaxed);yield_now();if unsafe{crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_FS_BASE)}==0x1000{TLS_OK.fetch_add(1,Ordering::Relaxed);}A.fetch_add(1,Ordering::Relaxed);}fn b(){CPU_B.store(cpu() as u32,Ordering::Relaxed);set_current_fs_base(0x2000);B.fetch_add(1,Ordering::Relaxed);yield_now();if unsafe{crate::arch::x86_64::msr::rdmsr(crate::arch::x86_64::msr::IA32_FS_BASE)}==0x2000{TLS_OK.fetch_add(1,Ordering::Relaxed);}B.fetch_add(1,Ordering::Relaxed);}spawn_kernel(a).map_err(|_|"spawn A failed")?;spawn_kernel(b).map_err(|_|"spawn B failed")?; for _ in 0..8{yield_now();if A.load(Ordering::Relaxed)==2&&B.load(Ordering::Relaxed)==2&&TLS_OK.load(Ordering::Relaxed)==2{let ca=wait_child(2).map_err(|_|"reap A failed")?;let cb=wait_child(3).map_err(|_|"reap B failed")?;if ca!=0||cb!=0{return Err("unexpected child status")}let stats=resource_stats();if stats.active!=1||stats.zombies!=0||stats.unused!=MAX_TASKS-1{return Err("task slots not reclaimed after wait")}crate::println!("scheduler: context, FS base and zombie reap self-test passed cpu_a={} cpu_b={}",CPU_A.load(Ordering::Relaxed),CPU_B.load(Ordering::Relaxed));crate::println!("resources: tasks active={} zombies={} unused={}",stats.active,stats.zombies,stats.unused);return Ok(())}}

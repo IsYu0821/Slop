@@ -328,17 +328,25 @@ pub fn restore_frame()->Result<(),i64>{
  if rsp<0x1000||rsp>=crate::usercopy::USER_MAX as u64{return Err(crate::errno::EFAULT)}
  /* Without SA_RESTART the interrupted syscall ends with EINTR: the user
     sees the error instead of the syscall running again. With SA_RESTART the
-    syscall number stays in RAX and the user repeats the call. */
+    instruction pointer is rewound so the syscall instruction runs again. */
  let (restart,syscall_no,result)=task::with_current_process(|p|(p.sig_restart,p.sig_syscall,p.sig_result)).unwrap_or((false,0,0));
- /* A handler with SA_RESTART repeats the interrupted syscall: the syscall
-    number stays in RAX so the user repeats the call. Every other handler
-    leaves the syscall result in RAX, which is EINTR when the syscall was
-    interrupted. */
- let rax=if restart{syscall_no}else{result as u64};
+ /* Linux SA_RESTART re-executes the interrupted syscall transparently:
+    rewind RIP over the two-byte `syscall` instruction and put the syscall
+    number back in RAX. Returning the number to userspace as a syscall
+    result makes wrappers treat it as a successful positive return (for
+    epoll_wait, 232 "events"). Every other handler leaves the syscall result
+    in RAX, which is EINTR when the syscall was interrupted. */
+ let mut resume_rip=rip;
+ let rax=if restart{
+  let mut op=[0u8;2];
+  if rip>=2&&crate::usercopy::copy_from_user(&mut op,(rip-2)as usize).is_ok()&&op[0]==0x0f&&op[1]==0x05{
+   resume_rip=rip-2;syscall_no
+  }else{result as u64}
+ }else{result as u64};
  let frame=UserFrame{
   r15:g[REG_R15],r14:g[REG_R14],r13:g[REG_R13],r12:g[REG_R12],rbp:g[REG_RBP],rbx:g[REG_RBX],
   r10:g[REG_R10],r9:g[REG_R9],r8:g[REG_R8],rdx:g[REG_RDX],rsi:g[REG_RSI],rdi:g[REG_RDI],
-  rax:rax,rip:rip,rflags:rflags,rsp:rsp};
+  rax:rax,rip:resume_rip,rflags:rflags,rsp:rsp};
  task::with_current_process(|p|{p.sigmask=uc.uc_sigmask;p.altstack_flags&=!(SS_ONSTACK as u32);});
  /* A handler may have changed the SSE registers: the FXSAVE area carries
     them back into the running task so the syscall-exit restore and the next

@@ -25,7 +25,7 @@ pub unsafe fn init(kernel_stack_top:u64){
   let mut efer=msr::rdmsr(msr::IA32_EFER);efer|=1|(1<<11);msr::wrmsr(msr::IA32_EFER,efer);
   let star=((descriptors::UCODE as u64-16)<<48)|((descriptors::KCODE as u64)<<32);
   msr::wrmsr(msr::IA32_STAR,star);msr::wrmsr(msr::IA32_LSTAR,syscall_entry as usize as u64);
-  msr::wrmsr(msr::IA32_FMASK,(1<<9)|(1<<10));
+  msr::wrmsr(msr::IA32_FMASK,(1<<8)|(1<<9)|(1<<10)|(3<<12)|(1<<14)|(1<<18));
  }
 }
 #[unsafe(no_mangle)]
